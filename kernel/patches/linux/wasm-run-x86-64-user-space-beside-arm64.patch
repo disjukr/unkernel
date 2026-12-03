@@ -21,8 +21,8 @@ the open flags O_DIRECT, O_LARGEFILE, O_DIRECTORY and O_NOFOLLOW
 clone's argument order, epoll_ctl's packed event, uname's machine,
 arch_prctl and MAP_32BIT; the legacy calls the table has (alarm, pause,
 fork, vfork, time, utime, getpgrp, fadvise64) are built too. openat2,
-modify_ldt, iopl and ioperm return -ENOSYS, and there is no i386 ABI
-(int 0x80 and 32-bit code get -ENOSYS).
+modify_ldt, iopl and ioperm return -ENOSYS. In mixed-mode processes,
+int 0x80 supports i386 set_thread_area for per-thread TLS descriptors.
 
 x86 tasks get x86-64's rt signal frame with the xsave area and
 rt_sigreturn (x86_signal.c), its ptrace regsets and core dump notes
@@ -49,10 +49,10 @@ Co-developed-by: JeremySu0818 <xinghong.su0818@gmail.com>
  arch/wasm/include/asm/processor.h            |  29 +-
  arch/wasm/include/asm/ptrace.h               |  43 ++
  arch/wasm/include/asm/seccomp.h              |   7 +
- arch/wasm/include/asm/syscall.h              |  42 +-
- arch/wasm/include/asm/thread_info.h          |  10 +-
+ arch/wasm/include/asm/syscall.h              |  62 ++-
+ arch/wasm/include/asm/thread_info.h          |  11 +-
  arch/wasm/include/asm/unistd.h               |  12 +
- arch/wasm/include/asm/x86.h                  | 264 +++++++++++++
+ arch/wasm/include/asm/x86.h                  | 265 +++++++++++++
  arch/wasm/kernel/Makefile                    |   1 +
  arch/wasm/kernel/cpu.c                       |   5 +
  arch/wasm/kernel/kwemu_stub.c                |  26 ++
@@ -62,17 +62,17 @@ Co-developed-by: JeremySu0818 <xinghong.su0818@gmail.com>
  arch/wasm/kernel/signal.c                    |   8 +
  arch/wasm/kernel/syscalls/Makefile           |  30 ++
  arch/wasm/kernel/syscalls/syscall_x86_64.tbl | 396 +++++++++++++++++++
- arch/wasm/kernel/traps.c                     | 286 +++++++++++++-
+ arch/wasm/kernel/traps.c                     | 295 +++++++++++++-
  arch/wasm/kernel/x86_cpu.c                   | 169 ++++++++
  arch/wasm/kernel/x86_fpu.c                   |  68 ++++
  arch/wasm/kernel/x86_ptrace.c                | 211 ++++++++++
- arch/wasm/kernel/x86_signal.c                | 319 +++++++++++++++
- arch/wasm/kernel/x86_sys.c                   | 337 ++++++++++++++++
+ arch/wasm/kernel/x86_signal.c                | 321 +++++++++++++++
+ arch/wasm/kernel/x86_sys.c                   | 386 ++++++++++++++++++
  arch/wasm/kernel/x86_syscall_table.c         |  28 ++
  arch/wasm/mm/fault.c                         |  14 +
  arch/wasm/mm/sigpage.c                       | 126 ++++++
  arch/wasm/mm/tlb.c                           |   6 +
- 34 files changed, 2667 insertions(+), 19 deletions(-)
+ 34 files changed, 2749 insertions(+), 19 deletions(-)
  create mode 100644 arch/wasm/include/asm/x86.h
  create mode 100644 arch/wasm/kernel/syscalls/Makefile
  create mode 100644 arch/wasm/kernel/syscalls/syscall_x86_64.tbl
@@ -604,7 +604,7 @@ diff --git a/arch/wasm/include/asm/syscall.h b/arch/wasm/include/asm/syscall.h
  
  	return IS_ERR_VALUE(error) ? error : 0;
  }
-@@ -45,20 +55,31 @@ static inline long syscall_get_error(struct task_struct *task,
+@@ -45,20 +55,40 @@ static inline long syscall_get_error(struct task_struct *task,
  static inline long syscall_get_return_value(struct task_struct *task,
  					    struct pt_regs *regs)
  {
@@ -626,6 +626,15 @@ diff --git a/arch/wasm/include/asm/syscall.h b/arch/wasm/include/asm/syscall.h
  {
 +#ifdef CONFIG_WASM_X86
 +	if (pt_regs_is_x86(regs)) {
++		if (test_tsk_thread_flag(task, TIF_X86_INT80)) {
++			args[0] = (u32)regs->x86.gpr[3];	/* ebx */
++			args[1] = (u32)regs->x86.gpr[1];	/* ecx */
++			args[2] = (u32)regs->x86.gpr[2];	/* edx */
++			args[3] = (u32)regs->x86.gpr[6];	/* esi */
++			args[4] = (u32)regs->x86.gpr[7];	/* edi */
++			args[5] = (u32)regs->x86.gpr[5];	/* ebp */
++			return;
++		}
 +		args[0] = regs->x86.gpr[7];	/* rdi */
 +		args[1] = regs->x86.gpr[6];	/* rsi */
 +		args[2] = regs->x86.gpr[2];	/* rdx */
@@ -638,12 +647,21 @@ diff --git a/arch/wasm/include/asm/syscall.h b/arch/wasm/include/asm/syscall.h
  	args[0] = regs->orig_x0;
  	args[1] = regs->user.x[1];
  	args[2] = regs->user.x[2];
-@@ -71,6 +92,17 @@ static inline void syscall_set_arguments(struct task_struct *task,
+@@ -71,6 +101,26 @@ static inline void syscall_set_arguments(struct task_struct *task,
  					 struct pt_regs *regs,
  					 const unsigned long *args)
  {
 +#ifdef CONFIG_WASM_X86
 +	if (pt_regs_is_x86(regs)) {
++		if (test_tsk_thread_flag(task, TIF_X86_INT80)) {
++			regs->x86.gpr[3] = (u32)args[0];
++			regs->x86.gpr[1] = (u32)args[1];
++			regs->x86.gpr[2] = (u32)args[2];
++			regs->x86.gpr[6] = (u32)args[3];
++			regs->x86.gpr[7] = (u32)args[4];
++			regs->x86.gpr[5] = (u32)args[5];
++			return;
++		}
 +		regs->x86.gpr[7] = args[0];
 +		regs->x86.gpr[6] = args[1];
 +		regs->x86.gpr[2] = args[2];
@@ -656,11 +674,13 @@ diff --git a/arch/wasm/include/asm/syscall.h b/arch/wasm/include/asm/syscall.h
  	regs->orig_x0 = args[0];
  	regs->user.x[0] = args[0];
  	regs->user.x[1] = args[1];
-@@ -82,6 +114,10 @@ static inline void syscall_set_arguments(struct task_struct *task,
+@@ -82,6 +132,12 @@ static inline void syscall_set_arguments(struct task_struct *task,
  
  static inline int syscall_get_arch(struct task_struct *task)
  {
 +#ifdef CONFIG_WASM_X86
++	if (test_tsk_thread_flag(task, TIF_X86_INT80))
++		return AUDIT_ARCH_I386;
 +	if (test_tsk_thread_flag(task, TIF_X86))
 +		return AUDIT_ARCH_X86_64;
 +#endif
@@ -686,11 +706,12 @@ diff --git a/arch/wasm/include/asm/thread_info.h b/arch/wasm/include/asm/thread_
  #define THREAD_SIZE		(PAGE_SIZE << THREAD_SIZE_ORDER)
  #define THREAD_MASK		(~(THREAD_SIZE - 1))
  
-@@ -44,5 +49,8 @@ struct thread_info {
+@@ -44,5 +49,9 @@ struct thread_info {
  /* ptrace single-step: kw_run() one instruction at a time (traps.c) */
  #define TIF_SINGLESTEP		18
  #define _TIF_SINGLESTEP		(1 << TIF_SINGLESTEP)
 +/* CONFIG_WASM_X86: the task runs x86-64 code (set at exec, asm/elf.h) */
++#define TIF_X86_INT80		20	/* i386 numbering and arguments during int $0x80 */
 +#define TIF_X86			19
 +#define _TIF_X86		(1 << TIF_X86)
  
@@ -721,7 +742,7 @@ diff --git a/arch/wasm/include/asm/x86.h b/arch/wasm/include/asm/x86.h
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/include/asm/x86.h
-@@ -0,0 +1,264 @@
+@@ -0,0 +1,265 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +/*
 + * x86-64 user space beside arm64 (CONFIG_WASM_X86): the x86 user ABI's
@@ -960,6 +981,7 @@ new file mode 100644
 +void x86_do_signal_or_restart(struct pt_regs *regs);
 +/* x86_sys.c (process setup) */
 +void x86_start_thread(struct pt_regs *regs, unsigned long pc, unsigned long sp);
++long x86_set_thread_area(struct kw_x64_regs *r, unsigned long addr);
 +void x86_copy_thread(struct pt_regs *childregs, const struct kernel_clone_args *args);
 +void x86_show_regs(struct pt_regs *regs);
 +/* x86_fpu.c */
@@ -1653,7 +1675,7 @@ diff --git a/arch/wasm/kernel/traps.c b/arch/wasm/kernel/traps.c
  			break;
  		case KW_EV_FAULT:
  			do_user_fault(regs, cpu->ev.addr, cpu->ev.access);
-@@ -256,3 +261,282 @@ void __noreturn user_mode_loop(struct pt_regs *regs)
+@@ -256,3 +261,291 @@ void __noreturn user_mode_loop(struct pt_regs *regs)
  		}
  	}
  }
@@ -1686,12 +1708,15 @@ diff --git a/arch/wasm/kernel/traps.c b/arch/wasm/kernel/traps.c
 +	struct kw_x64_regs *r = &regs->x86;
 +	long nr;
 +
-+	/* int 0x80, SYSENTER or 32-bit code: no i386 syscall ABI (yet). */
-+	if (kind != KW_SYSCALL_64 || r->is_compat) {
++	bool int80 = kind == KW_SYSCALL_INT80;
++
++	if (!int80 && (kind != KW_SYSCALL_64 || r->is_compat)) {
 +		r->gpr[X64_RAX] = r->is_compat ? (u32)-ENOSYS : (u64)-ENOSYS;
 +		return;
 +	}
 +
++	if (int80)
++		set_thread_flag(TIF_X86_INT80);
 +	nr = (int)r->gpr[X64_RAX];
 +	regs->orig_ax = r->gpr[X64_RAX];
 +	regs->syscallno = nr;
@@ -1702,7 +1727,11 @@ diff --git a/arch/wasm/kernel/traps.c b/arch/wasm/kernel/traps.c
 +
 +	if (syscall_enter_from_user_mode_randomize_stack(regs, &nr) &&
 +	    nr != NO_SYSCALL) {
-+		if (nr >= 0 && nr < __NR_x86_syscalls) {
++		if (int80) {
++			/* i386 __NR_set_thread_area, with its user_desc in ebx. */
++			r->gpr[X64_RAX] = nr == 243 ?
++				x86_set_thread_area(r, (u32)r->gpr[X64_RBX]) : -ENOSYS;
++		} else if (nr >= 0 && nr < __NR_x86_syscalls) {
 +			nr = array_index_nospec(nr, __NR_x86_syscalls);
 +			x86_syscall_args(regs);
 +			r->gpr[X64_RAX] = ((syscall_t)x86_sys_call_table[nr])(regs);
@@ -1712,6 +1741,8 @@ diff --git a/arch/wasm/kernel/traps.c b/arch/wasm/kernel/traps.c
 +	}
 +
 +	syscall_exit_to_user_mode(regs);
++	if (int80)
++		clear_thread_flag(TIF_X86_INT80);
 +}
 +
 +static void x86_do_user_trap(struct pt_regs *regs, int signo, int code,
@@ -2055,8 +2086,8 @@ new file mode 100644
 +	u64 got;
 +	int i;
 +
-+	/* No i386 tasks yet (no CONFIG_COMPAT): leave its mode out. */
-+	got = kw_x64_set_isa(cpu, kw_x86_want & ~KW_X64_ISA_IA32);
++	/* A 64-bit task may enter a 32-bit user code segment (WoW64). */
++	got = kw_x64_set_isa(cpu, kw_x86_want);
 +	kw_x86_got = got;
 +	if ((got & (KW_X64_ISA_XSAVE | KW_X64_ISA_AVX)) == (KW_X64_ISA_XSAVE | KW_X64_ISA_AVX))
 +		kw_xcr0_default = 0x7;
@@ -2403,7 +2434,7 @@ diff --git a/arch/wasm/kernel/x86_signal.c b/arch/wasm/kernel/x86_signal.c
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/kernel/x86_signal.c
-@@ -0,0 +1,319 @@
+@@ -0,0 +1,321 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * x86 tasks (CONFIG_WASM_X86): x86-64's rt signal frame (siginfo,
@@ -2644,7 +2675,9 @@ new file mode 100644
 +	regs->x86.gpr[X64_RSP] = sc.sp;
 +	regs->x86.rip = sc.ip;
 +	regs->x86.rflags = (regs->x86.rflags & ~X86_FIX_EFLAGS) | (sc.flags & X86_FIX_EFLAGS);
-+	regs->x86.cs = __USER_CS;
++	if (sc.cs != __USER_CS && sc.cs != __USER32_CS)
++		goto badframe;
++	regs->x86.cs = sc.cs;
 +	regs->x86.ss = __USER_DS;
 +	if (kw_reload_segment_caches(&regs->x86, 0x0f))
 +		goto badframe;
@@ -2727,7 +2760,7 @@ diff --git a/arch/wasm/kernel/x86_sys.c b/arch/wasm/kernel/x86_sys.c
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/kernel/x86_sys.c
-@@ -0,0 +1,337 @@
+@@ -0,0 +1,386 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * x86 tasks (CONFIG_WASM_X86): their registers at exec and fork, and the
@@ -2816,6 +2849,55 @@ new file mode 100644
 +		r->gpr[X64_R9], r->gpr[X64_R10], r->gpr[X64_R11], r->gpr[X64_R12]);
 +	pr_cont("r13: %016llx r14: %016llx r15: %016llx fs_base: %016llx\n",
 +		r->gpr[X64_R13], r->gpr[X64_R14], r->gpr[X64_R15], r->fs_base);
++}
++
++/* i386 user_desc wire format. The Linux x86-64 GDT reserves slots 12..14
++ * for TLS; kwemu's descriptor lookup uses these per-task register arrays.
++ */
++struct x86_user_desc {
++	s32 entry;
++	u32 base, limit, flags;
++};
++
++long x86_set_thread_area(struct kw_x64_regs *r, unsigned long addr)
++{
++	struct x86_user_desc __user *user = (void __user *)addr;
++	struct x86_user_desc d;
++	const u16 sel[] = { r->es, r->cs, r->ss, r->ds, r->fs, r->gs };
++	unsigned int slot, i;
++	bool empty;
++
++	if (copy_from_user(&d, user, sizeof(d)))
++		return -EFAULT;
++	d.flags &= 0x7f; /* i386 has no lm bit */
++	empty = !d.base && !d.limit && (!d.flags || d.flags == 0x28);
++	/* Present, 32-bit data descriptors, including expand-down segments. */
++	if (!empty && (!(d.flags & 1) || (d.flags & (BIT(2) | BIT(5)))))
++		return -EINVAL;
++
++	if (d.entry == -1) {
++		for (slot = 0; slot < ARRAY_SIZE(r->tls_flags); slot++)
++			if (!r->tls_flags[slot])
++				break;
++		if (slot == ARRAY_SIZE(r->tls_flags))
++			return -ESRCH;
++		d.entry = 12 + slot;
++		if (put_user(d.entry, &user->entry))
++			return -EFAULT;
++	} else {
++		if (d.entry < 12 || d.entry >= 12 + ARRAY_SIZE(r->tls_flags))
++			return -EINVAL;
++		slot = d.entry - 12;
++	}
++
++	r->tls_base[slot] = empty ? 0 : d.base;
++	r->tls_limit[slot] = empty ? 0 : d.limit & 0xfffff;
++	r->tls_flags[slot] = empty ? 0 : d.flags | BIT(31);
++	for (i = 0; i < ARRAY_SIZE(sel); i++) {
++		if (i != 1 && i != 2 && sel[i] == ((d.entry << 3) | 3))
++			kw_x64_load_segment(r, i, empty ? 0 : sel[i]);
++	}
++	return 0;
 +}
 +
 +/* ---- arch_prctl ---- */
