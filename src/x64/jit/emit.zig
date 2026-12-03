@@ -223,10 +223,7 @@ fn generic(e: *Emit, o: Op, at: At, raw_off: u16) void {
     e.get(jc.l_x);
     e.addr();
     e.mem(W.i64_load, 3, cm.rip_off);
-    if (branch.isCompatBlock(at.b)) {
-        e.k64(@as(u64, 1) << 63);
-        e.op(W.i64_or);
-    }
+    // jitGeneric already stored the architectural target, including far transfers.
     e.set(l_npc);
     e.k64(if (e.rg != null) jc.code_done_side else jc.code_side + at.k);
     e.set(l_code);
@@ -457,11 +454,16 @@ pub fn epilogue(e: *Emit, use: Use) void {
 pub fn storePc(e: *Emit) void {
     e.get(jc.l_x);
     e.addr();
+    // A region can have members from both code modes. The outgoing CS also
+    // may have changed inside jitGeneric, so consult the live mode at exit.
     e.get(l_npc);
-    if (e.x.is_compat) {
-        e.k64(0xffff_ffff);
-        e.op(W.i64_and);
-    }
+    e.k64(0xffff_ffff);
+    e.op(W.i64_and);
+    e.get(l_npc);
+    e.get(jc.l_x);
+    e.addr();
+    e.mem(W.i32_load, 2, @offsetOf(state.Regs, "is_compat"));
+    e.op(W.select);
     e.mem(W.i64_store, 3, cm.rip_off);
 }
 

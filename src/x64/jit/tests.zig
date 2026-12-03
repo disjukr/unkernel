@@ -2677,6 +2677,28 @@ test "x64 jit: cross-page region forms in 64-bit and 32-bit modes" {
     }
 }
 
+test "x64 jit: mixed-mode region exits preserve architectural RIP" {
+    if (!jc.enabled) return error.SkipZigTest;
+    var ms: [2]Machine = .{ try Machine.init(t.allocator, true), try Machine.init(t.allocator, true) };
+    defer for (&ms) |*m| m.deinit();
+    for (&ms) |*m| {
+        m.setupStack(0x40000);
+        // 32-bit: inc eax; push $0x33; push $0x20000; lret
+        m.code(0x10000, &.{ 0x40, 0x6a, 0x33, 0x68, 0x00, 0x00, 0x02, 0x00, 0xcb });
+        // 64-bit: push $0x23; push $0x10000; lretq
+        m.code(0x20000, &.{ 0x6a, 0x23, 0x68, 0x00, 0x00, 0x01, 0x00, 0x48, 0xcb });
+        m.regs.rip = 0x10000;
+        m.cpu.priv.jit.grow_threshold = 1;
+    }
+    for ([_]u64{ 1000, 37, 101, 22 }) |budget| {
+        const compiled = ms[0].run(budget);
+        const reference = ms[1].runRef(budget);
+        try t.expectEqual(@as(u32, kw.KW_EV_BUDGET), reference);
+        try expectEqMachines(&ms[0], &ms[1], compiled, reference);
+    }
+    try t.expect(jitStats(&ms[0]).exit_grows > 0);
+}
+
 test "x64 jit: flush during compile looks block up again" {
     if (!jc.enabled) return error.SkipZigTest;
     var m = try Machine.init(t.allocator, false);
