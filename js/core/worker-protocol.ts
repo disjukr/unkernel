@@ -251,7 +251,7 @@ export type FromWorker =
 	| { t: "input-state"; mask: number }
 	/**
 	 * The answer to "frame-want" `id`: the mode, and the pixels as packed
-	 * XRGB8888 rows (width * 4 bytes; transferred), or null when the picture
+	 * rows in mode.format (width * 4 bytes; transferred), or null when the picture
 	 * did not change since the last frame sent or no program has the display.
 	 */
 	| { t: "frame"; id: number; mode: DisplayMode | null; data: Uint8Array | null }
