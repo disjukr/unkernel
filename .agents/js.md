@@ -640,7 +640,7 @@ parts that are easy to get wrong.
   yields), so everything the owner sends waits for that unless the shared
   transport carries it.
   - Display: frames are "latest frame", sent against credits (at most 2,
-    each carrying a buffer to reuse). The worker copies packed XRGB rows;
+    each carrying a buffer to reuse). The worker copies packed rows in the display format;
     the owner converts to RGBA, off the kernel's thread. No OffscreenCanvas
     in the worker: it would make `frame()` platform-dependent and draw on
     the kernel's thread. The `display` size function stays on the owner.
@@ -664,7 +664,7 @@ parts that are easy to get wrong.
   so input lands in the same slice. Idle: `poll_oneoff` calls `idle()`
   (sets IDLE, then checks the doorbell; the owner bumps the doorbell, then
   checks IDLE, both seq-cst) and the owner posts one `kick` per idle wait.
-  Frames: a SharedArrayBuffer per display size, three XRGB slots as a
+  Frames: a SharedArrayBuffer per display size, three slots as a
   triple buffer (the worker never touches the front slot). A failed
   allocation falls back to credits. shm reads go through a third ring
   (`SHM_HEAD`), answered by a "shm-read" message posted from the clock

@@ -471,6 +471,21 @@ console.log(stdout.trim());
 		assert.equal((await vm.exited).code, 253);
 	});
 
+	for (const { worker, shared, name } of TRANSPORTS) for (const alpha of [false, true]) {
+		test(`kwfb preserves ${alpha ? "straight alpha" : "opaque XRGB"} (${name})`, async (t) => {
+			const vm = await boot(t, { worker, shared, disks: [], display: { width: 64, height: 64 },
+				cmdline: "console=hvc0 rdinit=/init" + (alpha ? " kwfb.alpha=1" : ""), log: () => {} });
+			const { s, waitFor } = screen(vm);
+			await waitFor(PROMPT);
+			const at = s.text.length;
+			vm.write("exec 3>/dev/fb0; printf '\\003\\002\\001\\200\\000\\000\\000\\000' >&3; echo frame-''written\n");
+			await waitFor(/frame-written/, at);
+			const frame = await vm.readFrame();
+			assert.ok(frame);
+			assert.deepEqual([...frame.data.subarray(0, 8)], [1, 2, 3, alpha ? 128 : 255, 0, 0, 0, alpha ? 0 : 255]);
+		});
+	}
+
 	for (const { worker, shared, name } of TRANSPORTS) test(`display, evdev and sound: glimmer --test draws a frame of the size offered, reads a key, plays PCM; mode changes reported (Alpine, ${name})`, { skip: noAlpine }, async (t) => {
 		type Mode = { width: number; height: number; stride: number } | null;
 		const modes: Mode[] = [], inputs: string[] = [], events: string[] = [];

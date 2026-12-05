@@ -179,7 +179,7 @@ export interface CreateKernelOptions {
 	 */
 	cpus?: number;
 	/**
-	 * A display: the guest gets /dev/fb0 (kwfb, XRGB8888), and frame() /
+	 * A display: the guest gets /dev/fb0 (kwfb, XRGB8888 by default, straight ARGB8888 with kwfb.alpha=1), and frame() /
 	 * display read what it draws. true = 640x480; or a size; or a function
 	 * returning the size wanted each time a program first opens the device
 	 * (e.g. the window's size; the kernel caps it at 1M pixels by dividing
