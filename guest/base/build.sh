@@ -47,7 +47,8 @@
 #                           and links into /kw/layer
 #
 # The kernel tests and benchmark (guest/src/test/) come as a second
-# archive (rdinit=/usr/bin/kwtest, abitest, kwbench, kwrec, kwcap): base-test.cpio always
+# archive (rdinit=/usr/bin/kwtest, abitest, kwbench, kwrec, kwcap, and the
+# x86-64 builds kwtest-x86_64 and abitest-x86_64): base-test.cpio always
 # has them, base.cpio too unless KW_RELEASE=1. Outputs go to
 # vendor/build/initramfs, or to $KW_BASE_OUT (guest/lib/env.sh).
 set -euo pipefail
@@ -176,6 +177,10 @@ for t in kwtest kwbench kwrec kwcap; do
 done
 "$zig" cc -target aarch64-linux-none -mcpu=generic -nostdlib -ffreestanding -static -O2 \
 	-fno-stack-protector -s "-ffile-prefix-map=$root/=" -o "$tstage/usr/bin/abitest" "$guest/src/test/abitest.c"
+# x86-64 tasks on the same kernel (CONFIG_WASM_X86).
+"${cc_guest_x86[@]}" -o "$tstage/usr/bin/kwtest-x86_64" "$guest/src/test/kwtest.c"
+"$zig" cc -target x86_64-linux-none -nostdlib -ffreestanding -static -O2 \
+	-fno-stack-protector -s "-ffile-prefix-map=$root/=" -o "$tstage/usr/bin/abitest-x86_64" "$guest/src/test/abitest_x64.c"
 
 nodes=(--node dev/console:c:5:1:600 --node dev/null:c:1:3:666)
 python3 "$guest/tools/mkcpio.py" "$stage" "$out/base-image.cpio" "${nodes[@]}"

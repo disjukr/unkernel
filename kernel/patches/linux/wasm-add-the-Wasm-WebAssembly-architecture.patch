@@ -177,7 +177,7 @@ Signed-off-by: Pooya Parsa <pooya@pi0.io>
  arch/wasm/include/asm/current.h          |   29 +
  arch/wasm/include/asm/delay.h            |   30 +
  arch/wasm/include/asm/elf.h              |   71 ++
- arch/wasm/include/asm/entry-common.h     |   35 +
+ arch/wasm/include/asm/entry-common.h     |   39 +
  arch/wasm/include/asm/entry.h            |   24 +
  arch/wasm/include/asm/futex.h            |   70 ++
  arch/wasm/include/asm/hwcap.h            |   25 +
@@ -196,7 +196,7 @@ Signed-off-by: Pooya Parsa <pooya@pi0.io>
  arch/wasm/include/asm/park.h             |   77 ++
  arch/wasm/include/asm/pgalloc.h          |   42 +
  arch/wasm/include/asm/pgtable.h          |  535 ++++++++++
- arch/wasm/include/asm/processor.h        |   98 ++
+ arch/wasm/include/asm/processor.h        |   99 ++
  arch/wasm/include/asm/ptrace.h           |   72 ++
  arch/wasm/include/asm/random.h           |    8 +
  arch/wasm/include/asm/seccomp.h          |   17 +
@@ -241,7 +241,7 @@ Signed-off-by: Pooya Parsa <pooya@pi0.io>
  arch/wasm/kernel/irqflags.c              |   10 +
  arch/wasm/kernel/kwemu_stub.c            |   51 +
  arch/wasm/kernel/park.c                  | 1158 ++++++++++++++++++++++
- arch/wasm/kernel/process.c               |  500 ++++++++++
+ arch/wasm/kernel/process.c               |  509 ++++++++++
  arch/wasm/kernel/prof.c                  |  314 ++++++
  arch/wasm/kernel/ptrace.c                |  263 +++++
  arch/wasm/kernel/random.c                |   19 +
@@ -269,7 +269,7 @@ Signed-off-by: Pooya Parsa <pooya@pi0.io>
  drivers/tty/hvc/Makefile                 |    1 +
  drivers/tty/hvc/hvc_wasm.c               |  174 ++++
  scripts/Makefile.clang                   |    1 +
- 106 files changed, 10441 insertions(+)
+ 106 files changed, 10455 insertions(+)
  create mode 100644 arch/wasm/Kbuild
  create mode 100644 arch/wasm/Kconfig
  create mode 100644 arch/wasm/Kconfig.debug
@@ -1084,7 +1084,7 @@ diff --git a/arch/wasm/include/asm/entry-common.h b/arch/wasm/include/asm/entry-
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/include/asm/entry-common.h
-@@ -0,0 +1,35 @@
+@@ -0,0 +1,39 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +
 +#ifndef _ASM_WASM_ENTRY_COMMON_H
@@ -1100,7 +1100,11 @@ new file mode 100644
 + */
 +void kw_exit_to_user_schedule(void);
 +void kw_exit_to_user_move(void);
-+#define arch_exit_to_user_mode_schedule kw_exit_to_user_schedule
++static __always_inline void arch_exit_to_user_mode_schedule(void)
++{
++	kw_exit_to_user_schedule();
++}
++#define arch_exit_to_user_mode_schedule arch_exit_to_user_mode_schedule
 +
 +/*
 + * An affinity change that excludes the CPU (arch_stay_move()) or a better
@@ -2708,7 +2712,7 @@ diff --git a/arch/wasm/include/asm/processor.h b/arch/wasm/include/asm/processor
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/include/asm/processor.h
-@@ -0,0 +1,98 @@
+@@ -0,0 +1,99 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +
 +#ifndef _ASM_WASM_PROCESSOR_H
@@ -2781,6 +2785,7 @@ new file mode 100644
 +	 * (arch_stay_move_to(): exec, a wakeup on a busy CPU), 0 for none.
 +	 */
 +	int move_to;
++	bool move_sync;	/* the target is a synchronous waker about to sleep */
 +	int (*restart_fn)(void *);
 +	void *restart_arg;
 +#endif
@@ -7147,7 +7152,7 @@ diff --git a/arch/wasm/kernel/process.c b/arch/wasm/kernel/process.c
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/kernel/process.c
-@@ -0,0 +1,500 @@
+@@ -0,0 +1,509 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +/*
 + * Tasks and context switching.
@@ -7227,7 +7232,7 @@ new file mode 100644
 +	unsigned long dropped;		/* stacks this CPU's host was told to drop */
 +	unsigned long lost;		/* drops that found the list full */
 +	unsigned long hinted;		/* exits that found a better CPU named (exec, wakeup) */
-+	unsigned long followed;		/* ... and moved there (it was idle, this CPU busy) */
++	unsigned long followed;		/* ... and moved there (target ready, this CPU busy) */
 +};
 +
 +static DEFINE_PER_CPU(struct kw_move_stats, kw_move_stats);
@@ -7412,18 +7417,23 @@ new file mode 100644
 +/*
 + * TIF_KW_MOVE: an affinity change that excludes this CPU (arch_stay_move()),
 + * or a better CPU named while the task was held (arch_stay_move_to()). That
-+ * one is taken only if it is idle now and this CPU has other work: a move
-+ * costs a fresh stack, and the code the JIT compiled for the task here.
++ * one is taken only if this CPU has other work and the target is idle, or
++ * still runs only a synchronous waker about to sleep: a move costs a fresh
++ * stack, and the code the JIT compiled for the task here.
 + */
 +void kw_exit_to_user_move(void)
 +{
 +	struct task_struct *p = current;
 +	int dest = p->thread.move_to - 1;
++	bool sync = p->thread.move_sync;
 +
 +	p->thread.move_to = 0;
++	p->thread.move_sync = false;
 +	if (dest >= 0) {
 +		this_cpu_inc(kw_move_stats.hinted);
-+		if (single_task_running() || !idle_cpu(dest)) {
++		if (single_task_running() || !cpu_active(dest) ||
++		    !cpumask_test_cpu(dest, &p->cpus_mask) ||
++		    !sched_stay_target_ready(dest, sync)) {
 +			/* Unless an affinity change also wants it elsewhere. */
 +			if (cpumask_test_cpu(smp_processor_id(), &p->cpus_mask))
 +				return;
@@ -7437,14 +7447,16 @@ new file mode 100644
 +
 +/*
 + * The scheduler would have moved @p, held, to @cpu (sched_exec(), a wakeup
-+ * on a busy CPU while @cpu was idle): let a user task try on its way to
++ * on a busy CPU while @cpu was idle or had only a synchronous waker):
++ * let a user task try on its way to
 + * user mode (kw_exit_to_user_move()). Called with p->pi_lock held, for
 + * current or a task being woken, so no kick.
 + */
-+void arch_stay_move_to(struct task_struct *p, int cpu)
++void arch_stay_move_to(struct task_struct *p, int cpu, bool sync)
 +{
 +	if (p->flags & (PF_KTHREAD | PF_USER_WORKER))
 +		return;
++	p->thread.move_sync = sync;
 +	p->thread.move_to = cpu + 1;
 +	set_tsk_thread_flag(p, TIF_KW_MOVE);
 +}
@@ -7484,6 +7496,7 @@ new file mode 100644
 +{
 +	if (p->flags & PF_KTHREAD)
 +		return;
++	p->thread.move_sync = false;
 +	set_tsk_thread_flag(p, TIF_KW_MOVE);
 +	/* In user mode on another CPU: make it enter the kernel and leave again. */
 +	kick_process(p);
@@ -7594,6 +7607,7 @@ new file mode 100644
 +	p->thread.restart_fn = NULL;
 +	p->thread.movable = 0;
 +	p->thread.move_to = 0;
++	p->thread.move_sync = false;
 +	clear_ti_thread_flag(task_thread_info(p), TIF_KW_MOVE);
 +	/*
 +	 * Not the parent's hold (fork copies migration_disabled and, for a

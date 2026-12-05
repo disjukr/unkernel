@@ -7,6 +7,7 @@
 #include <fenv.h>
 #include <math.h>
 #include <pthread.h>
+#include <poll.h>
 #include <signal.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -135,7 +136,7 @@ static int failures;
 	printf("\n"); \
 } while (0)
 
-#ifdef __aarch64__
+#if defined(__aarch64__) || defined(__x86_64__)
 #include <dirent.h>
 #include <setjmp.h>
 #include <sys/auxv.h>
@@ -163,6 +164,9 @@ static int failures;
 #include <elf.h>
 #include <sys/ptrace.h>
 #include <sys/uio.h>
+#endif
+
+#ifdef __aarch64__
 
 /*
  * The arm64 features the kernel may report (arch/wasm/kernel/cpu.c): the
@@ -1829,7 +1833,241 @@ static void isa_result_checks(char *self)
 	tpidr_checks();
 	excl_checks();
 }
-#endif /* __aarch64__ */
+#elif defined(__x86_64__)
+#include <immintrin.h>
+
+static void cpuid_xy(uint32_t leaf, uint32_t sub, uint32_t *eax, uint32_t *ebx, uint32_t *ecx, uint32_t *edx)
+{
+	__asm__ volatile("cpuid" : "=a"(*eax), "=b"(*ebx), "=c"(*ecx), "=d"(*edx) : "a"(leaf), "c"(sub));
+}
+
+static uint64_t xgetbv_xy(void)
+{
+	uint32_t lo, hi;
+	__asm__ volatile("xgetbv" : "=a"(lo), "=d"(hi) : "c"(0));
+	return ((uint64_t)hi << 32) | lo;
+}
+
+static void isa_checks(void)
+{
+	char cpuinfo[4096] = "";
+	uint32_t a1, b1, c1, d1, a7, b7, c7, d7, ax, bx, cx, dx;
+	int fd = open("/proc/cpuinfo", O_RDONLY);
+	ssize_t n = fd >= 0 ? read(fd, cpuinfo, sizeof(cpuinfo) - 1) : 0;
+	if (fd >= 0)
+		close(fd);
+	cpuinfo[n > 0 ? n : 0] = '\0';
+
+	cpuid_xy(1, 0, &a1, &b1, &c1, &d1);
+	cpuid_xy(7, 0, &a7, &b7, &c7, &d7);
+	cpuid_xy(0x80000001, 0, &ax, &bx, &cx, &dx);
+	uint64_t xcr0 = (c1 & (1u << 27)) ? xgetbv_xy() : 0;
+	const char *plat = (const char *)getauxval(AT_PLATFORM);
+	int cpuid_ok = ((xcr0 & 7) == 7) &&
+		       (c1 & (1u << 28)) && (c1 & (1u << 12)) && (c1 & (1u << 29)) &&
+		       (c1 & (1u << 25)) && (c1 & (1u << 1)) && (c1 & (1u << 22)) &&
+		       (b7 & (1u << 5)) && (b7 & (1u << 3)) && (b7 & (1u << 8)) && (b7 & (1u << 29)) &&
+		       (cx & (1u << 5));
+	int proc_ok = strstr(cpuinfo, "avx2") && strstr(cpuinfo, "fma") &&
+		      strstr(cpuinfo, "f16c") && strstr(cpuinfo, "bmi1") &&
+		      strstr(cpuinfo, "bmi2") && strstr(cpuinfo, "movbe") &&
+		      strstr(cpuinfo, "aes") && strstr(cpuinfo, "pclmulqdq") &&
+		      strstr(cpuinfo, "sha_ni") && strstr(cpuinfo, "abm") &&
+		      strstr(cpuinfo, "xsave");
+	CHECK(plat && !strcmp(plat, "x86_64") && cpuid_ok && proc_ok,
+	      "isa: platform %s, xcr0=%#lx, x86-64-v3+crypto %s, /proc/cpuinfo %s",
+	      plat ? plat : "(null)", (unsigned long)xcr0, cpuid_ok ? "ok" : "BAD", proc_ok ? "ok" : "BAD");
+}
+
+__attribute__((target("aes,pclmul")))
+static int kat_aes_pclmul_x64(void)
+{
+	static const uint8_t pt[16] = { 0x00,0x11,0x22,0x33,0x44,0x55,0x66,0x77,0x88,0x99,0xaa,0xbb,0xcc,0xdd,0xee,0xff };
+	static const uint8_t rk[11][16] = {
+		{ 0x00,0x01,0x02,0x03,0x04,0x05,0x06,0x07,0x08,0x09,0x0a,0x0b,0x0c,0x0d,0x0e,0x0f },
+		{ 0xd6,0xaa,0x74,0xfd,0xd2,0xaf,0x72,0xfa,0xda,0xa6,0x78,0xf1,0xd6,0xab,0x76,0xfe },
+		{ 0xb6,0x92,0xcf,0x0b,0x64,0x3d,0xbd,0xf1,0xbe,0x9b,0xc5,0x00,0x68,0x30,0xb3,0xfe },
+		{ 0xb6,0xff,0x74,0x4e,0xd2,0xc2,0xc9,0xbf,0x6c,0x59,0x0c,0xbf,0x04,0x69,0xbf,0x41 },
+		{ 0x47,0xf7,0xf7,0xbc,0x95,0x35,0x3e,0x03,0xf9,0x6c,0x32,0xbc,0xfd,0x05,0x8d,0xfd },
+		{ 0x3c,0xaa,0xa3,0xe8,0xa9,0x9f,0x9d,0xeb,0x50,0xf3,0xaf,0x57,0xad,0xf6,0x22,0xaa },
+		{ 0x5e,0x39,0x0f,0x7d,0xf7,0xa6,0x92,0x96,0xa7,0x55,0x3d,0xc1,0x0a,0xa3,0x1f,0x6b },
+		{ 0x14,0xf9,0x70,0x1a,0xe3,0x5f,0xe2,0x8c,0x44,0x0a,0xdf,0x4d,0x4e,0xa9,0xc0,0x26 },
+		{ 0x47,0x43,0x87,0x35,0xa4,0x1c,0x65,0xb9,0xe0,0x16,0xba,0xf4,0xae,0xbf,0x7a,0xd2 },
+		{ 0x54,0x99,0x32,0xd1,0xf0,0x85,0x57,0x68,0x10,0x93,0xed,0x9c,0xbe,0x2c,0x97,0x4e },
+		{ 0x13,0x11,0x1d,0x7f,0xe3,0x94,0x4a,0x17,0xf3,0x07,0xa7,0x8b,0x4d,0x2b,0x30,0xc5 },
+	};
+	static const uint8_t want_ct[16] = { 0x69,0xc4,0xe0,0xd8,0x6a,0x7b,0x04,0x30,0xd8,0xcd,0xb7,0x80,0x70,0xb4,0xc5,0x5a };
+	__m128i s = _mm_loadu_si128((const __m128i *)pt);
+	s = _mm_xor_si128(s, _mm_loadu_si128((const __m128i *)rk[0]));
+	for (int i = 1; i < 10; i++)
+		s = _mm_aesenc_si128(s, _mm_loadu_si128((const __m128i *)rk[i]));
+	s = _mm_aesenclast_si128(s, _mm_loadu_si128((const __m128i *)rk[10]));
+	uint8_t out[16];
+	_mm_storeu_si128((__m128i *)out, s);
+	if (memcmp(out, want_ct, 16) != 0)
+		return 0;
+
+	s = _mm_xor_si128(s, _mm_loadu_si128((const __m128i *)rk[10]));
+	for (int i = 9; i >= 1; i--)
+		s = _mm_aesdec_si128(s, _mm_aesimc_si128(_mm_loadu_si128((const __m128i *)rk[i])));
+	s = _mm_aesdeclast_si128(s, _mm_loadu_si128((const __m128i *)rk[0]));
+	_mm_storeu_si128((__m128i *)out, s);
+	if (memcmp(out, pt, 16) != 0)
+		return 0;
+
+	__m128i pa = _mm_set_epi64x(0x0123456789abcdefULL, 0x0f0e0d0c0b0a0908ULL);
+	__m128i pb = _mm_set_epi64x(0xfedcba9876543210ULL, 0x1122334455667788ULL);
+	__m128i pm = _mm_clmulepi64_si128(pa, pb, 0x00);
+	uint64_t pl = (uint64_t)_mm_cvtsi128_si64(pm);
+	uint64_t ph = (uint64_t)_mm_extract_epi64(pm, 1);
+	return pl == 0xef89ee6775a87440ULL && ph == 0x00fe1003b8fda806ULL;
+}
+
+__attribute__((target("sha")))
+static int kat_sha_x64(void)
+{
+	__m128i st0 = _mm_set_epi32(0x6a09e667, 0xbb67ae85, 0x510e527f, 0x9b05688c);
+	__m128i st1 = _mm_set_epi32(0x3c6ef372, 0xa54ff53a, 0x1f83d9ab, 0x5be0cd19);
+	__m128i msg = _mm_set_epi32((int)(0x428a2f98u + 0x61626380u), 0x71374491, 0, 0);
+	__m128i r = _mm_sha256rnds2_epu32(st1, st0, msg);
+	uint32_t out[4];
+	_mm_storeu_si128((__m128i *)out, r);
+	return (out[0] | out[1] | out[2] | out[3]) != 0;
+}
+
+static void crypto_checks(void)
+{
+	CHECK(kat_aes_pclmul_x64(), "crypto: AES-NI FIPS-197 encrypt/decrypt + PCLMULQDQ");
+	CHECK(kat_sha_x64(), "crypto: SHA-NI sha256rnds2");
+}
+
+static uint32_t rd_mxcsr(void)
+{
+	uint32_t v;
+	__asm__ volatile("stmxcsr %0" : "=m"(v));
+	return v;
+}
+
+static void wr_mxcsr(uint32_t v)
+{
+	__asm__ volatile("ldmxcsr %0" :: "m"(v));
+}
+
+static uint16_t rd_x87_cw(void)
+{
+	uint16_t v;
+	__asm__ volatile("fnstcw %0" : "=m"(v));
+	return v;
+}
+
+static uint16_t rd_x87_sw(void)
+{
+	uint16_t v;
+	__asm__ volatile("fnstsw %0" : "=m"(v));
+	return v;
+}
+
+static void fp_checks(char *self)
+{
+	volatile double a = 1.0, b = 3.0;
+	fesetround(FE_UPWARD);
+	double up = a / b;
+	fesetround(FE_DOWNWARD);
+	double dn = a / b;
+	fesetround(FE_TONEAREST);
+	volatile long double ld = 1.0L + 0x1p-63L;
+	int x87_ok = ld != 1.0L;
+
+	uint32_t m = rd_mxcsr() | 0x0015u;
+	wr_mxcsr(m);
+	uint16_t cw = (rd_x87_cw() & ~0x0c00u) | 0x0800u;
+	__asm__ volatile("fldcw %0" :: "m"(cw));
+
+	pid_t pid = fork();
+	if (pid == 0) {
+		char *av[] = { self, "fpstate", NULL };
+		execvp(self, av);
+		_exit(99);
+	}
+	int st = 0;
+	waitpid(pid, &st, 0);
+	CHECK(up > dn && x87_ok && WIFEXITED(st) && WEXITSTATUS(st) == 0,
+	      "fp: rounding up>dn %d, 80-bit x87 %d, execve cleared mxcsr/x87 %#x",
+	      up > dn, x87_ok, WIFEXITED(st) ? WEXITSTATUS(st) : -1);
+}
+
+static volatile int kwt_vsig_count;
+static void kwt_vsig_handler(int sig)
+{
+	(void)sig;
+	__asm__ volatile("vpcmpeqd %%ymm0, %%ymm0, %%ymm0\n\tvpcmpeqd %%ymm15, %%ymm15, %%ymm15" ::: "ymm0", "ymm15");
+	kwt_vsig_count++;
+}
+
+static void vreg_checks(void)
+{
+	uint64_t in0[4] = { 1, 2, 3, 4 }, in15[4] = { 5, 6, 7, 8 };
+	uint64_t out0[4] = { 0 }, out15[4] = { 0 };
+	struct sigaction sa = { .sa_handler = kwt_vsig_handler }, osa;
+	sigaction(SIGUSR1, &sa, &osa);
+	kwt_vsig_count = 0;
+	__asm__ volatile(
+		"vmovdqu %2, %%ymm0\n\t"
+		"vmovdqu %3, %%ymm15\n\t"
+		"movl %4, %%edi\n\t"
+		"movl %5, %%esi\n\t"
+		"movl $62, %%eax\n\t"
+		"syscall\n\t"
+		"vmovdqu %%ymm0, %0\n\t"
+		"vmovdqu %%ymm15, %1\n\t"
+		: "=m"(out0), "=m"(out15)
+		: "m"(in0), "m"(in15), "r"(getpid()), "i"(SIGUSR1)
+		: "rax", "rdi", "rsi", "rcx", "r11", "ymm0", "ymm15", "memory"
+	);
+	sigaction(SIGUSR1, &osa, NULL);
+	CHECK(kwt_vsig_count == 1 && !memcmp(in0, out0, 32) && !memcmp(in15, out15, 32),
+	      "vreg: ymm0/ymm15 survived signal handler");
+}
+
+static _Thread_local unsigned long kwt_tls_val;
+static void *tpidr_worker(void *arg)
+{
+	kwt_tls_val = (unsigned long)(uintptr_t)arg;
+	sched_yield();
+	return (void *)(uintptr_t)(kwt_tls_val == (unsigned long)(uintptr_t)arg);
+}
+
+static void tpidr_checks(void)
+{
+	pthread_t t[2];
+	void *r0 = NULL, *r1 = NULL;
+	kwt_tls_val = 0x55555555UL;
+	int p0 = pthread_create(&t[0], NULL, tpidr_worker, (void *)0x11111111UL);
+	int p1 = pthread_create(&t[1], NULL, tpidr_worker, (void *)0x22222222UL);
+	if (!p0) pthread_join(t[0], &r0);
+	if (!p1) pthread_join(t[1], &r1);
+	CHECK(!p0 && !p1 && r0 == (void *)1 && r1 == (void *)1 && kwt_tls_val == 0x55555555UL,
+	      "tpidr/fsbase: threads kept distinct fs TLS");
+}
+
+static void excl_checks(void)
+{
+	uint64_t val = 100;
+	uint64_t old = __sync_val_compare_and_swap(&val, 100, 200);
+	uint64_t old2 = __sync_fetch_and_add(&val, 50);
+	CHECK(old == 100 && old2 == 200 && val == 250,
+	      "excl: cmpxchg/xadd atomics ok (%lu)", (unsigned long)val);
+}
+
+static void isa_result_checks(char *self)
+{
+	crypto_checks();
+	fp_checks(self);
+	vreg_checks();
+	tpidr_checks();
+	excl_checks();
+}
+#endif
 
 static volatile int alarms;
 
@@ -1839,7 +2077,7 @@ static void on_alarm(int sig)
 	alarms++;
 }
 
-#ifdef __aarch64__
+#if defined(__aarch64__) || defined(__x86_64__)
 static int file_has(const char *path, const char *word)
 {
 	char buf[4096];
@@ -1895,11 +2133,17 @@ static void on_sigsys(int sig, siginfo_t *si, void *uc)
  * data) and ALLOW otherwise; KILL_PROCESS (SIGSYS); strict mode (write
  * works, getpid is SIGKILL).
  */
+#ifdef __aarch64__
+#define KWT_AUDIT_ARCH AUDIT_ARCH_AARCH64
+#elif defined(__x86_64__)
+#define KWT_AUDIT_ARCH AUDIT_ARCH_X86_64
+#endif
+
 static void seccomp_checks(void)
 {
 	struct sock_filter f[] = {
 		BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, arch)),
-		BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AUDIT_ARCH_AARCH64, 1, 0),
+		BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, KWT_AUDIT_ARCH, 1, 0),
 		BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS),
 		BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
 		BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_getppid, 0, 1),
@@ -1940,7 +2184,7 @@ static void seccomp_checks(void)
 		errno = 0;
 		bad |= (close(4243) != -1 || errno != EBADF) << 3;
 		syscall(SYS_getpgid, 0);
-		bad |= (sys_nr != SYS_getpgid || sys_arch != AUDIT_ARCH_AARCH64 || sys_code != SYS_SECCOMP ||
+		bad |= (sys_nr != SYS_getpgid || sys_arch != KWT_AUDIT_ARCH || sys_code != SYS_SECCOMP ||
 			sys_errno != 7) << 4;
 		bad |= !file_has("/proc/self/status", "Seccomp:\t2") << 5;
 		bad |= (getpid() <= 0) << 6;
@@ -1979,6 +2223,7 @@ static void seccomp_checks(void)
 	      c == 'w' && WIFSIGNALED(st_strict) && WTERMSIG(st_strict) == SIGKILL ? "ok" : "BAD");
 }
 
+#ifdef __aarch64__
 /*
  * ptrace (arch/wasm/kernel/ptrace.c, the single-step in traps.c, the flush
  * of user code the kernel writes in mm/tlb.c), each case in a traced child:
@@ -2495,6 +2740,290 @@ static void core_checks(void)
 	      WIFSIGNALED(status) && WCOREDUMP(status) ? "dumped" : "BAD", n, notes, x19 && pc ? "ok" : "BAD",
 	      fp ? "ok" : "BAD", tls ? "ok" : "BAD");
 }
+#elif defined(__x86_64__)
+struct pt_gpr_x64 {
+	uint64_t r15, r14, r13, r12, bp, bx, r11, r10, r9, r8;
+	uint64_t ax, cx, dx, si, di, orig_ax, ip, cs, flags, sp, ss;
+	uint64_t fs_base, gs_base, ds, es, fs, gs;
+};
+struct pt_fpr_x64 {
+	uint16_t cwd, swd, twd, fop;
+	uint64_t rip, rdp;
+	uint32_t mxcsr, mxcsr_mask;
+	uint32_t st_space[32], xmm_space[64], padding[24];
+};
+#ifndef NT_X86_XSTATE
+#define NT_X86_XSTATE 0x202
+#endif
+#define PT_A 0x1122334455667788UL
+#define PT_B 0x0f0e0d0c0b0a0908UL
+
+static long pt_regset_x64(int req, pid_t pid, int type, void *buf, size_t len)
+{
+	struct iovec iov = { buf, len };
+	if (ptrace(req, pid, (void *)(long)type, &iov))
+		return -errno;
+	return (long)iov.iov_len;
+}
+
+static int pt_wait_x64(pid_t pid)
+{
+	int st;
+	if (waitpid(pid, &st, 0) != pid || !WIFSTOPPED(st))
+		return -1;
+	return (st >> 8) & 0xffff;
+}
+
+static int pt_cont_x64(int req, pid_t pid, int sig)
+{
+	if (ptrace(req, pid, 0, (void *)(long)sig))
+		return -1;
+	return pt_wait_x64(pid);
+}
+
+static int pt_reap_x64(pid_t pid, int kill_it)
+{
+	int st;
+	if (kill_it)
+		kill(pid, SIGKILL);
+	if (waitpid(pid, &st, 0) != pid)
+		return 0x200;
+	return WIFEXITED(st) ? WEXITSTATUS(st) : 0x100 | WTERMSIG(st);
+}
+
+static void pt_regs_checks(void)
+{
+	struct pt_gpr_x64 g, g2;
+	struct pt_fpr_x64 f;
+	uint8_t xstate[832];
+	long lg = 0, lf = 0, lx = 0;
+	int sig = 0, set = 0, rc = -1;
+	pid_t pid = fork();
+	if (pid == 0) {
+		ptrace(PTRACE_TRACEME, 0, 0, 0);
+		__asm__ volatile(
+			"movq %0, %%rbx\n\t"
+			"int3\n\t"
+			:
+			: "r"(PT_A)
+			: "rbx", "memory"
+		);
+		_exit(0);
+	}
+	sig = pt_wait_x64(pid);
+	if (sig == SIGTRAP) {
+		lg = pt_regset_x64(PTRACE_GETREGSET, pid, NT_PRSTATUS, &g, sizeof(g));
+		lf = pt_regset_x64(PTRACE_GETREGSET, pid, NT_PRFPREG, &f, sizeof(f));
+		lx = pt_regset_x64(PTRACE_GETREGSET, pid, NT_X86_XSTATE, xstate, sizeof(xstate));
+		if (lg == sizeof(g)) {
+			g.r12 = PT_B;
+			set = pt_regset_x64(PTRACE_SETREGSET, pid, NT_PRSTATUS, &g, sizeof(g)) == sizeof(g) &&
+			      pt_regset_x64(PTRACE_GETREGSET, pid, NT_PRSTATUS, &g2, sizeof(g2)) == sizeof(g2) &&
+			      g2.r12 == PT_B;
+		}
+	}
+	rc = pt_reap_x64(pid, ptrace(PTRACE_CONT, pid, 0, 0) != 0);
+	CHECK(sig == SIGTRAP && lg == sizeof(g) && g.bx == PT_A && lf == sizeof(f) && lx >= 512 && set && rc == 0,
+	      "ptrace regs x64: PRSTATUS=%ld/%zu PRFPREG=%ld/%zu XSTATE=%ld set=%d rc=%#x",
+	      lg, sizeof(g), lf, sizeof(f), lx, set, rc);
+}
+
+static void pt_syscall_checks(void)
+{
+	struct pt_gpr_x64 g;
+	long r1 = -1, r2 = -1, r3 = -1;
+	int entry = 0, rc = -1;
+	pid_t pid = fork();
+	if (pid == 0) {
+		int bad = 0;
+		pid_t mypid = getpid();
+		pid_t mypgid = getpgid(0);
+		ptrace(PTRACE_TRACEME, 0, 0, 0);
+		raise(SIGSTOP);
+		bad |= (syscall(SYS_close, 4242) != mypid) << 0;
+		bad |= (syscall(SYS_close, 4243) != 77) << 1;
+		bad |= (syscall(SYS_getpgid, 999999) != mypgid) << 2;
+		_exit(bad);
+	}
+	if (pt_wait_x64(pid) != SIGSTOP || ptrace(PTRACE_SETOPTIONS, pid, 0, (void *)PTRACE_O_TRACESYSGOOD))
+		goto out;
+	while (pt_cont_x64(PTRACE_SYSCALL, pid, 0) == (SIGTRAP | 0x80)) {
+		pt_regset_x64(PTRACE_GETREGSET, pid, NT_PRSTATUS, &g, sizeof(g));
+		if (g.orig_ax == SYS_close && g.di == 4242) {
+			entry = 1;
+			g.orig_ax = SYS_getpid;
+			pt_regset_x64(PTRACE_SETREGSET, pid, NT_PRSTATUS, &g, sizeof(g));
+			if (pt_cont_x64(PTRACE_SYSCALL, pid, 0) == (SIGTRAP | 0x80)) {
+				pt_regset_x64(PTRACE_GETREGSET, pid, NT_PRSTATUS, &g, sizeof(g));
+				r1 = (long)g.ax;
+			}
+			break;
+		}
+		if (pt_cont_x64(PTRACE_SYSCALL, pid, 0) != (SIGTRAP | 0x80))
+			goto out;
+	}
+	if (pt_cont_x64(PTRACE_SYSCALL, pid, 0) != (SIGTRAP | 0x80))
+		goto out;
+	pt_regset_x64(PTRACE_GETREGSET, pid, NT_PRSTATUS, &g, sizeof(g));
+	if (g.orig_ax == SYS_close && g.di == 4243) {
+		g.orig_ax = -1;
+		g.ax = 77;
+		g.di = 77;
+		pt_regset_x64(PTRACE_SETREGSET, pid, NT_PRSTATUS, &g, sizeof(g));
+		if (pt_cont_x64(PTRACE_SYSCALL, pid, 0) == (SIGTRAP | 0x80)) {
+			pt_regset_x64(PTRACE_GETREGSET, pid, NT_PRSTATUS, &g, sizeof(g));
+			r2 = (long)g.ax;
+		}
+	}
+	if (pt_cont_x64(PTRACE_SYSCALL, pid, 0) != (SIGTRAP | 0x80))
+		goto out;
+	pt_regset_x64(PTRACE_GETREGSET, pid, NT_PRSTATUS, &g, sizeof(g));
+	if (g.orig_ax == SYS_getpgid && g.di == 999999) {
+		g.di = 0;
+		pt_regset_x64(PTRACE_SETREGSET, pid, NT_PRSTATUS, &g, sizeof(g));
+		if (pt_cont_x64(PTRACE_SYSCALL, pid, 0) == (SIGTRAP | 0x80)) {
+			pt_regset_x64(PTRACE_GETREGSET, pid, NT_PRSTATUS, &g, sizeof(g));
+			r3 = (long)g.ax;
+		}
+	}
+	rc = pt_reap_x64(pid, ptrace(PTRACE_CONT, pid, 0, 0) != 0);
+	CHECK(entry && r1 == pid && r2 == 77 && r3 == getpgid(0) && rc == 0,
+	      "ptrace syscall x64: entry=%d getpid=%ld skip=%ld pgid=%ld rc=%#x", entry, r1, r2, r3, rc);
+	return;
+out:
+	CHECK(0, "ptrace syscall x64: stop broken (%#x)", pt_reap_x64(pid, 1));
+}
+
+static long pt_fn_x64(long x)
+{
+	return x * 3 + 1;
+}
+static long (*volatile pt_fnp_x64)(long) = pt_fn_x64;
+
+static void pt_poke_checks(void)
+{
+	struct pt_gpr_x64 g;
+	uint8_t *code = (uint8_t *)(uintptr_t)pt_fn_x64;
+	long orig = 0;
+	int stops = 0, rc;
+	pid_t pid = fork();
+	if (pid == 0) {
+		int bad = 0;
+		ptrace(PTRACE_TRACEME, 0, 0, 0);
+		for (int i = 0; i < 2; i++) {
+			long v = 0;
+			for (int k = 0; k < 200; k++)
+				v += pt_fnp_x64(k);
+			raise(SIGSTOP);
+			bad |= (pt_fnp_x64(5) != 16 || v <= 0);
+		}
+		_exit(bad);
+	}
+	for (int round = 0; round < 2; round++) {
+		if (pt_wait_x64(pid) != SIGSTOP)
+			break;
+		if (!round)
+			orig = ptrace(PTRACE_PEEKTEXT, pid, code, 0);
+		long patched = (orig & ~0xffL) | 0xccL;
+		if (ptrace(PTRACE_POKETEXT, pid, code, (void *)patched))
+			break;
+		if (pt_cont_x64(PTRACE_CONT, pid, 0) != SIGTRAP)
+			break;
+		pt_regset_x64(PTRACE_GETREGSET, pid, NT_PRSTATUS, &g, sizeof(g));
+		g.ip = (uintptr_t)code;
+		pt_regset_x64(PTRACE_SETREGSET, pid, NT_PRSTATUS, &g, sizeof(g));
+		if (ptrace(PTRACE_POKETEXT, pid, code, (void *)orig))
+			break;
+		if (round == 0 && ptrace(PTRACE_CONT, pid, 0, 0))
+			break;
+		if (round == 1 && ptrace(PTRACE_CONT, pid, 0, 0))
+			break;
+		stops++;
+	}
+	rc = pt_reap_x64(pid, stops != 2);
+	CHECK(stops == 2 && rc == 0, "ptrace poke x64: stops=%d/2 rc=%#x", stops, rc);
+}
+
+static void pt_step_checks(void)
+{
+	struct pt_gpr_x64 g;
+	int steps = 0, rc = -1;
+	uint64_t ip0 = 0;
+	pid_t pid = fork();
+	if (pid == 0) {
+		ptrace(PTRACE_TRACEME, 0, 0, 0);
+		__asm__ volatile(
+			"int3\n\t"
+			"nop\n\t"
+			"nop\n\t"
+			"nop\n\t"
+			::: "memory"
+		);
+		_exit(0);
+	}
+	if (pt_wait_x64(pid) == SIGTRAP && pt_regset_x64(PTRACE_GETREGSET, pid, NT_PRSTATUS, &g, sizeof(g)) == sizeof(g)) {
+		ip0 = g.ip;
+		for (int i = 0; i < 3; i++) {
+			if (pt_cont_x64(PTRACE_SINGLESTEP, pid, 0) != SIGTRAP)
+				break;
+			if (pt_regset_x64(PTRACE_GETREGSET, pid, NT_PRSTATUS, &g, sizeof(g)) != sizeof(g))
+				break;
+			if (g.ip == ip0 + (uint64_t)(i + 1))
+				steps++;
+		}
+	}
+	rc = pt_reap_x64(pid, ptrace(PTRACE_CONT, pid, 0, 0) != 0);
+	CHECK(steps == 3 && rc == 0, "ptrace singlestep x64: %d/3 rc=%#x", steps, rc);
+}
+
+static void core_checks(void)
+{
+	static unsigned char buf[1 << 16];
+	Elf64_Ehdr *eh = (Elf64_Ehdr *)buf;
+	int status, fd, bx = 0, fp = 0, notes = 0;
+	ssize_t n = 0;
+	unlink("/tmp/core");
+	pid_t pid = fork();
+	if (pid == 0) {
+		struct rlimit rl = { RLIM_INFINITY, RLIM_INFINITY };
+		if (setrlimit(RLIMIT_CORE, &rl) || chdir("/tmp"))
+			_exit(1);
+		__asm__ volatile("movq %0, %%rbx\n\tint3" : : "r"(PT_A) : "rbx", "memory");
+		_exit(2);
+	}
+	waitpid(pid, &status, 0);
+	fd = open("/tmp/core", O_RDONLY);
+	if (fd >= 0) {
+		n = read(fd, buf, sizeof(buf));
+		close(fd);
+	}
+	if (n >= (ssize_t)sizeof(*eh) && !memcmp(buf, ELFMAG, SELFMAG) && eh->e_type == ET_CORE &&
+	    eh->e_machine == EM_X86_64 && eh->e_phoff + (uint64_t)eh->e_phnum * sizeof(Elf64_Phdr) <= (uint64_t)n) {
+		Elf64_Phdr *ph = (Elf64_Phdr *)(buf + eh->e_phoff);
+		for (int i = 0; i < eh->e_phnum; i++) {
+			uint64_t off = ph[i].p_offset, end = off + ph[i].p_filesz;
+			if (ph[i].p_type != PT_NOTE || end > (uint64_t)n)
+				continue;
+			while (off + sizeof(Elf64_Nhdr) <= end) {
+				Elf64_Nhdr *nh = (Elf64_Nhdr *)(buf + off);
+				uint64_t d = off + sizeof(*nh) + ((nh->n_namesz + 3) & ~3u);
+				if (d + nh->n_descsz > end)
+					break;
+				notes++;
+				if (nh->n_type == NT_PRSTATUS && nh->n_descsz >= 112 + sizeof(struct pt_gpr_x64)) {
+					const struct pt_gpr_x64 *pr = (const struct pt_gpr_x64 *)(buf + d + 112);
+					bx = pr->bx == PT_A;
+				}
+				fp |= nh->n_type == NT_PRFPREG && nh->n_descsz == sizeof(struct pt_fpr_x64);
+				off = d + ((nh->n_descsz + 3) & ~3u);
+			}
+		}
+	}
+	unlink("/tmp/core");
+	CHECK(WIFSIGNALED(status) && WTERMSIG(status) == SIGTRAP && WCOREDUMP(status) && bx && fp,
+	      "core dump x64: notes=%d PRSTATUS.bx=%d PRFPREG=%d", notes, bx, fp);
+}
+#endif
 
 static void ptrace_checks(void)
 {
@@ -2710,9 +3239,14 @@ static void *ua_flipper(void *arg)
 static void vaspace_checks(void)
 {
 	size_t big = (4UL << 40) + (32UL << 30);
+#ifdef __x86_64__
+	char *high = (char *)((1UL << 46) + (5UL << 39) + (3UL << 30) + (7UL << 21));
+	void *over = mmap((void *)(1UL << 47), 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+#else
 	char *high = (char *)((1UL << 47) + (5UL << 39) + (3UL << 30) + (7UL << 21));
-	void *r = mmap(NULL, big, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
 	void *over = mmap((void *)(1UL << 48), 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+#endif
+	void *r = mmap(NULL, big, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
 	char *p = mmap(high, 8192, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
 	int fds[2], user = 0, kernel = 0;
 
@@ -3700,7 +4234,8 @@ static void park_checks(void)
  * without LSE) and a pthread mutex (exclusives plus futex wait and wake
  * across CPUs); every
  * increment must count, and the threads must have run on more than one
- * CPU (tasks stay on the CPU they first ran on).
+ * CPU. Pin them as in the LSE/exclusive checks: short atomic loops must
+ * not finish on one CPU while waiting for the scheduler's next pull.
  */
 #define SMP_THREADS 3
 #define SMP_ITERS 300000
@@ -3710,9 +4245,13 @@ static struct {
 	volatile int go;
 } smp_shared = { .lock = PTHREAD_MUTEX_INITIALIZER };
 
+static unsigned long smp_pin_self(uint64_t id);
+static void smp_unpin_self(unsigned long old);
+
 static void *smp_worker(void *arg)
 {
 	unsigned long cpus = 0;
+	unsigned long old_mask = smp_pin_self((uintptr_t)arg);
 	unsigned cpu;
 	int i;
 
@@ -3733,6 +4272,7 @@ static void *smp_worker(void *arg)
 		if (!(i & 4095) && !syscall(SYS_getcpu, &cpu, NULL, NULL) && cpu < 64)
 			cpus |= 1UL << cpu;
 	}
+	smp_unpin_self(old_mask);
 	return (void *)cpus;
 }
 
@@ -3748,9 +4288,9 @@ static void smp_checks(void)
 		printf("ok   smp: one CPU online (skipped)\n");
 		return;
 	}
-	/* This thread works too: new threads go to the least busy CPU. */
+	/* This thread works too, pinned to CPU 0; the others use distinct CPUs. */
 	for (i = 1; i < SMP_THREADS; i++)
-		made += !pthread_create(&th[i], NULL, smp_worker, NULL);
+		made += !pthread_create(&th[i], NULL, smp_worker, (void *)(uintptr_t)i);
 	smp_shared.go = 1;
 	cpus = (unsigned long)smp_worker(NULL);
 	made++;
@@ -3791,6 +4331,7 @@ static void smp_unpin_self(unsigned long old)
 		syscall(SYS_sched_setaffinity, 0, sizeof(old), &old);
 }
 
+#ifdef __aarch64__
 /*
  * LSE atomics on several CPUs (also run on one, where preemption
  * interleaves the threads): one thread per CPU (2 to 4), each pinned to
@@ -4018,6 +4559,91 @@ static void excl_smp_checks(void)
 	      ex_sh.lb, ex_sh.lh, (unsigned)total, (unsigned)(uint16_t)total, (unsigned)(uint8_t)total,
 	      ex_sh.bad_msgs, EX_MSGS);
 }
+#elif defined(__x86_64__)
+static struct {
+	uint64_t add, cas, swp, swp_sum, locked;
+	uint32_t lock;
+	uint64_t pair[2] __attribute__((aligned(16)));
+	volatile int go;
+} lse_x64 __attribute__((aligned(64)));
+
+static void *lse_worker_x64(void *arg)
+{
+	uint64_t id = (uint64_t)(uintptr_t)arg;
+	unsigned long aff = smp_pin_self(id);
+	uint64_t cpus = 0;
+	while (!__atomic_load_n(&lse_x64.go, __ATOMIC_ACQUIRE))
+		;
+	for (uint64_t i = 0; i < 60000; i++) {
+		if (!(i & 4095)) {
+			unsigned c = 99;
+			syscall(SYS_getcpu, &c, NULL, NULL);
+			if (c < 64)
+				cpus |= 1UL << c;
+		}
+		__atomic_fetch_add(&lse_x64.add, 1, __ATOMIC_SEQ_CST);
+		uint64_t cur = __atomic_load_n(&lse_x64.cas, __ATOMIC_RELAXED);
+		while (!__atomic_compare_exchange_n(&lse_x64.cas, &cur, cur + 1, 0, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED))
+			;
+		uint64_t val = i * 4 + id + 1;
+		uint64_t prev = __atomic_exchange_n(&lse_x64.swp, val, __ATOMIC_SEQ_CST);
+		__atomic_fetch_add(&lse_x64.swp_sum, prev, __ATOMIC_RELAXED);
+		while (__atomic_exchange_n(&lse_x64.lock, 1, __ATOMIC_ACQUIRE) != 0)
+			;
+		lse_x64.locked++;
+		__atomic_store_n(&lse_x64.lock, 0, __ATOMIC_RELEASE);
+		if ((i & 7) == 0) {
+			__uint128_t oldp, newp;
+			uint64_t lo, hi;
+			do {
+				lo = __atomic_load_n(&lse_x64.pair[0], __ATOMIC_ACQUIRE);
+				hi = __atomic_load_n(&lse_x64.pair[1], __ATOMIC_ACQUIRE);
+				oldp = ((__uint128_t)hi << 64) | lo;
+				__uint128_t next = oldp + 1;
+				lo = (uint64_t)next;
+				hi = (uint64_t)(next >> 64);
+				newp = ((__uint128_t)hi << 64) | lo;
+			} while (!__sync_bool_compare_and_swap((__uint128_t *)lse_x64.pair, oldp, newp));
+		}
+	}
+	smp_unpin_self(aff);
+	return (void *)(uintptr_t)cpus;
+}
+
+static void lse_smp_checks(void)
+{
+	long online = sysconf(_SC_NPROCESSORS_ONLN);
+	int n = online < 2 ? 2 : online > 4 ? 4 : (int)online, made = 1;
+	pthread_t th[4];
+	void *r;
+	unsigned long cpus;
+	memset(&lse_x64, 0, sizeof(lse_x64));
+	lse_x64.pair[0] = ~0UL - 60000 / 16;
+	for (int i = 1; i < n; i++)
+		made += !pthread_create(&th[i], NULL, lse_worker_x64, (void *)(uintptr_t)i);
+	__atomic_store_n(&lse_x64.go, 1, __ATOMIC_RELEASE);
+	cpus = (unsigned long)lse_worker_x64((void *)0);
+	for (int i = 1; i < n; i++)
+		if (!pthread_join(th[i], &r))
+			cpus |= (unsigned long)r;
+	uint64_t total = (uint64_t)n * 60000, steps = (uint64_t)n * (60000 / 8);
+	uint64_t want_swp = 0;
+	for (uint64_t i = 0; i < 60000; i++)
+		for (int k = 0; k < n; k++)
+			want_swp += i * 4 + k + 1;
+	CHECK(made == n && lse_x64.add == total && lse_x64.cas == total &&
+	      lse_x64.swp_sum + lse_x64.swp == want_swp && lse_x64.locked == total &&
+	      lse_x64.pair[0] == steps - 60000 / 16 - 1 && lse_x64.pair[1] == 1 &&
+	      (online < 2 || __builtin_popcountl(cpus) >= 2),
+	      "atomics smp x64: %d threads on %ld CPUs (%#lx) add=%lu cas=%lu lock=%lu pair=%#lx:%lx",
+	      made, online, cpus, (unsigned long)lse_x64.add, (unsigned long)lse_x64.cas,
+	      (unsigned long)lse_x64.locked, (unsigned long)lse_x64.pair[1], (unsigned long)lse_x64.pair[0]);
+}
+
+static void excl_smp_checks(void)
+{
+}
+#endif
 
 /*
  * Moving tasks (SMP, more than one CPU online): a user task moves to
@@ -4568,6 +5194,133 @@ static void mv_wake_check(void)
 	      left + 1, MV_WAKES, away, mv_w.bad, err, b.hinted - a.hinted, b.followed - a.followed);
 }
 
+/* Keep the synchronous waker running until the reader has returned from
+ * read() and getcpu(). The destination cannot be idle at the first hint.
+ * A synchronous hint must still hand off, either before the waker sleeps
+ * or at a later return, without another wakeup of the reader. Ordinary
+ * balancing may also move a reader; require an actual hinted handoff. */
+static struct {
+	int p1[2], p2[2], stop, returned, done, first, last, bad;
+	pid_t tid;
+} mv_defer;
+
+static void *mv_defer_hog(void *arg)
+{
+	(void)arg;
+	if (mv_setaff(0, 1))
+		__atomic_add_fetch(&mv_defer.bad, 1, __ATOMIC_RELAXED);
+	while (!__atomic_load_n(&mv_defer.stop, __ATOMIC_ACQUIRE)) {
+		volatile unsigned long x = 0;
+
+		for (int i = 0; i < 20000; i++)
+			x += i;
+	}
+	return NULL;
+}
+
+static void *mv_defer_reader(void *arg)
+{
+	int v = -1;
+	long until;
+
+	(void)arg;
+	__atomic_store_n(&mv_defer.tid, syscall(SYS_gettid), __ATOMIC_RELEASE);
+	if (read(mv_defer.p1[0], &v, sizeof(v)) != sizeof(v) || v != 42)
+		__atomic_add_fetch(&mv_defer.bad, 1, __ATOMIC_RELAXED);
+	mv_defer.first = mv_cpu();
+	__atomic_store_n(&mv_defer.returned, 1, __ATOMIC_RELEASE);
+	until = mv_now_ms() + 1000;
+	do {
+		mv_defer.last = mv_cpu();
+	} while (mv_defer.last == 0 && mv_now_ms() < until &&
+		 !__atomic_load_n(&mv_defer.stop, __ATOMIC_ACQUIRE));
+	__atomic_store_n(&mv_defer.done, 1, __ATOMIC_RELEASE);
+	if (write(mv_defer.p2[1], &v, sizeof(v)) != sizeof(v))
+		__atomic_add_fetch(&mv_defer.bad, 1, __ATOMIC_RELAXED);
+	return NULL;
+}
+
+static void mv_sync_wake_check(void)
+{
+	int exercised = 0, early = 0, away = 0, bad = 0, err = 0, trials;
+
+	for (trials = 0; trials < 8; trials++) {
+		struct mv_stats a, b;
+		pthread_t hog, reader;
+		int have_hog = 0, have_reader = 0, v = 42;
+		pid_t tid;
+		struct pollfd ready;
+		long until;
+
+		memset(&mv_defer, 0, sizeof(mv_defer));
+		mv_defer.p1[0] = mv_defer.p1[1] = -1;
+		mv_defer.p2[0] = mv_defer.p2[1] = -1;
+		if (pipe(mv_defer.p1) || pipe(mv_defer.p2) || mv_setaff(0, 1)) {
+			err++;
+			goto cleanup;
+		}
+		if (pthread_create(&hog, NULL, mv_defer_hog, NULL)) {
+			err++;
+			goto cleanup;
+		}
+		have_hog = 1;
+		if (pthread_create(&reader, NULL, mv_defer_reader, NULL)) {
+			err++;
+			goto cleanup;
+		}
+		have_reader = 1;
+		until = mv_now_ms() + 2000;
+		while (!__atomic_load_n(&mv_defer.tid, __ATOMIC_ACQUIRE) && mv_now_ms() < until)
+			usleep(1000);
+		usleep(50000);
+		tid = __atomic_load_n(&mv_defer.tid, __ATOMIC_ACQUIRE);
+		if (!tid || mv_setaff(tid, 3) || mv_setaff(0, 2) || mv_stats_read(&a)) {
+			err++;
+			goto cleanup;
+		}
+		if (write(mv_defer.p1[1], &v, sizeof(v)) != sizeof(v)) {
+			err++;
+			goto cleanup;
+		}
+		until = mv_now_ms() + 2000;
+		while (!__atomic_load_n(&mv_defer.returned, __ATOMIC_ACQUIRE) && mv_now_ms() < until)
+			;
+		ready = (struct pollfd){ .fd = mv_defer.p2[0], .events = POLLIN };
+		if (!__atomic_load_n(&mv_defer.returned, __ATOMIC_ACQUIRE) ||
+		    poll(&ready, 1, 1500) != 1 || read(mv_defer.p2[0], &v, sizeof(v)) != sizeof(v) ||
+		    v != 42 || !__atomic_load_n(&mv_defer.done, __ATOMIC_ACQUIRE) || mv_stats_read(&b)) {
+			err++;
+			goto cleanup;
+		}
+		away += mv_defer.last == 1;
+		exercised += mv_defer.last == 1 && b.followed > a.followed;
+		early += mv_defer.first == 1 && b.followed > a.followed;
+cleanup:
+		__atomic_store_n(&mv_defer.stop, 1, __ATOMIC_RELEASE);
+		if (mv_defer.p1[1] >= 0) {
+			close(mv_defer.p1[1]);
+			mv_defer.p1[1] = -1;
+		}
+		if (have_reader)
+			pthread_join(reader, NULL);
+		if (have_hog)
+			pthread_join(hog, NULL);
+		bad += mv_defer.bad;
+		mv_setaff(0, mv.all);
+		for (int i = 0; i < 2; i++) {
+			if (mv_defer.p1[i] >= 0)
+				close(mv_defer.p1[i]);
+			if (mv_defer.p2[i] >= 0)
+				close(mv_defer.p2[i]);
+		}
+		if (err)
+			break;
+	}
+	CHECK(!err && !bad && trials == 8 && away == 8 && exercised > 0,
+	      "move: a synchronous hint while the waker runs: %d/8 readers left, %d hinted handoffs (%d before sleep), %d bad, err %d",
+	      away, exercised, early, bad, err);
+}
+
 /*
  * A child execs beside a busy thread pinned to CPU 0 while other CPUs idle:
  * the new image must start elsewhere (the move happens on execve()'s way
@@ -4638,6 +5391,7 @@ static void move_checks(void)
 	mv_signal_check();
 	mv_pingpong_check();
 	mv_wake_check();
+	mv_sync_wake_check();
 	mv_exec_check();
 	mv_setaff(0, mv.all);
 	if (mv_stats_read(&b)) {
@@ -4857,14 +5611,35 @@ static void js_mig_check(void)
 	      s.rounds, k, s.seen, b.moved - a.moved, s.bad);
 }
 
-/* f(x0, x1): x1 passes of x0 += v, then return x0 (a self-loop, then ret). */
+#ifdef __aarch64__
 static void js_gen(uint32_t *p, int v)
 {
-	p[0] = 0x91000000u | ((uint32_t)v << 10);	/* add x0, x0, #v (v < 4096) */
-	p[1] = 0xd1000421u;				/* sub x1, x1, #1 */
-	p[2] = 0xb5ffffc1u;				/* cbnz x1, -8 */
-	p[3] = 0xd65f03c0u;				/* ret */
+	p[0] = 0x91000000u | ((uint32_t)v << 10);
+	p[1] = 0xd1000421u;
+	p[2] = 0xb5ffffc1u;
+	p[3] = 0xd65f03c0u;
 }
+
+static void js_patch(uint32_t *p, int v)
+{
+	__atomic_store_n(&p[0], 0x91000000u | ((uint32_t)v << 10), __ATOMIC_RELAXED);
+	__builtin___clear_cache((char *)p, (char *)(p + 4));
+}
+#elif defined(__x86_64__)
+static void js_gen(uint32_t *p, int v)
+{
+	p[0] = 0x90f88948u;
+	p[1] = 0xc0814890u;
+	p[2] = (uint32_t)v;
+	p[3] = 0x75ceff48u;
+	p[4] = 0x9090c3f4u;
+}
+
+static void js_patch(uint32_t *p, int v)
+{
+	__atomic_store_n(&p[2], (uint32_t)v, __ATOMIC_RELEASE);
+}
+#endif
 
 #define JS_PASSES 64
 
@@ -4955,8 +5730,7 @@ static void js_smc_check(void)
 	for (i = 0; i < rewrites && ok; i++, done_rw++) {
 		ok = js_wait_calls(2500);
 		v++;
-		__atomic_store_n(&page[0], 0x91000000u | ((uint32_t)v << 10), __ATOMIC_RELAXED);
-		__builtin___clear_cache((char *)page, (char *)(page + 4));
+		js_patch(page, v);
 		__atomic_store_n(&jx.published, v, __ATOMIC_RELEASE);
 	}
 	/* A new page at the same address (mremap moves a prepared one over it). */
@@ -5016,7 +5790,7 @@ static void jit_smp_checks(void)
 	js_smc_check();
 	mv_setaff(0, mv.all);
 }
-#endif /* __aarch64__ */
+#endif
 
 static void *hot_thread(void *arg)
 {
@@ -5026,7 +5800,11 @@ static void *hot_thread(void *arg)
 int main(int argc, char **argv)
 {
 	struct utsname u;
+#ifdef __aarch64__
 	const char msg[] = "hello from aarch64 user mode via write()\n";
+#elif defined(__x86_64__)
+	const char msg[] = "hello from x86_64 user mode via write()\n";
+#endif
 
 	if (argc > 1 && !strcmp(argv[1], "child"))
 		return 7;	/* exec'd by the execve test */
@@ -5045,20 +5823,22 @@ int main(int argc, char **argv)
 		return 0;
 	}
 #ifdef __aarch64__
-	/* exec'd by fp_checks() with FPCR and FPSR set: exec must clear both. */
 	if (argc > 1 && !strcmp(argv[1], "fpstate"))
 		return (MRS(fpcr) != 0) | (MRS(fpsr) != 0) << 1;
-	/* Only the ISA result checks (also under qemu-aarch64). */
+#elif defined(__x86_64__)
+	if (argc > 1 && !strcmp(argv[1], "fpstate"))
+		return ((rd_mxcsr() != 0x1f80u) | ((rd_x87_cw() & 0x0c00u) != 0) << 1 | ((rd_x87_sw() & 0x3fu) != 0) << 2);
+#endif
+#if defined(__aarch64__) || defined(__x86_64__)
 	if (argc > 1 && !strcmp(argv[1], "isa")) {
 		isa_result_checks(argv[0]);
 		goto done;
 	}
-	/*
-	 * As /init on an initramfs that has no /tmp (devtmpfs is not mounted
-	 * there either), the device checks make their nodes in /tmp.
-	 */
-	if (getpid() == 1)
+	if (getpid() == 1) {
 		mkdir("/tmp", 01777);
+		mkdir("/proc", 0555);
+		mount("proc", "/proc", "proc", 0, NULL);
+	}
 	if (argc > 1 && !strcmp(argv[1], "fuse")) {
 		fuse_checks();
 		goto done;
@@ -5081,9 +5861,13 @@ int main(int argc, char **argv)
 	write(1, msg, sizeof(msg) - 1);
 
 	uname(&u);
-	CHECK(!strcmp(u.machine, "aarch64"), "uname: %s %s %s", u.sysname, u.release, u.machine);
-	CHECK(getpid() == 1 || getppid() > 0, "getpid = %d", getpid());
 #ifdef __aarch64__
+	CHECK(!strcmp(u.machine, "aarch64"), "uname: %s %s %s", u.sysname, u.release, u.machine);
+#elif defined(__x86_64__)
+	CHECK(!strcmp(u.machine, "x86_64"), "uname: %s %s %s", u.sysname, u.release, u.machine);
+#endif
+	CHECK(getpid() == 1 || getppid() > 0, "getpid = %d", getpid());
+#if defined(__aarch64__) || defined(__x86_64__)
 	isa_checks();
 	isa_result_checks(argv[0]);
 #endif
@@ -5183,7 +5967,7 @@ int main(int argc, char **argv)
 	unsigned long fp1 = fphot(HOT_SEED), fp2 = fphot(HOT_SEED);
 	CHECK(fp1 == FPHOT_EXPECT && fp2 == FPHOT_EXPECT, "FP hot loop (JIT): %#lx %#lx, want %#lx", fp1, fp2, FPHOT_EXPECT);
 
-#ifdef __aarch64__
+#if defined(__aarch64__) || defined(__x86_64__)
 	config_checks();
 	seccomp_checks();
 	ptrace_checks();

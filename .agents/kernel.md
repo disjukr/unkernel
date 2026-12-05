@@ -45,23 +45,27 @@ kernel/build.sh patches  # kernel/tools/export-patches.sh: the patches and serie
 
 - One patch per piece, in this order: generic changes (Joel's two, stock
   LLVM, the mm changes (`VMALLOC_FLAT`, FUSE readdir replies of one page
-  with it, percpu-km with it, BPF arena
-  maps left out with it, the `folio_ref_add()` skip, `drop_caches()`
-  for callers in the kernel), `BPF_CGDEV_ONLY` (a bpf(2) for cgroup
-  device filters only), 9p `metatimeout`, the kthread park
-  points, the random vmfork reseed, the sched, kthread, workqueue and
-  csd hooks for tasks that stay on their CPU, the `cond_resched()` poll, the switch for NET_DEVMEM, the
+  with it, percpu-km with it, BPF arena maps left out with it, the
+  `folio_ref_add()` skip, `drop_caches()` for callers in the kernel, and
+  erofs without vmap for it), `BPF_CGDEV_ONLY` (a bpf(2) for cgroup
+  device filters only), 9p `metatimeout`, the kthread park points, the
+  random vmfork reseed, the sched, kthread, workqueue and csd hooks for
+  tasks that stay on their CPU, the `cond_resched()` poll, the switch for
+  NET_DEVMEM, the
   configurable default conntrack hash size and number of dummy
-  devices, the switches for
+  devices, the packed epoll events and the strict seccomp syscalls of
+  x86-64 tasks, the switches for
   DRM_PANEL_BRIDGE, DRM_DDC and DRM_HDMI_INFOFRAMES, the virtio-gpu
   damage-clip backports and capset wait); the arch (everything in
   `arch/wasm` but its configs, with hvc_wasm: UP and SMP, the arm64 user
-  ABI, parking and snapshots, pc sampling); each driver, with its SMP
+  ABI, parking and snapshots, pc sampling), then the x86-64 user ABI
+  beside it (`wasm: run x86-64 user space beside arm64`); each driver, with its SMP
   part (kwblk, kwnet, kwfb, kwinput, sysrq, kwsnd, kwcam, kwvsock, kwshm,
   kwvirtio, kwserial, kwbt, kwusb); and last `kw_defconfig` with `kw_smp.config`.
 - A fix or an extension of a piece is a `git commit --fixup` of its patch,
   autosquashed: an arch, arm64 or kwemu ABI change is a fixup of `wasm:
-  add the Wasm (WebAssembly) architecture`, a config change one of `wasm:
+  add the Wasm (WebAssembly) architecture` (an x86-64 one of `wasm: run
+  x86-64 user space beside arm64`), a config change one of `wasm:
   add kw_defconfig`. A new piece (a driver, a generic change) is a new
   patch placed with its kind, with a kernel-style subject (`wasm: ...`);
   its config options go in the `kw_defconfig` patch. Each patch need not
@@ -98,6 +102,7 @@ kernel/build.sh patches  # kernel/tools/export-patches.sh: the patches and serie
 | arm64 `mmap`, `personality` | `arch/wasm/kernel/sys.c` |
 | arm64 signal frames, `[sigpage]` | `arch/wasm/kernel/signal.c`, `arch/wasm/mm/sigpage.c` |
 | arm64 uapi | `arch/wasm/include/uapi/asm/`, `include/asm/elf.h` |
+| x86-64 tasks (`CONFIG_WASM_X86`): their loop and syscall entry; table; the calls that differ, process setup, `MAP_32BIT`; signal frames; regsets; features, `kw.x86isa=`, cpuinfo; vDSO; x86 ABI types | `traps.c`; `kernel/syscalls/syscall_x86_64.tbl`, `x86_syscall_table.c`; `x86_sys.c`; `x86_signal.c`, `x86_fpu.c`; `x86_ptrace.c`; `x86_cpu.c`; `mm/sigpage.c`; `asm/x86.h` |
 | features: the table, `kw.isa=`, AT_HWCAP, cpuinfo | `arch/wasm/kernel/cpu.c`, `kw_isa_init()` from `tlb.c` |
 | IRQ numbers, IPI bits | `arch/wasm/include/asm/irq.h` |
 | guest pc sampling (`kw_prof`, its rings and file names) | `arch/wasm/kernel/prof.c`, `asm/kwprof.h` |
@@ -110,7 +115,7 @@ kernel/build.sh patches  # kernel/tools/export-patches.sh: the patches and serie
 warns if they differed, so a header change also needs a kernel commit and
 a patch re-export.
 
-- `KW_ABI_VERSION` is 4. `tlb.c` compares it with `kw_abi_version()` at
+- `KW_ABI_VERSION` is 6. `tlb.c` compares it with `kw_abi_version()` at
   boot and panics on a mismatch. Bump it in both copies on any change to
   the layout or the semantics; the header describes the current contract
   only. A new `KW_ISA_*` bit is an ABI change; implementing an extension
@@ -122,7 +127,14 @@ a patch re-export.
 - ISA extensions: `kw_cpu_init` enables every one kwemu implements; `tlb.c`
   then calls `kw_isa_init()` (cpu.c), which calls `kw_set_isa()` once with
   what `kw.isa=` leaves on and advertises exactly the set it returns.
-  `kw_set_isa()` drops all decoded code, so it is for boot only.
+  `kw_set_isa()` drops all decoded code, so it is for boot only. The x86
+  front end's are `kw_x64_set_isa()` from `kw_x86_isa_init()` (x86_cpu.c,
+  `kw.x86isa=`), the same way.
+- Two guest ISAs on one `struct kw_cpu`: `kw_run()` runs a task's A64 code
+  on `struct kw_regs`, `kw_x64_run()` x86-64 code on `struct kw_x64_regs`
+  (x86-64 user ABI, below). Their blocks sit in different sets of the
+  block cache, so switching tasks between them needs nothing beyond
+  `kw_set_pgd()`.
 - `kw_host_reset()` is for a restored snapshot (`__kw_resume`, and each
   other CPU's `kw_secondary_restart()` on SMP): the memory
   belongs to a new module instance, so kwemu forgets its JIT slots without
@@ -185,9 +197,12 @@ a patch re-export.
   with the P4D folded; kwemu walks them like hardware.
 - vmalloc returns direct-mapped memory (`mm/vmalloc-flat.c`), so `vmap()`
   of scattered pages returns NULL (nothing in this config hits that).
-  There is no `VMAP_STACK` and no stack guard; per-cpu memory is
-  `percpu-km`. Kernel stacks are 16 KiB shadow stacks; overflow is not
-  detected.
+  There is no `VMAP_STACK` and no production stack guard; per-cpu memory is
+  `percpu-km`. `CONFIG_WASM_X86` selects `THREAD_SIZE_ORDER = 3` at build
+  time, so every kernel task in that image has a 32 KiB shadow stack (not
+  only a task currently running x86); arm64-only images keep 16 KiB. The
+  x86 stack audit temporarily instruments lowered `vmlinux32.wasm` to catch
+  a bound violation, but it does not add a guard to production kernels.
 - uaccess (`copy_{to,from}_user`, `clear_user`, futex ops; fault.c) walks
   the user page tables in software and faults pages in;
   `get_user`/`put_user` (asm/uaccess.h) do a single load or store through
@@ -431,16 +446,69 @@ MTE, PAC, BTI, GCS or POE.
   modules, swap or kallsyms (config.md).
   A wasm trap in the kernel ends the session.
 
+## x86-64 user ABI (`CONFIG_WASM_X86`)
+
+The same kernel runs x86-64 programs as their own tasks, on kwemu's x86
+front end (src/x64, `kw_x64_run`; x64.md). The kernel's user ABI headers
+stay arm64's; what x86-64 lays out or numbers differently is in
+`asm/x86.h` and handled at the syscall boundary.
+
+- Per task: exec picks the ISA from `e_machine` (`elf_check_arch` takes
+  `EM_X86_64` too, `SET_PERSONALITY` sets `TIF_X86`), `start_thread()`
+  tags pt_regs `PT_ISA_X86` and fills `regs->x86` (after the arm64
+  `regs->user`), and `user_mode_loop()` runs the loop of the task's ISA,
+  switching when an execve() changes it. Fork copies both. `TASK_SIZE` is
+  per task: `1 << 47` less a page for x86 tasks (canonical addresses), the
+  page tables still `TASK_SIZE_MAX` (1 << 48).
+- Syscalls: `syscall` with the number in rax, arguments in rdi, rsi, rdx,
+  r10, r8, r9 and the result in rax (asm/syscall.h reads them per task),
+  through x86-64's table (`kernel/syscalls/syscall_x86_64.tbl`, x86's
+  without x32, generated at `archheaders`). After the entry work the
+  arguments move to the slots the pt_regs wrappers read (orig_x0,
+  x[1..5]), so x86's entries are the generic ones except where the ABI
+  differs (x86_sys.c): open, openat, open_by_handle_at and fcntl's
+  F_GETFL/F_SETFL remap O_DIRECT, O_LARGEFILE, O_DIRECTORY and O_NOFOLLOW;
+  x86's struct stat; clone's argument order; epoll_ctl's packed event
+  (epoll_wait's are packed by `epoll_put_uevent()`, a generic patch);
+  uname's `x86_64`; arch_prctl; MAP_32BIT (`arch_get_unmapped_area*`);
+  SECCOMP_MODE_STRICT's numbers (a generic hook). The legacy calls the
+  table has are built (`__ARCH_WANT_SYS_ALARM`, `FORK`, `TIME`, ...).
+  openat2, modify_ldt, iopl and ioperm return ENOSYS; restart backs rip
+  up by 2.
+- Not there: i386 (no CONFIG_COMPAT: int 0x80 and 32-bit code get
+  ENOSYS, an i386 ELF is not exec'd), a sigaltstack minimum of x86's
+  2048 (arm64's 5120 applies), and the semid64_ds padding of x86-64.
+- Signals (x86_signal.c): x86-64's rt_sigframe with the xsave area (x87,
+  SSE, the upper YMM halves), rt_sigreturn, and a handler set without
+  SA_RESTORER returns through the vDSO's trampoline.
+- vDSO (mm/sigpage.c): an ELF page whose `__vdso_clock_gettime`,
+  `__vdso_gettimeofday`, `__vdso_time`, `__vdso_getcpu` and
+  `__vdso_clock_getres` make the syscall (AT_SYSINFO_EHDR); a call into
+  the vsyscall page (0xffffffffff600000) is emulated (traps.c).
+- ELF: AT_PLATFORM `x86_64`, AT_HWCAP CPUID.1:EDX, AT_MINSIGSTKSZ of
+  x86's frame; `/proc/cpuinfo` in x86's format for an x86 reader
+  (x86_cpu.c); AUDIT_ARCH_X86_64.
+- ptrace (x86_ptrace.c): x86-64's NT_PRSTATUS, NT_PRFPREG and
+  NT_X86_XSTATE regsets, also the core dump notes; single-step as for
+  arm64 (and TF).
+- `kw.x86isa=` masks x86 features as `kw.isa=` arm64's: a comma list of
+  /proc/cpuinfo flag names with + or -, or `x86_64` for the baseline.
+
 ## Two builds: wasm64 and lowered
 
 `vmlinux` uses memory64 and table64. `kernel/build.sh lower` runs it
-through Binaryen (`wasm-opt -g --memory64-lowering --table64-lowering
+through Binaryen (`wasm-opt -g --strip-dwarf --memory64-lowering --table64-lowering
 -O2`, about 3 s) to make `vmlinux32.wasm`. Pointers stay i64 in the code
 and at the JS boundary, so imports, exports and JSPI are unchanged; only memory
 and table accesses are wrapped to i32, which is exact because RAM is below
 4 GiB. The runtime picks the memory type with `moduleIsMemory64()` and a
 shared memory with `moduleIsSharedMemory()`, which read the module's
 `target_features` section.
+
+Lowering retains function names for traps and profiles, but strips DWARF.
+The statistics library's line programs include `DW_LNE_define_file`, which
+Binaryen 133 cannot parse when retaining DWARF. The original `vmlinux`
+keeps that information; the lowered module keeps its name section.
 
 The lowering alone runs at the same speed in V8, is about 20% faster in
 JavaScriptCore, and needs no memory64; `-O2` makes the module about 4%

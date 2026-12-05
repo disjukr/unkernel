@@ -23,7 +23,8 @@ rdinit=/init`, the data disk template, the SMP patch) and copies that to
   sequence and the state on `/data`, data-disk.md), the base shell
   (`/etc/inittab`, `/kw/lib/sysinit`), and the kw layer at `/kw/layer`.
 - The kernel tests and benchmark (`guest/src/test/`: kwtest, abitest,
-  kwbench; tests.md) are a second cpio archive after the image's, which the
+  kwbench, and the x86-64 builds kwtest-x86_64 and abitest-x86_64;
+  tests.md) are a second cpio archive after the image's, which the
   kernel unpacks after the first: in `base-test.cpio` always, in
   `base.cpio` unless `KW_RELEASE=1` (the release workflow), so release
   bundles, the npm package and the deployed page have none; boot a release

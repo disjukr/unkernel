@@ -7,6 +7,7 @@ mm-allow-percpu-km-on-SMP-with-a-flat-vmalloc.patch
 bpf-leave-arena-maps-out-with-a-flat-vmalloc.patch
 mm-skip-folio_ref_add-of-zero-when-mapping-an-order-.patch
 mm-add-drop_caches-for-callers-in-the-kernel.patch
+erofs-work-with-a-vmalloc-that-cannot-map-pages-VMAL.patch
 bpf-add-BPF_CGDEV_ONLY-a-bpf-2-for-cgroup-device-fil.patch
 9p-add-metatimeout-a-time-limit-for-cached-dentries-.patch
 kthread-add-park-points-for-architectures-that-canno.patch
@@ -18,6 +19,8 @@ sched-let-an-arch-poll-its-pending-interrupts-in-con.patch
 net-let-NET_DEVMEM-be-turned-off.patch
 netfilter-conntrack-let-the-default-hash-size-be-con.patch
 net-dummy-let-the-number-of-default-devices-be-confi.patch
+eventpoll-pack-the-events-of-arch-wasm-s-x86-64-task.patch
+seccomp-let-an-arch-pick-a-task-s-strict-mode-syscal.patch
 drm-bridge-let-DRM_PANEL_BRIDGE-be-turned-off.patch
 drm-let-a-kernel-leave-out-I2C-DRM_DDC.patch
 drm-let-a-kernel-leave-out-the-HDMI-infoframe-librar.patch
@@ -25,6 +28,7 @@ drm-virtio-Recalculate-ignore_damage_clips-on-every-.patch
 drm-virtio-preserve-damage-clips-for-rendered-resour.patch
 drm-virtio-wait-up-to-30-s-for-a-capset-and-killably.patch
 wasm-add-the-Wasm-WebAssembly-architecture.patch
+wasm-run-x86-64-user-space-beside-arm64.patch
 wasm-kwblk-host-backed-block-devices.patch
 wasm-kwnet-an-Ethernet-device-backed-by-the-JavaScri.patch
 wasm-kwfb-a-lazy-framebuffer-read-by-the-JavaScript-.patch

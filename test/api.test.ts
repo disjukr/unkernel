@@ -1341,9 +1341,11 @@ console.log(stdout.trim());
 			assert.equal(content.length, BIG);
 			assert.equal(sha(content), await guestSha("/dev/shm/big"), "the host read what the guest wrote");
 			assert.equal(sha(await big.read(4095, 10000)), sha(content.subarray(4095, 14095)), "an unaligned read across pages");
-			if (!worker) {
+			if (!worker || (testCpus ?? 1) > 1) {
 				const views = (big as import("../js/node.ts").InlineShmFile).views(100, BIG - 200);
-				assert.ok(views.length >= 1 && views.every((v) => v.buffer === (vm as import("../js/node.ts").KernelInstance).kernel.memory.buffer), "views of the kernel's memory");
+				assert.ok(views.length >= 1 && views.every((v) => worker
+					? v.buffer instanceof SharedArrayBuffer
+					: v.buffer === (vm as import("../js/node.ts").KernelInstance).kernel.memory.buffer), "views of the kernel's memory");
 				assert.equal(sha(Buffer.concat(views)), sha(content.subarray(100, BIG - 100)), "the views cover the range in order");
 			} else if ((testCpus ?? 1) > 1) {
 				// An SMP kernel (UNKERNEL_TEST_CPUS): the worker shares its memory with this thread, which reads in place.

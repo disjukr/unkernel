@@ -243,7 +243,7 @@ pub fn stopEvent(cpu: *Cpu, kind: core.Kind, tier_: StopTier, block_pc: u64) u32
 /// pc moves past it (the caller charges it).
 pub fn trapEvent(cpu: *Cpu, regs: *Regs) u32 {
     const h = &cpu.priv.hart;
-    cpu.priv.smc = 0;
+    cpu.finishSmc();
     return switch (h.trap) {
         .syscall => blk: {
             regs.pc +%= 4;
@@ -304,10 +304,10 @@ pub fn run(cpu: *Cpu, regs: *Regs) u32 {
             // Single-step: the budget ends inside this block.
             kwemu.count(cpu, "single_steps", 1);
             const e = decode.step(s) catch {
-                cpu.priv.smc = 0;
+                cpu.finishSmc();
                 return event(cpu, .fault, cpu.priv.fault_access, cpu.priv.fault_addr, 0);
             };
-            cpu.priv.smc = 0;
+            cpu.finishSmc();
             switch (e) {
                 .next => left -= 1,
                 .jump => {
@@ -401,7 +401,7 @@ pub fn run(cpu: *Cpu, regs: *Regs) u32 {
         // Left the block early: k instructions before r.op retired.
         const k: usize = (@intFromPtr(r.op) - @intFromPtr(first)) / @sizeOf(Op);
         left += blk.ninsn - k;
-        cpu.priv.smc = 0;
+        cpu.finishSmc();
         switch (r.next) {
             .done, .cont, .side => unreachable,
             .fault => {

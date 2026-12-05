@@ -49,7 +49,9 @@ What it covers beyond syscalls:
 - `vregs:` V0..V31, FPCR, FPSR, x9..x18 and TPIDR_EL0 kept across a signal
   at an SVC, across 1 ms SIGALRMs in a spin, and in two processes that
   ping-pong over pipes and then spin side by side on one CPU (each must
-  see an involuntary switch). `tpidr:` three threads with their own
+  see an involuntary switch while its state is live). Each competitor
+  keeps spinning until both observed one, with at least six million
+  iterations each and a ten-second failure bound. `tpidr:` three threads with their own
   TPIDR_EL0 over 2000 `sched_yield()` each.
 - `exclusive monitor:` STXR passes right after LDXR and fails after a
   syscall, after a signal whose handler did an LDXR of the same word, and
@@ -110,6 +112,10 @@ What it covers beyond syscalls:
   within 40 wakeups; of 5 children that exec beside the busy thread at
   least 4 start their new image elsewhere; `/proc/kwmove` shows moves and
   no lost drops.
+  Eight handshakes keep the synchronous waker runnable until the reader
+  has returned from `read()` and `getcpu()`, then let it sleep. All readers
+  must leave the busy CPU with intact messages, and at least one must use
+  a placement hint: ordinary later balancing cannot satisfy that check.
 - `jit:` (more than one CPU; kwemu.md, JIT on several CPUs): `hot()` and
   `fphot()` on every CPU at once while signal handlers change FPCR and FPSR
   (sigreturn must undo both); four threads increment their own byte and
@@ -135,6 +141,21 @@ speed), and raw `clone()` (fork's x0, CLONE_SETTLS). Its header has the
 build command. Boot it like kwtest with `rdinit=/usr/bin/abitest`
 (`abitest: 0 failure(s)`, exit 0). The release workflow runs it on 1 and 2
 CPUs.
+
+## x86-64 builds (`kwtest-x86_64`, `abitest-x86_64`)
+
+For the kernel's x86-64 tasks (kernel.md, x86-64 user ABI) base-test.cpio
+also has kwtest built for x86-64 (`kwtest.c` has x86 variants of its
+arch checks: CPUID and XCR0, x87 and MXCSR, the signal frame's YMM state,
+x86's regsets and core notes) and `guest/src/test/abitest_x64.c`, a
+freestanding x86-64 ABI test (stat and epoll_event layouts, uname, auxv
+and the vDSO, arch_prctl and %fs, MAP_32BIT, the vsyscall page, signal
+frames with and without SA_RESTORER, restarts, clone with CLONE_SETTLS,
+traps, the registers exec leaves). Boot them with
+`rdinit=/usr/bin/kwtest-x86_64` (`kwtest: 0 failure(s)`, exit 0) and
+`rdinit=/usr/bin/abitest-x86_64` (`abitest x86_64: 0x0000000000000000
+failure(s)`; it exits as PID 1, so the kernel panics with exit code 0 and
+the CLI returns 253).
 
 ## Others
 
