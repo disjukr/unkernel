@@ -4538,6 +4538,9 @@ test "x64 jit: deferred flags remain precise on memory, FP, stack and IRQ exits"
             m.code(0x10100, &.{ 0x89, 0x17, 0xbd, 0, 3, 1, 0, 0xff, 0xe5 });
             m.cpu.resetCache();
         }
+        // With chaining, an existing two-member region grows only after a hot exit.
+        // Let the no-interrupt passes bring the consumer into the region as well.
+        if (jc.enabled) ms[0].cpu.priv.jit.grow_threshold = 1;
         var irq_blocks: [3]*kwemu.Block = undefined;
         for (&irq_blocks, [_]u64{ 0x10000, 0x10100, 0x10300 }) |*block, pc| block.* = try ms[0].cpu.lookupIn(tier.Blocks, pc | key);
         // Shared code-page marks survive earlier machines and can flag
