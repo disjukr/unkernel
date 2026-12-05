@@ -286,7 +286,7 @@ export function xrgbToRgba(src: Uint8Array, width: number, height: number, out?:
 	for (let y = 0; y < rows; y++) {
 		const sourceRow = y * rowStride;
 		const destRow = y * width;
-		const start = packed && opaque ? simdXrgbToRgba(pixels, dst) : 0;
+		const start = packed ? simdToRgba(pixels, dst, opaque) : 0;
 		for (let x = start; x < columns; x++) {
 			const p = pixels[sourceRow + x]!;
 			dst[destRow + x] = opaque | (p & 0xff00ff00) | ((p & 0xff) << 16) | ((p >>> 16) & 0xff);
@@ -300,7 +300,7 @@ export function xrgbToRgba(src: Uint8Array, width: number, height: number, out?:
  * the number of pixels done: 0 for small frames, aliased input and output
  * (the scalar loop handles those), or without the module.
  */
-function simdXrgbToRgba(src: Uint32Array, dst: Uint32Array): number {
+function simdToRgba(src: Uint32Array, dst: Uint32Array, opaque: number): number {
 	if (src.length < 1024 || src.buffer === dst.buffer) return 0;
 	const simd = getSimd();
 	if (!simd) return 0;
@@ -310,7 +310,7 @@ function simdXrgbToRgba(src: Uint32Array, dst: Uint32Array): number {
 	for (let i = 0; i < length; i += simd.scratch.length) {
 		const chunk = input.subarray(i, i + simd.scratch.length);
 		simd.scratch.set(chunk);
-		simd.rgba(chunk.length);
+		simd.rgba(chunk.length, opaque);
 		output.set(simd.scratch.subarray(0, chunk.length), i);
 	}
 	return length / 4;
