@@ -2683,18 +2683,24 @@ test "x64 jit: mixed-mode region exits preserve architectural RIP" {
     defer for (&ms) |*m| m.deinit();
     for (&ms) |*m| {
         m.setupStack(0x40000);
-        // 32-bit: inc eax; push $0x33; push $0x20000; lret
-        m.code(0x10000, &.{ 0x40, 0x6a, 0x33, 0x68, 0x00, 0x00, 0x02, 0x00, 0xcb });
-        // 64-bit: push $0x23; push $0x10000; lretq
-        m.code(0x20000, &.{ 0x6a, 0x23, 0x68, 0x00, 0x00, 0x01, 0x00, 0x48, 0xcb });
+        // A hot near jump in each mode gives the JIT a cross-page region.
+        // Far returns themselves hand back to the dispatcher to change CS.
+        m.code(0x10000, &.{ 0xe9, 0xfb, 0x0f, 0x00, 0x00 }); // jmp 0x11000
+        m.code(0x11000, &.{ 0x40, 0x6a, 0x33, 0x68, 0x00, 0x00, 0x02, 0x00, 0xcb });
+        m.code(0x20000, &.{ 0xe9, 0xfb, 0x0f, 0x00, 0x00 }); // jmp 0x21000
+        m.code(0x21000, &.{ 0x6a, 0x23, 0x68, 0x00, 0x00, 0x01, 0x00, 0x48, 0xcb });
         m.regs.rip = 0x10000;
         m.cpu.priv.jit.grow_threshold = 1;
     }
-    for ([_]u64{ 1000, 37, 101, 22 }) |budget| {
+    // Nine instructions per round trip. Stop immediately before and after
+    // each far return once both near edges have warmed up.
+    for ([_]u64{ 900, 4, 1, 3, 1 }, [_]u64{ 0x10000, 0x11008, 0x20000, 0x21007, 0x10000 }, [_]u64{ 1, 1, 0, 0, 1 }) |budget, rip, compat| {
         const compiled = ms[0].run(budget);
         const reference = ms[1].runRef(budget);
         try t.expectEqual(@as(u32, kw.KW_EV_BUDGET), reference);
         try expectEqMachines(&ms[0], &ms[1], compiled, reference);
+        try t.expectEqual(rip, ms[0].regs.rip);
+        try t.expectEqual(compat, ms[0].regs.is_compat);
     }
     try t.expect(jitStats(&ms[0]).exit_grows > 0);
 }
