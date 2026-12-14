@@ -11,7 +11,8 @@ const core = @import("../cpu/core.zig");
 
 // Every x86 locked RMW participates, including aligned host atomics. Otherwise
 // an unaligned software RMW can overwrite an overlapping aligned host RMW.
-var pair_lock: u32 align(64) = 0;
+// Public: compiled code takes it around its inline atomics (jit/mem.zig).
+pub var pair_lock: u32 align(64) = 0;
 
 pub inline fn lockPair() void {
     if (!c.smp) return;
@@ -110,24 +111,64 @@ pub fn execFlagsStack(s: c.St, insn: d.Insn) c.Error!c.Exit {
     return .next;
 }
 
-fn loadSegment(s: c.St, index: u3, selector: u16) c.Exit {
+/// MOV SS and POP SS inhibit interrupts for the next instruction, unless
+/// they began in such a shadow themselves: a chain of SS loads holds off
+/// interrupts for one instruction only, as on hardware. Taken (and the
+/// mark cleared) before the instruction touches memory, so a retry after
+/// a fault starts afresh.
+fn ssLoadChained(s: c.St, insn: d.Insn, next_rip: u64) bool {
+    const p = s.priv();
+    if (p.shadow_pc == 0) return false;
+    const chained = p.shadow_pc == @as(u32, @truncate(c.maskVa(s.r, next_rip -% insn.len) +% 1));
+    p.shadow_pc = 0;
+    return chained;
+}
+
+/// `ss_shadow`: null for a load that sets no shadow (LSS, other segments),
+/// else whether the SS load is chained (ssLoadChained).
+fn loadSegment(s: c.St, index: u3, selector: u16, ss_shadow: ?bool) c.Exit {
     const fault = segments.load(s.r, index, selector);
     if (fault != 0) return c.exception(s, @truncate(fault >> 32), @truncate(fault), null);
-    if (index == 2) s.r.interrupt_shadow = 1;
+    if (ss_shadow) |chained| {
+        if (!chained) s.r.interrupt_shadow = 1;
+    }
     return .next;
 }
 
-pub fn execPushPopSeg(s: c.St, insn: d.Insn) c.Error!c.Exit {
+/// Budget units an SS load takes beyond its own instruction
+/// (`Priv.rep_charge`): each one ends a block (its shadow, or the jump of a
+/// chained one), so a run of them is far slower than other code, while the
+/// kernel's time slices count instructions.
+pub const ss_load_charge: u32 = 63;
+
+/// The end of a completed SS load. A chained one is the first boundary an
+/// interrupt may take again: it ends as a jump to the next instruction, so
+/// every loop (and a decoded or compiled block) polls there.
+fn ssLoadDone(s: c.St, ss_shadow: ?bool, next_rip: u64) c.Exit {
+    if (ss_shadow != null) {
+        const p = s.priv();
+        p.rep_charge = @intCast(@min(@as(u64, p.rep_charge) + ss_load_charge, std.math.maxInt(u32)));
+    }
+    if (ss_shadow orelse false) {
+        s.r.rip = next_rip;
+        return .jump;
+    }
+    return .next;
+}
+
+pub fn execPushPopSeg(s: c.St, insn: d.Insn, next_rip: u64) c.Error!c.Exit {
     if (insn.map == .one and !insn.is_compat) return c.ill(s, insn.rawWord());
     const sz = stackSize(insn);
     const segment: u3 = if (insn.map == .one) @truncate(insn.op >> 3) else if (insn.op >= 0xa8) 5 else 4;
     const is_pop = (insn.op & 1) != 0;
     if (is_pop) {
+        const ss_shadow: ?bool = if (segment == 2) ssLoadChained(s, insn, next_rip) else null;
         const sp = c.maskVa(s.r, s.r.gpr[c.RSP]);
         const selector = try c.readMem(s, u16, c.segmentAddress(s, 3, sp));
-        const result = loadSegment(s, segment, selector);
+        const result = loadSegment(s, segment, selector, ss_shadow);
         if (result == .trap) return result;
         c.setAddrReg(s.r, c.RSP, if (insn.is_compat) 32 else 64, sp +% (sz >> 3));
+        return ssLoadDone(s, ss_shadow, next_rip);
     } else {
         const selector = switch (segment) {
             0 => s.r.es,
@@ -163,8 +204,11 @@ pub fn execMovSeg(s: c.St, insn: d.Insn, next_rip: u64) c.Error!c.Exit {
         }
     } else {
         if (seg_idx == 1) return c.ill(s, insn.rawWord());
+        const ss_shadow: ?bool = if (seg_idx == 2) ssLoadChained(s, insn, next_rip) else null;
         const v: u16 = @truncate(try alu.readRm(s, insn, next_rip, 16));
-        return loadSegment(s, seg_idx, v);
+        const result = loadSegment(s, seg_idx, v, ss_shadow);
+        if (result == .trap) return result;
+        return ssLoadDone(s, ss_shadow, next_rip);
     }
     return .next;
 }
@@ -175,7 +219,7 @@ pub fn execLesLds(s: c.St, insn: d.Insn, next_rip: u64) c.Error!c.Exit {
     const sz = insn.op_size;
     const off: u64 = if (sz == 16) try c.readMem(s, u16, va) else try c.readMem(s, u32, va);
     const sel: u16 = try c.readMem(s, u16, va +% (sz >> 3));
-    const result = loadSegment(s, if (insn.op == 0xc4) 0 else 3, sel);
+    const result = loadSegment(s, if (insn.op == 0xc4) 0 else 3, sel, null);
     if (result == .trap) return result;
     c.setGpr(s.r, insn.regField(), sz, false, off);
     return .next;
@@ -197,7 +241,7 @@ pub fn execLssLfsLgs(s: c.St, insn: d.Insn, next_rip: u64) c.Error!c.Exit {
         0xb5 => 5,
         else => unreachable,
     };
-    const result = loadSegment(s, index, sel);
+    const result = loadSegment(s, index, sel, null);
     if (result == .trap) return result;
     c.setGpr(s.r, insn.regField(), sz, insn.has_rex, off);
     return .next;
@@ -452,7 +496,31 @@ fn writeStringValue(s: c.St, va: u64, size: u8, value: u64) c.Error!void {
     }
 }
 
-pub fn execString(s: c.St, insn: d.Insn) c.Error!c.Exit {
+/// Work a REP string instruction does in one call, in units of one
+/// element (or 64 bytes of a bulk copy or fill: 64 KiB per call).
+pub const rep_chunk: u32 = 1024;
+
+/// Adds the work of a REP string instruction beyond the one instruction
+/// its loop charges to the budget (`Priv.rep_charge`).
+fn repCharge(s: c.St, units: u64) void {
+    if (units <= 1) return;
+    const p = s.priv();
+    p.rep_charge = @intCast(@min(@as(u64, p.rep_charge) + (units - 1), std.math.maxInt(u32)));
+}
+
+/// Ends a REP string instruction that has done `rep_chunk` units with
+/// iterations left: RCX, RSI and RDI hold the progress, rip stays at the
+/// instruction, which resumes when it runs again (as after an interrupt
+/// on hardware). Returning as a jump makes every loop poll for interrupts
+/// and the budget before it continues.
+fn repYield(s: c.St, insn: d.Insn, next_rip: u64) c.Exit {
+    s.r.rip = c.maskVa(s.r, next_rip -% insn.len);
+    return .jump;
+}
+
+pub fn execString(s: c.St, insn: d.Insn, next_rip: u64) c.Error!c.Exit {
+    var units: u64 = 0;
+    defer repCharge(s, units);
     const size: u8 = if ((insn.op & 1) == 0) 8 else insn.op_size;
     const step: u64 = size >> 3;
     const df_neg = (s.r.rflags & c.DF) != 0;
@@ -496,6 +564,8 @@ pub fn execString(s: c.St, insn: d.Insn) c.Error!c.Exit {
                                 c.setAddrReg(s.r, c.RSI, insn.addr_size, rsi);
                                 c.setAddrReg(s.r, c.RDI, insn.addr_size, rdi);
                                 c.setAddrReg(s.r, c.RCX, insn.addr_size, cnt);
+                                units += (total + 63) / 64;
+                                if (cnt > 0 and units >= rep_chunk) return repYield(s, insn, next_rip);
                                 continue;
                             }
                         }
@@ -505,11 +575,11 @@ pub fn execString(s: c.St, insn: d.Insn) c.Error!c.Exit {
                     rsi = (rsi +% step) & addr_mask;
                     rdi = (rdi +% step) & addr_mask;
                     cnt -= 1;
-                    if (has_rep) {
-                        c.setAddrReg(s.r, c.RSI, insn.addr_size, rsi);
-                        c.setAddrReg(s.r, c.RDI, insn.addr_size, rdi);
-                        c.setAddrReg(s.r, c.RCX, insn.addr_size, cnt);
-                    }
+                    c.setAddrReg(s.r, c.RSI, insn.addr_size, rsi);
+                    c.setAddrReg(s.r, c.RDI, insn.addr_size, rdi);
+                    c.setAddrReg(s.r, c.RCX, insn.addr_size, cnt);
+                    units += 1;
+                    if (cnt > 0 and units >= rep_chunk) return repYield(s, insn, next_rip);
                 }
                 c.setAddrReg(s.r, c.RSI, insn.addr_size, rsi);
                 c.setAddrReg(s.r, c.RDI, insn.addr_size, rdi);
@@ -527,6 +597,8 @@ pub fn execString(s: c.St, insn: d.Insn) c.Error!c.Exit {
                 c.setAddrReg(s.r, c.RSI, insn.addr_size, rsi);
                 c.setAddrReg(s.r, c.RDI, insn.addr_size, rdi);
                 if (has_rep) c.setAddrReg(s.r, c.RCX, insn.addr_size, cnt);
+                units += 1;
+                if (has_rep and cnt > 0 and units >= rep_chunk) return repYield(s, insn, next_rip);
             }
         },
         0xaa, 0xab => {
@@ -547,16 +619,18 @@ pub fn execString(s: c.St, insn: d.Insn) c.Error!c.Exit {
                             cnt -= batch;
                             c.setAddrReg(s.r, c.RDI, insn.addr_size, rdi);
                             c.setAddrReg(s.r, c.RCX, insn.addr_size, cnt);
+                            units += (batch + 63) / 64;
+                            if (cnt > 0 and units >= rep_chunk) return repYield(s, insn, next_rip);
                             continue;
                         }
                     }
                     try writeStringValue(s, dst_va, 8, fill_byte);
                     rdi = (rdi +% 1) & addr_mask;
                     cnt -= 1;
-                    if (has_rep) {
-                        c.setAddrReg(s.r, c.RDI, insn.addr_size, rdi);
-                        c.setAddrReg(s.r, c.RCX, insn.addr_size, cnt);
-                    }
+                    c.setAddrReg(s.r, c.RDI, insn.addr_size, rdi);
+                    c.setAddrReg(s.r, c.RCX, insn.addr_size, cnt);
+                    units += 1;
+                    if (cnt > 0 and units >= rep_chunk) return repYield(s, insn, next_rip);
                 }
                 c.setAddrReg(s.r, c.RDI, insn.addr_size, rdi);
                 if (has_rep) c.setAddrReg(s.r, c.RCX, insn.addr_size, 0);
@@ -569,6 +643,8 @@ pub fn execString(s: c.St, insn: d.Insn) c.Error!c.Exit {
                 cnt -= 1;
                 c.setAddrReg(s.r, c.RDI, insn.addr_size, rdi);
                 if (has_rep) c.setAddrReg(s.r, c.RCX, insn.addr_size, cnt);
+                units += 1;
+                if (has_rep and cnt > 0 and units >= rep_chunk) return repYield(s, insn, next_rip);
             }
         },
         0xac, 0xad => {
@@ -580,6 +656,8 @@ pub fn execString(s: c.St, insn: d.Insn) c.Error!c.Exit {
                 cnt -= 1;
                 c.setAddrReg(s.r, c.RSI, insn.addr_size, rsi);
                 if (has_rep) c.setAddrReg(s.r, c.RCX, insn.addr_size, cnt);
+                units += 1;
+                if (has_rep and cnt > 0 and units >= rep_chunk) return repYield(s, insn, next_rip);
             }
         },
         0xa6, 0xa7 => {
@@ -596,6 +674,8 @@ pub fn execString(s: c.St, insn: d.Insn) c.Error!c.Exit {
                 c.setAddrReg(s.r, c.RDI, insn.addr_size, rdi);
                 if (has_rep) c.setAddrReg(s.r, c.RCX, insn.addr_size, cnt);
                 if (has_rep and (((s.r.rflags & c.ZF) != 0) != is_repz)) break;
+                units += 1;
+                if (has_rep and cnt > 0 and units >= rep_chunk) return repYield(s, insn, next_rip);
             }
         },
         0xae, 0xaf => {
@@ -609,6 +689,8 @@ pub fn execString(s: c.St, insn: d.Insn) c.Error!c.Exit {
                 c.setAddrReg(s.r, c.RDI, insn.addr_size, rdi);
                 if (has_rep) c.setAddrReg(s.r, c.RCX, insn.addr_size, cnt);
                 if (has_rep and (((s.r.rflags & c.ZF) != 0) != is_repz)) break;
+                units += 1;
+                if (has_rep and cnt > 0 and units >= rep_chunk) return repYield(s, insn, next_rip);
             }
         },
         else => return c.ill(s, insn.rawWord()),
@@ -734,12 +816,21 @@ pub fn execGrp9(s: c.St, insn: d.Insn, next_rip: u64) c.Error!c.Exit {
     if (insn.rexW()) {
         if (!c.has(s, .cx16)) return c.ill(s, insn.rawWord());
         if ((va & 15) != 0) return c.gpf(s);
-        const lo = try c.readMem(s, u64, va);
-        const hi = try c.readMem(s, u64, va +% 8);
+        // A locked read-modify-write of the whole 16 bytes: it needs write
+        // access even when the comparison fails, and it is atomic with
+        // respect to the 16-byte aligned vector accesses
+        // (c.readMem128Atomic) and other CMPXCHG16B on any CPU.
+        try c.checkSegmentAccess(s, va, 16, true);
+        const mva = try c.checkAccessRange(s, va, 16);
+        const host: u64 = @intFromPtr(try s.m.rmwPtr([2]u64, mva));
+        const words: *[2]u64 = @ptrFromInt(@as(usize, @intCast(host)));
+        const seq = if (c.smp) c.lock16(host) else undefined;
+        defer if (c.smp) c.unlock16(seq);
+        const lo = @atomicLoad(u64, &words[0], .monotonic);
+        const hi = @atomicLoad(u64, &words[1], .monotonic);
         if (lo == s.r.gpr[c.RAX] and hi == s.r.gpr[c.RDX]) {
-            try s.m.probe(va, .write);
-            try c.writeMem(s, u64, va, s.r.gpr[c.RBX]);
-            try c.writeMem(s, u64, va +% 8, s.r.gpr[c.RCX]);
+            @atomicStore(u64, &words[0], s.r.gpr[c.RBX], .monotonic);
+            @atomicStore(u64, &words[1], s.r.gpr[c.RCX], .monotonic);
             s.r.rflags |= c.ZF;
         } else {
             s.r.gpr[c.RAX] = lo;
@@ -805,9 +896,24 @@ pub fn execInt(s: c.St, insn: d.Insn, next_rip: u64) c.Exit {
     return c.gpf(s);
 }
 
+/// The last value any CPU's RDTSC returned (SMP).
+var tsc_last: u64 align(64) = 0;
+
+/// The TSC counts this CPU's retired instructions (10 ticks each) plus the
+/// reads so far, so it is not time. CPUs do not agree on their counts: on
+/// SMP every read also passes the last value any CPU returned, so the TSC
+/// never goes back when a thread moves to another CPU. RDTSCP reports
+/// TSC_AUX = 0: kwemu does not know which CPU it runs as.
 pub fn execRdtsc(s: c.St, is_rdtscp: bool) c.Exit {
-    const t = s.m.icount *% 10 +% s.priv().tsc_off;
+    var t = s.m.icount *% 10 +% s.priv().tsc_off;
     s.priv().tsc_off +%= 1;
+    if (c.smp) {
+        var last = @atomicLoad(u64, &tsc_last, .monotonic);
+        while (true) {
+            if (t <= last) t = last +% 1;
+            last = @cmpxchgWeak(u64, &tsc_last, last, t, .monotonic, .monotonic) orelse break;
+        }
+    }
     s.r.gpr[c.RAX] = t & 0xffff_ffff;
     s.r.gpr[c.RDX] = t >> 32;
     if (is_rdtscp) s.r.gpr[c.RCX] = 0;

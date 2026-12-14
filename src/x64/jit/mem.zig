@@ -8,6 +8,8 @@ const jc = @import("../../emu/jitcore.zig");
 const jit = @import("emit.zig");
 const cm = @import("common.zig");
 const vec = @import("vec.zig");
+const kwemu = @import("../../emu/kwemu.zig");
+const ctrl = @import("../ctrl.zig");
 const Op = ops.Op;
 const H = ops.H;
 const Use = jit.Use;
@@ -22,21 +24,34 @@ pub const kinds = [_]H{
     .store_r,
     .store_i,
     .push_r,
+    .push_m,
     .pop_r,
     .load_v,
     .store_v,
     .alu_m,
     .alu_mem,
+    .unary_m,
+    .imul_m,
+    .mul_m,
+    .atomic,
 };
 
-pub const Ext = struct {};
+/// The member's coalesced TLB checks (`planMember`).
+pub const Ext = struct {
+    /// Planned for the member being emitted (its first op plans it).
+    planned: bool = false,
+    plan: [max_plan_ops]Plan = @splat(.{}),
+    head: [max_clusters]Head = @splat(.{}),
+    tmp: Tmp = undefined,
+};
 
 const lt0 = cm.l_mem;
 
 pub fn supported(o: Op) bool {
     return switch (o.h) {
-        .lea_m, .load_u, .load_s, .store_r, .store_i, .push_r, .pop_r, .alu_m, .alu_mem => true,
+        .lea_m, .load_u, .load_s, .store_r, .store_i, .push_r, .push_m, .pop_r, .alu_m, .alu_mem, .unary_m, .imul_m, .mul_m => true,
         .load_v, .store_v => true,
+        .atomic => true,
         else => false,
     };
 }
@@ -44,28 +59,85 @@ pub fn supported(o: Op) bool {
 pub fn memAddrUse(o: Op) Use {
     var rb: u16 = 0;
     const base_code: u8 = o.e & 0x1f;
-    const idx_code: u8 = o.aux & 0x1f;
     if (base_code < 16) rb |= cm.xbit(base_code);
-    if (idx_code < 16) rb |= cm.xbit(idx_code);
+    if (ops.memIndex(o)) |idx| rb |= cm.xbit(idx);
     return .{
         .read = rb,
-        .fs_read = (o.aux & 0x20) != 0,
+        .fs_read = (o.aux & ops.mem_fs) != 0,
     };
 }
 
 /// Read a scalar operand without changing any architectural register or
 /// flags. A failed check hands back before the instruction executes.
 pub fn loadScalar(e: *Emit, o: Op, at: At, size: u64) void {
-    emitVaRaw(e, o, cm.l_va);
-    segmentCheck(e, at, memorySegment(o), size, false);
-    alignmentCheck(e, at, size);
-    e.tlbCheck(at.k, at.pc, jc.tlb_r_off, size);
+    const off = access(e, o, at, memorySegment(o), size, false, 0);
     e.mem(switch (size) {
         1 => W.i64_load8_u,
         2 => W.i64_load16_u,
         4 => W.i64_load32_u,
         else => W.i64_load,
-    }, 0, 0);
+    }, 0, off);
+}
+
+/// The checks of an access of `size` bytes at memory operand `a` (segment
+/// `segment`, a write if `writing`): leaves the host address on the stack
+/// and returns the offset the access adds to it. Op k's plan may take the
+/// TLB check of a cluster of accesses (its head) or the host address of an
+/// earlier check (a use); anything else checks the access alone.
+/// `a` null: a stack access at RSP + `stack`. `align_mask`: the address
+/// must be aligned (MOVAPS and the like; a misaligned one hands back).
+fn access(e: *Emit, a: ?Op, at: At, segment: u8, size: u64, writing: bool, align_mask: u64) u64 {
+    return accessAt(e, a, 0, at, segment, size, writing, align_mask);
+}
+
+fn accessAt(e: *Emit, a: ?Op, stack: i64, at: At, segment: u8, size: u64, writing: bool, align_mask: u64) u64 {
+    const p: Plan = if (e.x.mem.planned and at.k < max_plan_ops) e.x.mem.plan[at.k] else .{};
+    if (p.mode == .normal or align_mask != 0) {
+        if (a) |o| emitVaRaw(e, o, cm.l_va) else emitStackVa(e, stack);
+    }
+    segmentCheck(e, at, segment, size, writing);
+    alignmentCheck(e, at, size);
+    if (align_mask != 0) {
+        e.get(cm.l_va);
+        e.k64(align_mask);
+        e.op(W.i64_and);
+        e.k64(0);
+        e.op(W.i64_ne);
+        e.open(W.@"if", W.void_t);
+        e.handBack(at.k, at.pc);
+        e.close();
+    }
+    switch (p.mode) {
+        .normal => {
+            e.tlbCheck(at.k, at.pc, if (writing) jc.tlb_w_off else jc.tlb_r_off, size);
+            return 0;
+        },
+        .head => {
+            const h = e.x.mem.head[p.cluster];
+            if (h.base < 16) {
+                e.get(cm.localGpr(h.base));
+                if (h.off != 0) {
+                    e.k64(@bitCast(h.off));
+                    e.op(W.i64_add);
+                }
+                if (e.x.is_compat) {
+                    e.k64(0xffff_ffff);
+                    e.op(W.i64_and);
+                }
+            } else e.k64(@bitCast(h.off));
+            e.set(cm.l_va);
+            e.tlbCheck(at.k, at.pc, if (p.write) jc.tlb_w_off else jc.tlb_r_off, @as(u64, h.span) + 1);
+            if (e.mem32) e.op(W.i64_ext_u);
+            e.tee(cm.l_tlb + p.slot);
+            e.addr();
+            return p.delta;
+        },
+        .use => {
+            e.get(cm.l_tlb + p.slot);
+            e.addr();
+            return p.delta;
+        },
+    }
 }
 
 pub fn usage(o: Op) Use {
@@ -75,6 +147,7 @@ pub fn usage(o: Op) Use {
         .store_r => memAddrUse(o).with(.{ .read = cm.gprCodeBit(o.d), .flags_read = true }),
         .store_i => memAddrUse(o).with(.{ .flags_read = true }),
         .push_r => .{ .read = cm.xbit(o.d) | cm.xbit(state.RSP), .write = cm.xbit(state.RSP), .flags_read = true },
+        .push_m => memAddrUse(o).with(.{ .read = cm.xbit(state.RSP), .write = cm.xbit(state.RSP), .flags_read = true }),
         .pop_r => .{ .read = cm.xbit(state.RSP), .write = cm.xbit(state.RSP) | cm.xbit(o.d), .flags_read = true },
         .load_v => memAddrUse(o).with(.{
             .vwrite = cm.vbit(o.d),
@@ -95,23 +168,87 @@ pub fn usage(o: Op) Use {
             .flags_read = true,
             .flags_write = true,
         }),
+        .unary_m => memAddrUse(o).with(.{ .flags_read = true, .flags_write = true }),
+        .imul_m => memAddrUse(o).with(.{ .read = cm.xbit(o.d), .write = cm.xbit(o.d), .flags_read = true, .flags_write = true }),
+        .mul_m => memAddrUse(o).with(.{ .read = cm.xbit(state.RAX), .write = cm.xbit(state.RAX) | cm.xbit(state.RDX), .flags_read = true, .flags_write = true }),
+        .atomic => atomicUse(o),
         else => unreachable,
     };
 }
 
 pub fn beginMember(e: *Emit, o: []const Op) void {
-    _ = .{ e, o };
+    _ = o;
+    e.x.seg_known = 0;
+    e.x.ac_known = false;
+    e.x.mem.planned = false;
 }
 
 pub fn sync(e: *Emit) void {
     _ = e;
 }
 
-fn memorySegment(o: Op) u8 {
-    if (o.h == .lea_m) return 0;
-    if ((o.aux & 0x20) != 0) return 5;
-    const base = o.e & 0x1f;
-    return if (base == 4 or base == 5 or base == 12 or base == 13) 3 else 4;
+const memorySegment = ops.memSegment;
+
+// Compatibility mode: DS and SS accesses run only while that segment is flat
+// (base 0, limit 4 GiB, present writable expand-up data). Local l_seg caches
+// the test for the module run: 0 not yet made, else bit 0 set, bit 1 DS flat,
+// bit 2 SS flat. A member tests it at its first access to each (`seg_known`
+// holds what this member has tested), and hands back if the segment is not
+// flat. Only generic ops load segment registers: they clear l_seg. A flat
+// access needs neither the base nor a limit check: an access past 4 GiB
+// straddles a page, which the TLB check hands back.
+const seg_ds: u8 = 2;
+const seg_ss: u8 = 4;
+
+fn flatTest(e: *Emit, slot: u8) void {
+    segmentField(e, "seg_attr", slot);
+    e.k64(0x8e00);
+    e.op(W.i64_and);
+    e.k64(0x8200);
+    e.op(W.i64_xor);
+    segmentField(e, "seg_base", slot);
+    e.op(W.i64_or);
+    segmentField(e, "seg_limit", slot);
+    e.k64(0xffff_ffff);
+    e.op(W.i64_xor);
+    e.op(W.i64_or);
+    e.op(W.i64_eqz);
+    e.op(W.i64_ext_u);
+}
+
+fn flatGuard(e: *Emit, at: At, segment: u8) void {
+    const bit: u8 = if (segment == 3) seg_ss else seg_ds;
+    if (e.x.seg_known & bit != 0) return;
+    e.x.seg_known |= bit;
+    e.get(cm.l_seg);
+    e.op(W.i64_eqz);
+    e.open(W.@"if", W.void_t);
+    flatTest(e, 3);
+    e.k64(1);
+    e.op(W.i64_shl);
+    flatTest(e, 2);
+    e.k64(2);
+    e.op(W.i64_shl);
+    e.op(W.i64_or);
+    e.k64(1);
+    e.op(W.i64_or);
+    e.set(cm.l_seg);
+    e.close();
+    e.get(cm.l_seg);
+    e.k64(bit);
+    e.op(W.i64_and);
+    e.op(W.i64_eqz);
+    e.open(W.@"if", W.void_t);
+    e.handBack(at.k, at.pc);
+    e.close();
+}
+
+/// After a generic op, which may have loaded a segment register.
+pub fn segmentsChanged(e: *Emit) void {
+    if (!e.x.is_compat) return;
+    e.x.seg_known = 0;
+    e.k64(0);
+    e.set(cm.l_seg);
 }
 
 fn segmentField(e: *Emit, comptime field: []const u8, slot: u8) void {
@@ -122,26 +259,31 @@ fn segmentField(e: *Emit, comptime field: []const u8, slot: u8) void {
 
 // Keep ordinary accesses compiled. Only an actual protection violation returns
 // to the decoded executor, which constructs the precise architectural fault.
+// Alignment checking (EFLAGS.AC) is tested once per member, at its first
+// access wider than a byte: with AC set that access hands back, and the
+// decoded executor checks every access. Only generic ops change AC
+// (`flagsChanged`).
 pub fn alignmentCheck(e: *Emit, at: At, size: u64) void {
-    if (size <= 1) return;
+    if (size <= 1 or e.x.ac_known) return;
+    e.x.ac_known = true;
     e.get(cm.l_rflags);
     e.k64(0x40000);
     e.op(W.i64_and);
     e.k64(0);
     e.op(W.i64_ne);
-    e.get(cm.l_va);
-    e.k64(size - 1);
-    e.op(W.i64_and);
-    e.k64(0);
-    e.op(W.i64_ne);
-    e.op(W.i32_and);
     e.open(W.@"if", W.void_t);
     e.handBack(at.k, at.pc);
     e.close();
 }
 
+/// After a generic op that may have written RFLAGS.
+pub fn flagsChanged(e: *Emit) void {
+    e.x.ac_known = false;
+}
+
 pub fn segmentCheck(e: *Emit, at: At, segment: u8, size: u64, writing: bool) void {
     if (!e.x.is_compat or segment == 0) return;
+    if (segment == 3 or segment == 4) return flatGuard(e, at, segment);
     const attr = cm.l_mem + 1;
     const offset = cm.l_mem + 2;
     const limit = cm.l_mem + 3;
@@ -159,10 +301,9 @@ pub fn segmentCheck(e: *Emit, at: At, segment: u8, size: u64, writing: bool) voi
     e.set(offset);
     segmentField(e, "seg_limit", segment - 1);
     e.set(limit);
-    // Linux's flat writable data descriptor is overwhelmingly common in
-    // IA32 user space. Recheck the live cache on every access: segment loads,
-    // signal returns and TLS updates may replace it between compiled entries.
-    // A nonzero base still uses the wrapped segment-relative offset above.
+    // FS and GS (TLS): recheck the live cache on every access. A flat
+    // descriptor with a nonzero base still uses the wrapped
+    // segment-relative offset above.
     e.get(attr);
     e.k64(0x00cf_f300);
     e.op(W.i64_eq);
@@ -233,10 +374,7 @@ pub fn emitStackVa(e: *Emit, delta: i64) void {
         e.op(W.i64_add);
     }
     if (e.x.is_compat) {
-        e.k64(0xffff_ffff);
-        e.op(W.i64_and);
-        segmentField(e, "seg_base", 2);
-        e.op(W.i64_add);
+        // SS is flat: segmentCheck(3) guards the access.
         e.k64(0xffff_ffff);
         e.op(W.i64_and);
     }
@@ -258,8 +396,8 @@ pub fn emitVaRaw(e: *Emit, o: Op, dest_local: u32) void {
     const base_code: u8 = o.e & 0x1f;
     const scale: u6 = @truncate((o.e >> 5) & 3);
     const addr32 = (o.e & 0x80) != 0;
-    const idx_code: u8 = o.aux & 0x1f;
-    const fs_seg = (o.aux & 0x20) != 0;
+    const fs_seg = (o.aux & ops.mem_fs) != 0;
+    const gs_seg = (o.aux & ops.mem_gs) != 0;
 
     var has_term = false;
     if (base_code < 16) {
@@ -270,7 +408,7 @@ pub fn emitVaRaw(e: *Emit, o: Op, dest_local: u32) void {
         }
         has_term = true;
     }
-    if (idx_code < 16) {
+    if (ops.memIndex(o)) |idx_code| {
         e.get(cm.localGpr(idx_code));
         if (addr32) {
             e.k64(0xffff_ffff);
@@ -295,13 +433,14 @@ pub fn emitVaRaw(e: *Emit, o: Op, dest_local: u32) void {
     if (fs_seg) {
         e.get(cm.l_fsbase);
         e.op(W.i64_add);
+    } else if (gs_seg) {
+        e.get(jc.l_x);
+        e.addr();
+        e.mem(W.i64_load, 3, @offsetOf(state.Regs, "gs_base"));
+        e.op(W.i64_add);
     }
     if (e.x.is_compat) {
-        const segment = memorySegment(o);
-        if (segment != 0 and segment <= 4) {
-            segmentField(e, "seg_base", segment - 1);
-            e.op(W.i64_add);
-        }
+        // DS and SS are flat (segmentCheck guards the access).
         e.k64(0xffff_ffff);
         e.op(W.i64_and);
     }
@@ -312,7 +451,7 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
     switch (o.h) {
         .lea_m => {
             var lea_o = o;
-            lea_o.aux &= ~@as(u8, 0x20);
+            lea_o.aux &= ~(ops.mem_fs | ops.mem_gs);
             emitVaRaw(e, lea_o, lt0);
             e.get(lt0);
             cm.setGprSized(e, o.d, o.sz);
@@ -320,23 +459,20 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
         .load_u, .load_s => {
             const wlog: u2 = @truncate(o.aux >> 6);
             const size_bytes: u64 = @as(u64, 1) << wlog;
-            emitVaRaw(e, o, cm.l_va);
-            segmentCheck(e, at, memorySegment(o), size_bytes, false);
-            alignmentCheck(e, at, size_bytes);
-            e.tlbCheck(at.k, at.pc, jc.tlb_r_off, size_bytes);
+            const off = access(e, o, at, memorySegment(o), size_bytes, false, 0);
             if (o.h == .load_u) {
                 switch (wlog) {
-                    0 => e.mem(W.i64_load8_u, 0, 0),
-                    1 => e.mem(W.i64_load16_u, 0, 0),
-                    2 => e.mem(W.i64_load32_u, 0, 0),
-                    3 => e.mem(W.i64_load, 0, 0),
+                    0 => e.mem(W.i64_load8_u, 0, off),
+                    1 => e.mem(W.i64_load16_u, 0, off),
+                    2 => e.mem(W.i64_load32_u, 0, off),
+                    3 => e.mem(W.i64_load, 0, off),
                 }
             } else {
                 switch (wlog) {
-                    0 => e.mem(W.i64_load8_s, 0, 0),
-                    1 => e.mem(W.i64_load16_s, 0, 0),
-                    2 => e.mem(W.i64_load32_s, 0, 0),
-                    3 => e.mem(W.i64_load, 0, 0),
+                    0 => e.mem(W.i64_load8_s, 0, off),
+                    1 => e.mem(W.i64_load16_s, 0, off),
+                    2 => e.mem(W.i64_load32_s, 0, off),
+                    3 => e.mem(W.i64_load, 0, off),
                 }
             }
             cm.setGprSized(e, o.d, o.sz);
@@ -356,17 +492,15 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
             const value = cm.l_u;
             const pointer = cm.l_u + 1;
             const rhs = cm.l_u + 2;
-            // Read faults precede write protection and #AC checks, just as
-            // in the reference executor. Keep the loaded value outside the
-            // segment check's scratch locals; do not change flags yet.
-            loadScalar(e, address, at, size);
+            // One check for the read and the write: any failure hands the
+            // op back before it changes anything, and the reference executor
+            // orders the faults. A write TLB entry implies a readable page.
+            const off = access(e, address, at, memorySegment(o), size, write, 0);
+            if (e.mem32) e.op(W.i64_ext_u);
+            e.tee(pointer);
+            e.addr();
+            e.mem(loadOp(size), 0, off);
             e.set(value);
-            if (write) {
-                segmentCheck(e, at, memorySegment(o), size, true);
-                e.tlbCheck(at.k, at.pc, jc.tlb_w_off, size);
-                if (e.mem32) e.op(W.i64_ext_u);
-                e.set(pointer);
-            }
             const immediate: ?u64 = if (o.aux & 0x80 != 0) ops.memoryImmediate(o) else null;
             if (immediate == null) {
                 cm.getGprCode(e, o.d & 31);
@@ -377,61 +511,95 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
                 e.get(pointer);
                 e.addr();
                 e.get(value);
-                e.mem(switch (size) {
-                    1 => W.i64_store8,
-                    2 => W.i64_store16,
-                    4 => W.i64_store32,
-                    else => W.i64_store,
-                }, 0, 0);
+                e.mem(storeOp(size), 0, off);
             }
+        },
+        .unary_m => {
+            const size: u64 = o.sz >> 3;
+            const value = cm.l_u;
+            const pointer = cm.l_u + 1;
+            const rhs = cm.l_u + 2;
+            // As alu_mem: one check, then the flags and the store.
+            const off = access(e, o, at, memorySegment(o), size, true, 0);
+            if (e.mem32) e.op(W.i64_ext_u);
+            e.tee(pointer);
+            e.addr();
+            e.mem(loadOp(size), 0, off);
+            e.set(value);
+            switch (o.d) {
+                0, 1 => {
+                    jit.alu.keepCf(e);
+                    jit.alu.emitAluValue(e, if (o.d == 0) 0 else 5, o.sz, value, 1, rhs);
+                    e.x.alu.cf_kept = true;
+                },
+                2 => {
+                    e.get(value);
+                    e.k64(if (o.sz == 64) std.math.maxInt(u64) else (@as(u64, 1) << @intCast(o.sz)) - 1);
+                    e.op(W.i64_xor);
+                    e.set(value);
+                },
+                else => {
+                    e.get(value);
+                    e.set(rhs);
+                    e.k64(0);
+                    e.set(value);
+                    jit.alu.emitAluValue(e, 5, o.sz, value, null, rhs);
+                },
+            }
+            e.get(pointer);
+            e.addr();
+            e.get(value);
+            e.mem(storeOp(size), 0, off);
+        },
+        .atomic => emitAtomic(e, o, at),
+        .mul_m => {
+            const b = cm.l_u + 3;
+            loadScalar(e, o, at, o.sz >> 3);
+            e.set(b);
+            jit.alu.emitMulAcc(e, o.d != 0, o.sz, b);
+        },
+        .imul_m => {
+            const b = cm.l_u + 3;
+            loadScalar(e, o, at, o.sz >> 3);
+            e.set(b);
+            jit.alu.emitImulFrom(e, o.d, o.d, null, b, o.sz);
         },
         .store_r => {
             const wlog: u2 = @truncate(o.aux >> 6);
             const size_bytes: u64 = @as(u64, 1) << wlog;
-            emitVaRaw(e, o, cm.l_va);
-            segmentCheck(e, at, memorySegment(o), size_bytes, true);
-            alignmentCheck(e, at, size_bytes);
-            e.tlbCheck(at.k, at.pc, jc.tlb_w_off, size_bytes);
+            const off = access(e, o, at, memorySegment(o), size_bytes, true, 0);
             cm.getGprCode(e, o.d);
-            switch (wlog) {
-                0 => e.mem(W.i64_store8, 0, 0),
-                1 => e.mem(W.i64_store16, 0, 0),
-                2 => e.mem(W.i64_store32, 0, 0),
-                3 => e.mem(W.i64_store, 0, 0),
-            }
+            e.mem(storeOp(size_bytes), 0, off);
         },
         .store_i => {
             const size: u64 = o.sz >> 3;
             const address = ops.immediateMemAddress(o, jit.branch.stripKey(at.pc) +% o.len, e.x.is_compat);
-            emitVaRaw(e, address, cm.l_va);
-            segmentCheck(e, at, memorySegment(address), size, true);
-            alignmentCheck(e, at, size);
-            e.tlbCheck(at.k, at.pc, jc.tlb_w_off, size);
+            const off = access(e, address, at, memorySegment(address), size, true, 0);
             e.k64(ops.memoryImmediate(o));
-            e.mem(switch (size) {
-                1 => W.i64_store8,
-                2 => W.i64_store16,
-                4 => W.i64_store32,
-                else => W.i64_store,
-            }, 0, 0);
+            e.mem(storeOp(size), 0, off);
         },
         .push_r => {
             const step: u64 = o.sz >> 3;
-            emitStackVa(e, -@as(i64, @intCast(step)));
-            segmentCheck(e, at, 3, step, true);
-            alignmentCheck(e, at, step);
-            e.tlbCheck(at.k, at.pc, jc.tlb_w_off, step);
+            const off = accessAt(e, null, -@as(i64, @intCast(step)), at, 3, step, true, 0);
             e.get(cm.localGpr(o.d));
-            if (o.sz == 32) e.mem(W.i64_store32, 0, 0) else e.mem(W.i64_store, 0, 0);
+            e.mem(storeOp(step), 0, off);
+            advanceStack(e, -@as(i64, @intCast(step)));
+        },
+        .push_m => {
+            // The operand's checks and load, then the push's: either
+            // failure hands back before anything changed.
+            const step: u64 = o.sz >> 3;
+            loadScalar(e, o, at, step);
+            e.set(lt0);
+            const off = accessAt(e, null, -@as(i64, @intCast(step)), at, 3, step, true, 0);
+            e.get(lt0);
+            e.mem(storeOp(step), 0, off);
             advanceStack(e, -@as(i64, @intCast(step)));
         },
         .pop_r => {
             const step: u64 = o.sz >> 3;
-            emitStackVa(e, 0);
-            segmentCheck(e, at, 3, step, false);
-            alignmentCheck(e, at, step);
-            e.tlbCheck(at.k, at.pc, jc.tlb_r_off, step);
-            if (o.sz == 32) e.mem(W.i64_load32_u, 0, 0) else e.mem(W.i64_load, 0, 0);
+            const off = accessAt(e, null, 0, at, 3, step, false, 0);
+            e.mem(loadOp(step), 0, off);
             e.set(lt0);
             advanceStack(e, @intCast(step));
             e.get(lt0);
@@ -444,10 +612,7 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
             const nsc: u64 = o.sz & 0x0f;
             if (nsc == 4 or nsc == 8) {
                 // movss / movsd load: lane 0 from memory, the rest of the xmm register zero
-                emitVaRaw(e, o, cm.l_va);
-                segmentCheck(e, at, memorySegment(o), nsc, false);
-                alignmentCheck(e, at, nsc);
-                e.tlbCheck(at.k, at.pc, jc.tlb_r_off, nsc);
+                const off = access(e, o, at, memorySegment(o), nsc, false, 0);
                 if (e.mem32) e.op(W.i64_ext_u);
                 e.set(lt0);
                 if ((o.sz & 0x40) != 0) {
@@ -455,10 +620,10 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
                     e.get(lt0);
                     e.addr();
                     if (nsc == 8) {
-                        e.mem(W.i64_load, 0, 0);
+                        e.mem(W.i64_load, 0, off);
                         e.set(vec.fp_lb64);
                     } else {
-                        e.mem(W.i32_load, 0, 0);
+                        e.mem(W.i32_load, 0, off);
                         e.set(vec.fp_lb32);
                     }
                     vec.fpArith(e, at, @truncate(o.aux >> 6), nsc == 8, o.d, o.d, false);
@@ -468,10 +633,10 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
                 e.get(lt0);
                 e.addr();
                 if (nsc == 4) {
-                    e.mem(W.i32_load, 0, 0);
+                    e.mem(W.i32_load, 0, off);
                     e.vlane(cm.S.i32x4_replace_lane, 0);
                 } else {
-                    e.mem(W.i64_load, 0, 0);
+                    e.mem(W.i64_load, 0, off);
                     e.vlane(cm.S.i64x2_replace_lane, 0);
                 }
                 e.set(cm.vloLoc(o.d));
@@ -482,33 +647,21 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
                 return;
             }
             const nbytes: u64 = if (is_256) 32 else 16;
-            emitVaRaw(e, o, cm.l_va);
-            segmentCheck(e, at, memorySegment(o), nbytes, o.h == .store_v);
-            if (aligned) {
-                e.get(cm.l_va);
-                e.k64(nbytes - 1);
-                e.op(W.i64_and);
-                e.k64(0);
-                e.op(W.i64_ne);
-                e.open(W.@"if", W.void_t);
-                e.handBack(at.k, at.pc);
-                e.close();
-            }
-            e.tlbCheck(at.k, at.pc, jc.tlb_r_off, nbytes);
+            const off = access(e, o, at, memorySegment(o), nbytes, false, if (aligned) nbytes - 1 else 0);
             if (e.mem32) e.op(W.i64_ext_u);
             e.set(lt0);
             e.get(lt0);
             e.addr();
             e.vop(cm.S.v128_load);
             e.uleb(0);
-            e.uleb(0);
+            e.uleb(off);
             e.set(cm.vloLoc(o.d));
             if (is_256) {
                 e.get(lt0);
                 e.addr();
                 e.vop(cm.S.v128_load);
                 e.uleb(0);
-                e.uleb(16);
+                e.uleb(off + 16);
                 e.set(cm.vhiLoc(o.d));
             } else if (is_vex) {
                 cm.k128(e, 0, 0);
@@ -521,38 +674,19 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
             const nsc: u64 = o.sz & 0x3f;
             if (nsc == 4 or nsc == 8) {
                 // movss / movsd store: lane 0 only
-                emitVaRaw(e, o, cm.l_va);
-                segmentCheck(e, at, memorySegment(o), nsc, true);
-                alignmentCheck(e, at, nsc);
-                e.tlbCheck(at.k, at.pc, jc.tlb_w_off, nsc);
-                if (e.mem32) e.op(W.i64_ext_u);
-                e.set(lt0);
-                e.get(lt0);
-                e.addr();
+                const off = access(e, o, at, memorySegment(o), nsc, true, 0);
                 e.get(cm.vloLoc(o.d));
                 if (nsc == 4) {
                     e.vlane(cm.S.i32x4_extract_lane, 0);
-                    e.mem(W.i32_store, 0, 0);
+                    e.mem(W.i32_store, 0, off);
                 } else {
                     e.vlane(cm.S.i64x2_extract_lane, 0);
-                    e.mem(W.i64_store, 0, 0);
+                    e.mem(W.i64_store, 0, off);
                 }
                 return;
             }
             const nbytes: u64 = if (is_256) 32 else 16;
-            emitVaRaw(e, o, cm.l_va);
-            segmentCheck(e, at, memorySegment(o), nbytes, o.h == .store_v);
-            if (aligned) {
-                e.get(cm.l_va);
-                e.k64(nbytes - 1);
-                e.op(W.i64_and);
-                e.k64(0);
-                e.op(W.i64_ne);
-                e.open(W.@"if", W.void_t);
-                e.handBack(at.k, at.pc);
-                e.close();
-            }
-            e.tlbCheck(at.k, at.pc, jc.tlb_w_off, nbytes);
+            const off = access(e, o, at, memorySegment(o), nbytes, true, if (aligned) nbytes - 1 else 0);
             if (e.mem32) e.op(W.i64_ext_u);
             e.set(lt0);
             e.get(lt0);
@@ -560,16 +694,704 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
             e.get(cm.vloLoc(o.d));
             e.vop(cm.S.v128_store);
             e.uleb(0);
-            e.uleb(0);
+            e.uleb(off);
             if (is_256) {
                 e.get(lt0);
                 e.addr();
                 e.get(cm.vhiLoc(o.d));
                 e.vop(cm.S.v128_store);
                 e.uleb(0);
-                e.uleb(16);
+                e.uleb(off + 16);
             }
         },
         else => unreachable,
+    }
+}
+
+// ---- atomic ops (ops.zig atomicOp) ------------------------------------------
+//
+// One write check over the operand first (a write TLB entry implies a
+// readable page, and a page of decoded code misses it): any failure hands
+// the op back before it changes anything, and the reference executor
+// raises what it raises (a CMPXCHG whose compare fails does not write
+// there, and so does not fault on a read-only page). Past the check the
+// op cannot fault.
+//
+// Atomicity: one CPU needs none (a module never stops inside an op), so
+// the accesses are plain loads and stores, as the reference executor's
+// own UP path. With -Dkwemu-atomics (`state.smp`) a locked form runs as
+// the reference executor's (alu.zig atomicRmwVa, ctrl.zig execXchgRm,
+// execXadd, execCmpxchg): under its pair lock (ctrl.zig pair_lock, which
+// every locked x86 RMW takes, so that an unaligned one, done in software,
+// cannot overwrite an overlapping aligned one), as one seq_cst wasm atomic
+// (NEG: a compare-and-swap loop). A misaligned operand hands back (wasm
+// atomics require the natural alignment). An unlocked XADD or CMPXCHG
+// stays plain, as in the reference executor.
+
+/// Whether compiled code runs atomic ops inline: SMP builds need the pair
+/// lock's address (`pub` in ctrl.zig); without it no atomic op is made
+/// (ops.atomic_ops) and these stay generic ops.
+pub const atomic_inline = !state.smp or @hasDecl(ctrl, "pair_lock");
+comptime {
+    std.debug.assert(!ops.atomic_ops or atomic_inline);
+}
+
+fn atomicUse(o: Op) Use {
+    const reg = cm.gprCodeBit(o.d & 31);
+    const fl: Use = .{ .flags_read = true, .flags_write = true };
+    return memAddrUse(o).with(switch (ops.atomicForm(o)) {
+        .alu_reg => fl.with(.{ .read = reg }),
+        .alu_imm, .unary => fl,
+        .exchange => switch ((o.d >> 5) & 3) {
+            // A fault must expose the flags preceding the op (as store_r).
+            0 => .{ .read = reg, .write = reg, .flags_read = true },
+            1 => fl.with(.{ .read = reg, .write = reg }),
+            else => fl.with(.{ .read = reg | cm.xbit(state.RAX), .write = cm.xbit(state.RAX) }),
+        },
+    });
+}
+
+/// Wasm atomic opcodes (0xfe prefix) by log2 of the size, i64 forms.
+const at_load = [4]u8{ 0x14, 0x15, 0x16, 0x11 };
+const at_add = [4]u8{ 0x22, 0x23, 0x24, 0x1f };
+const at_sub = [4]u8{ 0x29, 0x2a, 0x2b, 0x26 };
+const at_and = [4]u8{ 0x30, 0x31, 0x32, 0x2d };
+const at_or = [4]u8{ 0x37, 0x38, 0x39, 0x34 };
+const at_xor = [4]u8{ 0x3e, 0x3f, 0x40, 0x3b };
+const at_xchg = [4]u8{ 0x45, 0x46, 0x47, 0x42 };
+const at_cmpxchg = [4]u8{ 0x4c, 0x4d, 0x4e, 0x49 };
+
+fn atom(e: *Emit, code: u8, lg: u2, off: u64) void {
+    e.ops(&.{ 0xfe, code });
+    e.uleb(lg); // atomics take exactly the natural alignment
+    e.uleb(off);
+}
+
+fn pairLockAddr() u64 {
+    return if (@hasDecl(ctrl, "pair_lock")) @intFromPtr(&ctrl.pair_lock) else unreachable;
+}
+
+/// Spin until this CPU holds the pair lock (ctrl.zig lockPair).
+fn pairLock(e: *Emit) void {
+    e.open(W.loop, W.void_t);
+    e.k64(pairLockAddr());
+    e.addr();
+    e.k32(0);
+    e.k32(1);
+    atom(e, 0x48, 2, 0); // i32.atomic.rmw.cmpxchg
+    e.op(W.br_if);
+    e.uleb(0);
+    e.close();
+}
+
+fn pairUnlock(e: *Emit) void {
+    e.k64(pairLockAddr());
+    e.addr();
+    e.k32(0);
+    atom(e, 0x17, 2, 0); // i32.atomic.store
+}
+
+fn widthMask(sz: u8) u64 {
+    return if (sz == 64) std.math.maxInt(u64) else (@as(u64, 1) << @intCast(sz)) - 1;
+}
+
+fn emitAtomic(e: *Emit, o: Op, at: At) void {
+    const size: u64 = o.sz >> 3;
+    const lg: u2 = @intCast(std.math.log2_int(u64, size));
+    const form = ops.atomicForm(o);
+    const kind: u3 = @truncate(o.d >> 5);
+    const reg = o.d & 31;
+    const xk: u2 = @truncate(o.d >> 5);
+    const locked = state.smp and (form != .exchange or o.d & 0x80 != 0);
+    var a = o;
+    a.aux &= 0x3f;
+    if (form == .alu_imm) a = ops.immediateMemAddress(a, jit.branch.stripKey(at.pc) +% o.len, e.x.is_compat);
+    const immediate: ?u64 = if (form == .alu_imm) ops.memoryImmediate(o) & widthMask(o.sz) else null;
+    const value = cm.l_u;
+    const pointer = cm.l_u + 1;
+    const rhs = cm.l_u + 2;
+    const old = cm.l_u + 3;
+    const off = access(e, a, at, memorySegment(a), size, true, if (locked) size - 1 else 0);
+    if (e.mem32) e.op(W.i64_ext_u);
+    e.set(pointer);
+    if (form == .alu_reg or form == .exchange) {
+        cm.getGprCode(e, reg);
+        if (o.sz < 64) {
+            e.k64(widthMask(o.sz));
+            e.op(W.i64_and);
+        }
+        e.set(rhs);
+    }
+    if (form == .exchange and xk == 2) {
+        // CMPXCHG compares the accumulator (AL, AX, EAX, RAX).
+        e.get(cm.localGpr(state.RAX));
+        if (o.sz < 64) {
+            e.k64(widthMask(o.sz));
+            e.op(W.i64_and);
+        }
+        e.set(value);
+    }
+    if (!locked) {
+        e.get(pointer);
+        e.addr();
+        e.mem(loadOp(size), 0, off);
+        e.set(old);
+        switch (form) {
+            .alu_reg, .alu_imm => {
+                e.get(old);
+                e.set(value);
+                jit.alu.emitAluValue(e, kind, o.sz, value, immediate, rhs);
+                atomicStore(e, pointer, value, size, off);
+            },
+            .unary => unaryValue(e, kind, o.sz, old, value, rhs, pointer, size, off),
+            .exchange => switch (xk) {
+                0 => {
+                    atomicStore(e, pointer, rhs, size, off);
+                    e.get(old);
+                    cm.setGprSized(e, reg, o.sz);
+                },
+                1 => {
+                    e.get(old);
+                    e.set(value);
+                    jit.alu.emitAluValue(e, 0, o.sz, value, null, rhs);
+                    atomicStore(e, pointer, value, size, off);
+                    e.get(old);
+                    cm.setGprSized(e, reg, o.sz);
+                },
+                else => {
+                    jit.alu.emitAluValue(e, 7, o.sz, value, null, old);
+                    e.get(value);
+                    e.get(old);
+                    e.op(W.i64_eq);
+                    e.open(W.@"if", W.void_t);
+                    atomicStore(e, pointer, rhs, size, off);
+                    e.op(W.@"else");
+                    e.get(old);
+                    cm.setGprSized(e, 0, o.sz);
+                    e.close();
+                },
+            },
+        }
+        return;
+    }
+    pairLock(e);
+    switch (form) {
+        .alu_reg, .alu_imm => {
+            e.get(pointer);
+            e.addr();
+            if (immediate) |iv| e.k64(iv) else e.get(rhs);
+            atom(e, switch (kind) {
+                0 => at_add[lg],
+                1 => at_or[lg],
+                4 => at_and[lg],
+                5 => at_sub[lg],
+                else => at_xor[lg],
+            }, lg, off);
+            e.set(value);
+            pairUnlock(e);
+            jit.alu.emitAluValue(e, kind, o.sz, value, immediate, rhs);
+        },
+        .unary => switch (kind) {
+            0, 1 => {
+                e.get(pointer);
+                e.addr();
+                e.k64(1);
+                atom(e, if (kind == 0) at_add[lg] else at_sub[lg], lg, off);
+                e.set(value);
+                pairUnlock(e);
+                jit.alu.keepCf(e);
+                jit.alu.emitAluValue(e, if (kind == 0) 0 else 5, o.sz, value, 1, rhs);
+                e.x.alu.cf_kept = true;
+            },
+            2 => {
+                e.get(pointer);
+                e.addr();
+                e.k64(widthMask(o.sz));
+                atom(e, at_xor[lg], lg, off);
+                e.op(W.drop);
+                pairUnlock(e);
+            },
+            else => {
+                // NEG: compare-and-swap 0 - old until no other store came between.
+                e.get(pointer);
+                e.addr();
+                atom(e, at_load[lg], lg, off);
+                e.set(old);
+                e.open(W.loop, W.void_t);
+                e.get(pointer);
+                e.addr();
+                e.get(old);
+                e.k64(0);
+                e.get(old);
+                e.op(W.i64_sub);
+                if (o.sz < 64) {
+                    e.k64(widthMask(o.sz));
+                    e.op(W.i64_and);
+                }
+                atom(e, at_cmpxchg[lg], lg, off);
+                e.tee(value);
+                e.get(old);
+                e.op(W.i64_ne);
+                e.open(W.@"if", W.void_t);
+                e.get(value);
+                e.set(old);
+                e.op(W.br);
+                e.uleb(1); // the loop
+                e.close();
+                e.close();
+                pairUnlock(e);
+                e.k64(0);
+                e.set(value);
+                jit.alu.emitAluValue(e, 5, o.sz, value, null, old);
+            },
+        },
+        .exchange => switch (xk) {
+            0 => {
+                e.get(pointer);
+                e.addr();
+                e.get(rhs);
+                atom(e, at_xchg[lg], lg, off);
+                e.set(old);
+                pairUnlock(e);
+                e.get(old);
+                cm.setGprSized(e, reg, o.sz);
+            },
+            1 => {
+                e.get(pointer);
+                e.addr();
+                e.get(rhs);
+                atom(e, at_add[lg], lg, off);
+                e.tee(old);
+                e.set(value);
+                pairUnlock(e);
+                jit.alu.emitAluValue(e, 0, o.sz, value, null, rhs);
+                e.get(old);
+                cm.setGprSized(e, reg, o.sz);
+            },
+            else => {
+                e.get(pointer);
+                e.addr();
+                e.get(value);
+                e.get(rhs);
+                atom(e, at_cmpxchg[lg], lg, off);
+                e.set(old);
+                pairUnlock(e);
+                jit.alu.emitAluValue(e, 7, o.sz, value, null, old);
+                e.get(value);
+                e.get(old);
+                e.op(W.i64_ne);
+                e.open(W.@"if", W.void_t);
+                e.get(old);
+                cm.setGprSized(e, 0, o.sz);
+                e.close();
+            },
+        },
+    }
+}
+
+fn atomicStore(e: *Emit, pointer: u32, v: u32, size: u64, off: u64) void {
+    e.get(pointer);
+    e.addr();
+    e.get(v);
+    e.mem(storeOp(size), 0, off);
+}
+
+/// INC, DEC, NOT, NEG of `old` (unary_m's), stored.
+fn unaryValue(e: *Emit, kind: u3, sz: u8, old: u32, value: u32, rhs: u32, pointer: u32, size: u64, off: u64) void {
+    switch (kind) {
+        0, 1 => {
+            e.get(old);
+            e.set(value);
+            jit.alu.keepCf(e);
+            jit.alu.emitAluValue(e, if (kind == 0) 0 else 5, sz, value, 1, rhs);
+            e.x.alu.cf_kept = true;
+        },
+        2 => {
+            e.get(old);
+            e.k64(widthMask(sz));
+            e.op(W.i64_xor);
+            e.set(value);
+        },
+        else => {
+            e.get(old);
+            e.set(rhs);
+            e.k64(0);
+            e.set(value);
+            jit.alu.emitAluValue(e, 5, sz, value, null, rhs);
+        },
+    }
+    atomicStore(e, pointer, value, size, off);
+}
+
+fn loadOp(size: u64) u8 {
+    return switch (size) {
+        1 => W.i64_load8_u,
+        2 => W.i64_load16_u,
+        4 => W.i64_load32_u,
+        else => W.i64_load,
+    };
+}
+
+fn storeOp(size: u64) u8 {
+    return switch (size) {
+        1 => W.i64_store8,
+        2 => W.i64_store16,
+        4 => W.i64_store32,
+        else => W.i64_store,
+    };
+}
+
+// ---- coalesced TLB checks (as src/a64/jit/mem.zig planMember) ------------
+//
+// Within a member, accesses whose addresses are one register's value at a
+// known distance (a symbolic root plus an offset, tracked through MOV, LEA,
+// ADD/SUB immediate and PUSH/POP) or one constant page form a cluster. Its
+// first access (the head) checks the TLB once for the cluster's whole byte
+// range and keeps the host address in an l_tlb local; the later ones (uses)
+// add their distance to it. A head whose range misses (another page, a
+// fault, a store into code) hands its op back before anything changed, as
+// an access of its own would, and the decoded executor runs the rest.
+// Nothing in a member changes the data TLB but a generic call: clusters
+// do not span one (an epoch). FS/GS operands, indexed operands and 64-bit
+// code with 32-bit addresses are not clustered. Compatibility mode tracks
+// values modulo 2^32: a range that wraps past 4 GiB ends in a page the TLB
+// never holds for it, so its head hands back.
+
+const max_plan_ops = 64;
+const max_clusters = 16;
+const max_span_seg: i64 = 512;
+const max_span_xseg: i64 = 256;
+const max_sym_off: i64 = 0x1000_0000;
+
+const Mode = enum(u2) { normal, head, use };
+
+const Plan = struct {
+    mode: Mode = .normal,
+    write: bool = false,
+    slot: u8 = 0,
+    cluster: u8 = 0,
+    delta: u16 = 0,
+};
+
+/// A cluster head's range: register `base` (16: none, `off` is the
+/// address) plus `off`, `span` + 1 bytes.
+const Head = struct {
+    base: u8 = 16,
+    off: i64 = 0,
+    span: u16 = 0,
+};
+
+const SymKind = enum(u8) { reg_off, constant };
+
+const Sym = struct {
+    kind: SymKind = .reg_off,
+    root: u16 = 0,
+    off: i64 = 0,
+    val: u64 = 0,
+};
+
+const Node = struct {
+    eligible: bool = false,
+    write: bool = false,
+    is_const: bool = false,
+    size: u8 = 0,
+    seg: u8 = 0,
+    epoch: u8 = 0,
+    base: u8 = 16,
+    root: u16 = 0,
+    /// The base register's offset from its root before the op.
+    base_off: i64 = 0,
+    /// The access's offset from the root.
+    eff_off: i64 = 0,
+    const_addr: u64 = 0,
+    cluster: u8 = 0xff,
+};
+
+const Cluster = struct {
+    epoch: u8 = 0,
+    seg: u8 = 0,
+    write: bool = false,
+    is_const: bool = false,
+    root: u16 = 0,
+    const_page: u64 = 0,
+    min_off: i64 = 0,
+    max_off: i64 = 0,
+    first_k: u8 = 0,
+    last_k: u8 = 0,
+    count: u8 = 0,
+    slot: u8 = 0xff,
+};
+
+const Tmp = struct {
+    syms: [16]Sym,
+    nodes: [max_plan_ops]Node,
+    clusters: [max_clusters]Cluster,
+};
+
+/// What an op accesses: `base` (16: a constant address `addr`) plus `disp`,
+/// `size` bytes, a write or a read.
+const Desc = struct {
+    base: u8,
+    disp: i64,
+    addr: u64 = 0,
+    size: u8,
+    write: bool,
+};
+
+fn inRange(x: i64) bool {
+    return x >= -max_sym_off and x <= max_sym_off;
+}
+
+fn sext32(v: u64) i64 {
+    return @as(i32, @bitCast(@as(u32, @truncate(v))));
+}
+
+/// The address of memory operand `a` as a Desc, if it can be clustered.
+fn operandDesc(a: Op, compat: bool, size: u64, write: bool) ?Desc {
+    if ((a.aux & (ops.mem_fs | ops.mem_gs)) != 0) return null;
+    if (ops.memIndex(a) != null) return null;
+    const addr32 = (a.e & 0x80) != 0;
+    if (addr32 and !compat) return null;
+    const base: u8 = a.e & 0x1f;
+    if (base >= 16) {
+        const addr = if (compat) a.imm & 0xffff_ffff else a.imm;
+        return .{ .base = 16, .disp = 0, .addr = addr, .size = @intCast(size), .write = write };
+    }
+    return .{ .base = base, .disp = if (compat) sext32(a.imm) else @bitCast(a.imm), .size = @intCast(size), .write = write };
+}
+
+fn descOf(o: Op, pc: u64, compat: bool) ?Desc {
+    const next = jit.branch.stripKey(pc) +% o.len;
+    return switch (o.h) {
+        .load_u, .load_s => operandDesc(o, compat, @as(u64, 1) << @as(u2, @truncate(o.aux >> 6)), false),
+        .store_r => operandDesc(o, compat, @as(u64, 1) << @as(u2, @truncate(o.aux >> 6)), true),
+        .store_i => operandDesc(ops.immediateMemAddress(o, next, compat), compat, o.sz >> 3, true),
+        .alu_m, .imul_m, .mul_m => operandDesc(o, compat, o.sz >> 3, false),
+        .alu_mem => blk: {
+            const kind: u3 = @truncate(o.d >> 5);
+            const write = o.aux & 0x40 == 0 and kind != 7;
+            break :blk operandDesc(ops.aluMemAddress(o, next, compat), compat, o.sz >> 3, write);
+        },
+        .unary_m => operandDesc(o, compat, o.sz >> 3, true),
+        .load_v, .store_v => blk: {
+            const nsc: u64 = o.sz & (if (o.h == .load_v) @as(u8, 0x0f) else 0x3f);
+            const n: u64 = if (nsc == 4 or nsc == 8) nsc else if ((o.sz & 0x3f) == 32) 32 else 16;
+            break :blk operandDesc(o, compat, n, o.h == .store_v);
+        },
+        .push_r => .{ .base = state.RSP, .disp = -@as(i64, o.sz >> 3), .size = o.sz >> 3, .write = true },
+        .pop_r => .{ .base = state.RSP, .disp = 0, .size = o.sz >> 3, .write = false },
+        else => null,
+    };
+}
+
+fn fresh(syms: *[16]Sym, r: u8, next_id: *u16) void {
+    syms[r] = .{ .kind = .reg_off, .root = next_id.*, .off = 0 };
+    next_id.* += 1;
+}
+
+/// syms[r] += delta (modulo 2^32 in compatibility mode).
+fn addSym(syms: *[16]Sym, r: u8, from: Sym, delta: i64, compat: bool, next_id: *u16) void {
+    switch (from.kind) {
+        .constant => {
+            const v = from.val +% @as(u64, @bitCast(delta));
+            syms[r] = .{ .kind = .constant, .val = if (compat) v & 0xffff_ffff else v };
+        },
+        .reg_off => {
+            const off = from.off + delta;
+            if (inRange(delta) and inRange(off)) {
+                syms[r] = .{ .kind = .reg_off, .root = from.root, .off = off };
+            } else fresh(syms, r, next_id);
+        },
+    }
+}
+
+/// The registers after op o (a full-width value: 64 bits, or 32 in
+/// compatibility mode, where only the low 32 bits ever form an address).
+fn stepSym(syms: *[16]Sym, o: Op, compat: bool, next_id: *u16) void {
+    const full: u8 = if (compat) 32 else 64;
+    switch (o.h) {
+        .nop => return,
+        .mov_rr => if (o.d < 16 and o.e < 16 and (o.sz == 64 or o.sz == full)) {
+            syms[o.d] = syms[o.e];
+            return;
+        },
+        .mov_ri => if (o.d < 16 and (o.sz == 64 or o.sz == 32)) {
+            syms[o.d] = .{ .kind = .constant, .val = if (o.sz == 32) o.imm & 0xffff_ffff else o.imm };
+            return;
+        },
+        .lea_m => if (o.d < 16 and o.sz == full and ops.memIndex(o) == null and (compat or o.e & 0x80 == 0)) {
+            const base: u8 = o.e & 0x1f;
+            const disp: i64 = if (compat) sext32(o.imm) else @bitCast(o.imm);
+            if (base < 16) {
+                addSym(syms, o.d, syms[base], disp, compat, next_id);
+            } else {
+                syms[o.d] = .{ .kind = .constant, .val = if (compat) o.imm & 0xffff_ffff else o.imm };
+            }
+            return;
+        },
+        .alu_ri => if (o.d < 16 and (o.aux == 0 or o.aux == 5) and (o.sz == 64 or o.sz == full)) {
+            const imm: i64 = if (o.sz == 64) @bitCast(o.imm) else sext32(o.imm);
+            addSym(syms, o.d, syms[o.d], if (o.aux == 0) imm else -imm, compat, next_id);
+            return;
+        },
+        .push_r, .push_m => {
+            addSym(syms, state.RSP, syms[state.RSP], -@as(i64, o.sz >> 3), compat, next_id);
+            return;
+        },
+        .pop_r => {
+            addSym(syms, state.RSP, syms[state.RSP], @as(i64, o.sz >> 3), compat, next_id);
+            if (o.d < 16) fresh(syms, o.d, next_id);
+            return;
+        },
+        else => {},
+    }
+    const wm = jit.usage(o).write;
+    for (0..16) |r| {
+        if (wm & (@as(u16, 1) << @intCast(r)) != 0) fresh(syms, @intCast(r), next_id);
+    }
+}
+
+/// Plan member b's checks (its ops `o`; at its first op).
+pub fn planMember(e: *Emit, o: []const Op, b: *const kwemu.Block) void {
+    const ext = &e.x.mem;
+    ext.planned = true;
+    ext.plan = @splat(.{});
+    const n = @min(o.len, max_plan_ops);
+    if (n < 2) return;
+    const compat = jit.branch.isCompatBlock(b);
+    const t = &ext.tmp;
+    const syms = &t.syms;
+    for (0..16) |r| syms[r] = .{ .kind = .reg_off, .root = @intCast(r), .off = 0 };
+    var next_id: u16 = 16;
+    var seg: u8 = 0;
+    var epoch: u8 = 0;
+    const nodes = &t.nodes;
+    nodes.* = @splat(.{});
+    var mem_count: usize = 0;
+    var pc = b.pc;
+    for (o[0..n], 0..) |op, k| {
+        defer pc = jit.nextPc(op, pc);
+        // Generic calls (also vector ops without host SIMD, jit/emit.zig
+        // emitOp) end the epoch and take no plan.
+        if (jit.family(op.h) == .none or (!e.simd and (op.h == .load_v or op.h == .store_v or op.h == .vec_op))) {
+            epoch +|= 1;
+            for (0..16) |r| fresh(syms, @intCast(r), &next_id);
+            continue;
+        }
+        if (descOf(op, pc, compat)) |d| {
+            if (d.base == 16) {
+                if ((d.addr & 0xfff) + d.size <= 4096) {
+                    nodes[k] = .{ .eligible = true, .write = d.write, .is_const = true, .size = d.size, .seg = seg, .epoch = epoch, .const_addr = d.addr };
+                    mem_count += 1;
+                }
+            } else {
+                const sv = syms[d.base];
+                if (sv.kind == .constant) {
+                    const v = sv.val +% @as(u64, @bitCast(d.disp));
+                    const addr = if (compat) v & 0xffff_ffff else v;
+                    if ((addr & 0xfff) + d.size <= 4096) {
+                        nodes[k] = .{ .eligible = true, .write = d.write, .is_const = true, .size = d.size, .seg = seg, .epoch = epoch, .const_addr = addr };
+                        mem_count += 1;
+                    }
+                } else if (inRange(d.disp) and inRange(sv.off + d.disp)) {
+                    nodes[k] = .{ .eligible = true, .write = d.write, .size = d.size, .seg = seg, .epoch = epoch, .base = d.base, .root = sv.root, .base_off = sv.off, .eff_off = sv.off + d.disp };
+                    mem_count += 1;
+                }
+            }
+        }
+        stepSym(syms, op, compat, &next_id);
+        if (op.h == .jcc_side) seg +|= 1;
+    }
+    if (mem_count < 2) return;
+
+    const clusters = &t.clusters;
+    var n_cl: usize = 0;
+    for (0..n) |k| {
+        const nd = &nodes[k];
+        if (!nd.eligible) continue;
+        var matched: ?usize = null;
+        for (0..n_cl) |ci| {
+            const c = &clusters[ci];
+            if (c.epoch != nd.epoch or c.is_const != nd.is_const) continue;
+            // A write entry serves reads too; a read cluster becomes a write
+            // one only for a write on the same path (no side exit between).
+            const upgrade = !c.write and nd.write;
+            if (upgrade and nd.seg != c.seg) continue;
+            if (nd.is_const) {
+                if ((nd.const_addr >> 12) != c.const_page) continue;
+            } else {
+                if (nd.root != c.root) continue;
+                const end = nd.eff_off + @as(i64, nd.size) - 1;
+                const lo = @min(c.min_off, nd.eff_off);
+                const hi = @max(c.max_off, end);
+                if (nd.seg == c.seg) {
+                    if (hi - lo > max_span_seg) continue;
+                } else if (!(nd.eff_off >= c.min_off and end <= c.max_off)) {
+                    if (hi - lo > max_span_xseg) continue;
+                    if (c.min_off >= 0 and lo < 0) continue;
+                }
+                c.min_off = lo;
+                c.max_off = hi;
+            }
+            if (upgrade) c.write = true;
+            c.last_k = @intCast(k);
+            c.count += 1;
+            matched = ci;
+            break;
+        }
+        if (matched) |ci| {
+            nd.cluster = @intCast(ci);
+        } else if (n_cl < max_clusters) {
+            clusters[n_cl] = .{
+                .epoch = nd.epoch,
+                .seg = nd.seg,
+                .write = nd.write,
+                .is_const = nd.is_const,
+                .root = nd.root,
+                .const_page = nd.const_addr >> 12,
+                .min_off = nd.eff_off,
+                .max_off = nd.eff_off + @as(i64, nd.size) - 1,
+                .first_k = @intCast(k),
+                .last_k = @intCast(k),
+                .count = 1,
+            };
+            nd.cluster = @intCast(n_cl);
+            n_cl += 1;
+        }
+    }
+
+    // The l_tlb locals, by linear scan over the clusters of two or more.
+    var slot_until: [cm.n_tlb]i16 = @splat(-1);
+    var heads: usize = 0;
+    var head_of: [max_clusters]u8 = @splat(0xff);
+    for (0..n_cl) |ci| {
+        const c = &clusters[ci];
+        if (c.count < 2) continue;
+        for (0..cm.n_tlb) |s| {
+            if (slot_until[s] >= @as(i16, c.first_k)) continue;
+            c.slot = @intCast(s);
+            slot_until[s] = @intCast(c.last_k);
+            const fk = c.first_k;
+            ext.head[heads] = if (c.is_const)
+                .{ .base = 16, .off = @bitCast(c.const_page << 12), .span = 0xfff }
+            else
+                .{ .base = nodes[fk].base, .off = c.min_off - nodes[fk].base_off, .span = @intCast(c.max_off - c.min_off) };
+            head_of[ci] = @intCast(heads);
+            heads += 1;
+            break;
+        }
+    }
+    for (0..n) |k| {
+        const nd = &nodes[k];
+        if (nd.cluster == 0xff) continue;
+        const c = &clusters[nd.cluster];
+        if (c.slot == 0xff) continue;
+        ext.plan[k] = .{
+            .mode = if (k == c.first_k) .head else .use,
+            .write = c.write,
+            .slot = c.slot,
+            .cluster = head_of[nd.cluster],
+            .delta = if (c.is_const) @intCast(nd.const_addr & 0xfff) else @intCast(nd.eff_off - c.min_off),
+        };
     }
 }

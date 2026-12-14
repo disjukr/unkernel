@@ -13,6 +13,7 @@
 #include <string.h>
 #include <sys/auxv.h>
 #include <sys/mman.h>
+#include <sys/personality.h>
 #include <sys/prctl.h>
 #include <sys/ptrace.h>
 #include <sys/stat.h>
@@ -79,7 +80,10 @@ int main(int argc, char **argv)
     if (argc == 2 && !strcmp(argv[1], "child"))
         return 37;
     struct utsname u;
-    CHECK(uname(&u) == 0 && !strcmp(u.machine, "i686"));
+    CHECK(uname(&u) == 0 && !strcmp(u.machine, "x86_64")); /* i686 only under linux32 */
+    int pers = personality(0xffffffff);
+    CHECK(pers >= 0 && personality(PER_LINUX32) >= 0 && uname(&u) == 0 && !strcmp(u.machine, "i686") &&
+          personality(pers) >= 0);
     CHECK(getauxval(AT_PAGESZ) == 4096);
     CHECK(!strcmp((const char *)getauxval(AT_PLATFORM), "i686"));
     CHECK(syscall(20) == getpid()); /* IA32 getpid, not x86-64 writev */

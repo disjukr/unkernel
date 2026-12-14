@@ -201,12 +201,13 @@ a patch re-export.
 - vmalloc returns direct-mapped memory (`mm/vmalloc-flat.c`), so `vmap()`
   of scattered pages returns NULL (FUSE readdir and erofs's lz4 avoid it
   with VMALLOC_FLAT; nothing else in this config hits it).
-  There is no `VMAP_STACK` and no production stack guard; per-cpu memory is
-  `percpu-km`. `CONFIG_WASM_X86` selects `THREAD_SIZE_ORDER = 3` at build
-  time, so every kernel task in that image has a 32 KiB shadow stack (not
-  only a task currently running x86); arm64-only images keep 16 KiB. The
-  x86 stack audit temporarily instruments lowered `vmlinux32.wasm` to catch
-  a bound violation, but it does not add a guard to production kernels.
+  There is no `VMAP_STACK` and no guard on task stacks; per-cpu memory is
+  `percpu-km`. Every task has a 16 KiB shadow stack. kwemu's x86 front
+  end, whose frames go deeper, runs on a stack of its CPU instead
+  (`kw_x64_run_on()` in entry.S switches `__stack_pointer`; x86_cpu.c):
+  32 KiB above an 8 KiB guard whose top word is checked after every
+  `kw_x64_run()` and all of it at every slice end (a run that reached the
+  guard kills its task, one past it panics).
 - uaccess (`copy_{to,from}_user`, `clear_user`, futex ops; fault.c) walks
   the user page tables in software and faults pages in;
   `get_user`/`put_user` (asm/uaccess.h) do a single load or store through
@@ -476,9 +477,12 @@ stay arm64's; what x86-64 lays out or numbers differently is in
 
 - Per task: exec picks the ISA from `e_machine` (`elf_check_arch` takes
   `EM_X86_64` too, `SET_PERSONALITY` sets `TIF_X86`), `start_thread()`
-  tags pt_regs `PT_ISA_X86` and fills `regs->x86` (after the arm64
-  `regs->user`), and `user_mode_loop()` runs the loop of the task's ISA,
-  switching when an execve() changes it. Fork copies both. `TASK_SIZE` is
+  tags pt_regs `PT_ISA_X86` and fills `*regs->x86`, and `user_mode_loop()`
+  runs the loop of the task's ISA, switching when an execve() changes it.
+  The x86 register file is not in pt_regs: the task owns one
+  (`thread.x86_regs`, x86_sys.c) from the exec that sets `TIF_X86` (or a
+  fork of such a task, which copies it) until the task is freed, so arm64
+  tasks and kernel-mode frames carry arm64's only. `TASK_SIZE` is
   per task: `1 << 47` less a page for x86-64 tasks, `0xffffe000` for
   i386 tasks (`TIF_IA32`); the
   page tables still `TASK_SIZE_MAX` (1 << 48).
@@ -488,15 +492,20 @@ stay arm64's; what x86-64 lays out or numbers differently is in
   without x32, generated at `archheaders`). After the entry work the
   arguments move to the slots the pt_regs wrappers read (orig_x0,
   x[1..5]), so x86's entries are the generic ones except where the ABI
-  differs (x86_sys.c): open, openat, open_by_handle_at and fcntl's
-  F_GETFL/F_SETFL remap O_DIRECT, O_LARGEFILE, O_DIRECTORY and O_NOFOLLOW;
-  x86's struct stat; clone's argument order; epoll_ctl's packed event
+  differs (x86_sys.c): open, openat, openat2, open_by_handle_at and
+  fcntl's F_GETFL/F_SETFL remap O_DIRECT, O_LARGEFILE, O_DIRECTORY and
+  O_NOFOLLOW (pipe2, fanotify_init, io_uring and fdinfo through
+  `oflags_from_user()`/`oflags_to_user()`, a generic patch);
+  x86's struct stat and semid64_ds; clone's argument order; epoll_ctl's packed event
   (epoll_wait's are packed by `epoll_put_uevent()`, a generic patch);
-  uname's `x86_64`; arch_prctl; MAP_32BIT (`arch_get_unmapped_area*`);
+  uname's `x86_64` (`i686` under PER_LINUX32, i386 tasks too, as on x86);
+  arch_prctl; MAP_32BIT (`arch_get_unmapped_area*`);
   SECCOMP_MODE_STRICT's numbers (a generic hook). The legacy calls the
   table has are built (`__ARCH_WANT_SYS_ALARM`, `FORK`, `TIME`, ...).
-  openat2 and modify_ldt return ENOSYS; IA32 iopl/ioperm return EPERM; restart backs rip
-  up by 2.
+  modify_ldt returns ENOSYS; IA32 iopl/ioperm return EPERM and IA32
+  arch_prctl EINVAL; restart backs rip up by 2. The entry picks the ABI,
+  not the code segment, as on x86: SYSCALL is x86-64's, int 0x80 and
+  SYSENTER i386's (`regs->syscall_compat`).
 - IA32: `CONFIG_COMPAT`, ELF32 `EM_386`, `COMPAT_SET_PERSONALITY` and
   `compat_start_thread` select 32-bit registers, stack pointers and auxv.
   `syscall_32.tbl` routes int 0x80 to compat wrappers where layouts differ;
@@ -507,18 +516,22 @@ stay arm64's; what x86-64 lays out or numbers differently is in
   restorers and a 2048-byte sigaltstack minimum. Its
   ELF32 vDSO publishes AT_SYSINFO/AT_SYSINFO_EHDR, versioned clock helpers
   and signal restorers. The syscall entry uses int 0x80. x32 is not supported.
-- Remaining x86-64 gaps: a sigaltstack minimum of x86's 2048 (arm64's
-  5120 applies), and the semid64_ds padding of x86-64.
 - Signals (x86_signal.c): x86-64's rt_sigframe with the xsave area (x87,
   SSE, the upper YMM halves), rt_sigreturn, and a handler set without
-  SA_RESTORER returns through the vDSO's trampoline.
+  SA_RESTORER returns through the vDSO's trampoline. The frame is that of
+  the handler's ABI (one set by an i386 sigaction gets the ia32 frame, as
+  `SA_IA32_ABI` on x86); sigreturn takes CS and SS from the frame. The
+  sigaltstack minimum is x86's 2048.
 - vDSO (mm/sigpage.c): an ELF page whose `__vdso_clock_gettime`,
   `__vdso_gettimeofday`, `__vdso_time`, `__vdso_getcpu` and
   `__vdso_clock_getres` make the syscall (AT_SYSINFO_EHDR); a call into
-  the vsyscall page (0xffffffffff600000) is emulated (traps.c).
+  the vsyscall page (0xffffffffff600000) is emulated (traps.c), through
+  seccomp as on x86.
 - ELF: AT_PLATFORM `x86_64`, AT_HWCAP CPUID.1:EDX, AT_MINSIGSTKSZ of
   x86's frame; `/proc/cpuinfo` in x86's format for an x86 reader
-  (x86_cpu.c); AUDIT_ARCH_X86_64.
+  (x86_cpu.c); AUDIT_ARCH_X86_64 or AUDIT_ARCH_I386 by the entry (the
+  seccomp action cache checks the arch, a generic patch). An ELF
+  interpreter of another machine fails exec (ELIBBAD).
 - ptrace (x86_ptrace.c): x86-64's NT_PRSTATUS, NT_PRFPREG and
   NT_X86_XSTATE regsets, also the core dump notes; single-step as for
   arm64 (and TF). IA32 exposes 68-byte NT_PRSTATUS, 108-byte x87,

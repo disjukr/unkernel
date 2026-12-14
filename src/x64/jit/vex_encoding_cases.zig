@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) 2026 Jeremy Su
-// Physical Intel CPU oracle: test/x64-vex-encoding-probe.c, x86-64 and i386.
+// Physical Intel CPU oracle: test/x64-tools/x64-vex-encoding-probe.c, x86-64 and i386.
 // Bits enumerate vvvv=0..15, L/W=0..1, register/memory, VEX.B=0..1.
 pub const cases = [_]struct { name: []const u8, bytes: [6]u8, len: u8, ud32: u256, ud64: u256 }{
     .{ .name = "MOVUPS", .bytes = .{ 0xc4, 0xe1, 0x0, 0x10, 0xc0, 0x0 }, .len = 5, .ud32 = 0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff0000, .ud64 = 0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff0000 },

@@ -20,7 +20,7 @@ p.add_argument("node", type=Path)
 p.add_argument("kernel", type=Path, help="common kernel, or the first of two kernels")
 p.add_argument("after", nargs="?", type=Path, help="second kernel for a before/after comparison")
 a = p.parse_args()
-root = Path(__file__).resolve().parent.parent
+root = Path(__file__).resolve().parents[2]
 assets = a.out / "assets"
 bench = assets / "bench"
 bench.mkdir(parents=True, exist_ok=True)
@@ -94,7 +94,7 @@ assert (bench / "data8m.bin").stat().st_size == 8 << 20
 (bench / "data4m.bin").write_bytes((bench / "data8m.bin").read_bytes()[:4 << 20])
 (bench / "numbers.txt").write_text(''.join(str((i * 48271) % 2147483647 - 1073741824) + '\n' for i in range(200000)))
 
-spec = json.loads((root / "test/x86-kernel-bench.example.json").read_text())
+spec = json.loads((root / "test/x64-tools/x86-kernel-bench.example.json").read_text())
 if a.after is None:
     spec["kernels"] = [dict(name="common", file=str(a.kernel))]
 else:

@@ -170,6 +170,7 @@ test "x64 cpuid single source of truth vs kw_set_isa" {
 }
 
 test {
+    _ = @import("tests_x64_interp.zig");
     _ = @import("x64/jit/emit.zig");
     _ = @import("x64/jit/tests.zig");
 }

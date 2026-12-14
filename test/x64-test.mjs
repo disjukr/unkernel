@@ -1,9 +1,19 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 Jeremy Su
+// zig build test-x64: the x86-64 and i386 guests (zig-out/guest/{x64,i386})
+// run on this machine's CPU, the reference, and under kwemu's runners; stdout
+// and status must match. Cases the host cannot run are skipped (SKIP lines):
+// all of them on a host that is not Linux on x86-64 or lacks x86-64-v3, and
+// those needing SHA-NI, RDRAND or similar on a CPU without them. Exit status:
+// 0 when nothing failed (skips included), 1 otherwise. Environment:
+// KWEMU_X64_TEST_JOBS (parallel runs), KWEMU_X64_TEST_FILTER (a substring of
+// the guest names), KWEMU_X64_TEST_TIMEOUT (seconds for one process run,
+// default 120 times the host's load per CPU when above 1; lockstep runs get
+// four times as long), WASM_OPT (Binaryen's wasm-opt for wasm32+jit).
 import { readFile, mkdtemp, rm } from "node:fs/promises";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
-import { availableParallelism } from "node:os";
+import { availableParallelism, loadavg } from "node:os";
 import { join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
@@ -13,19 +23,63 @@ import { createJitHost } from "./kwemu-jit-host.mjs";
 const dec = new TextDecoder();
 const env = { HOME: "/", PATH: "/bin", TERM: "dumb" };
 
+/** Milliseconds for one process run (the main thread passes it to the workers). */
+function runTimeout() {
+  if (process.env.KWEMU_X64_TEST_TIMEOUT) {
+    const s = Number(process.env.KWEMU_X64_TEST_TIMEOUT);
+    if (!(s > 0)) throw new Error("KWEMU_X64_TEST_TIMEOUT must be a positive number of seconds");
+    return s * 1000;
+  }
+  return 1000 * Math.round(120 * Math.max(1, loadavg()[0] / availableParallelism()));
+}
+const timeout = isMainThread ? runTimeout() : workerData.timeout;
+const lockstepTimeout = 4 * timeout;
+
+function spawnRun(file, args, opts, ms) {
+  const p = spawnSync(file, args, { encoding: "utf8", timeout: ms, maxBuffer: 64 << 20, ...opts });
+  let err = p.stderr ?? "";
+  if (p.error?.code === "ETIMEDOUT") err += `\ntimed out after ${ms / 1000} s (KWEMU_X64_TEST_TIMEOUT)\n`;
+  else if (p.error) err += `\n${p.error.message}\n`;
+  return { status: p.status, out: p.stdout ?? "", err };
+}
+
 function runHost(elf, args) {
-  const p = spawnSync(elf, args, { encoding: "utf8", env, timeout: 120000, maxBuffer: 64 << 20 });
-  return { status: p.status, out: p.stdout ?? "", err: p.stderr ?? "" };
+  return spawnRun(elf, args, { env }, timeout);
 }
 
 function runNative(prefix, elf, args) {
-  const p = spawnSync(join(prefix, "bin", "kwemu-x64-harness"), ["--stats", elf, ...args], { encoding: "utf8", timeout: 120000, maxBuffer: 64 << 20 });
-  return { status: p.status, out: p.stdout ?? "", err: p.stderr ?? "" };
+  return spawnRun(join(prefix, "bin", "kwemu-x64-harness"), ["--stats", elf, ...args], {}, timeout);
 }
 
 function runLockstep(prefix, elf, args) {
-  const p = spawnSync(join(prefix, "bin", "kwemu-x64-harness"), ["--stats", "--lockstep", "1", elf, ...args], { encoding: "utf8", timeout: 120000, maxBuffer: 64 << 20 });
-  return { status: p.status, out: p.stdout ?? "", err: p.stderr ?? "" };
+  return spawnRun(join(prefix, "bin", "kwemu-x64-harness"), ["--stats", "--lockstep", "1", elf, ...args], {}, lockstepTimeout);
+}
+
+// /proc/cpuinfo flag names. Every guest is built for x86-64-v3; the cases
+// below also need these to give the reference output on the host.
+const v3Flags = ["avx", "avx2", "bmi1", "bmi2", "fma", "f16c", "abm", "movbe", "xsave"];
+const caseFlags = {
+  cryptotest: ["sha_ni", "aes", "pclmulqdq"],
+  // It prints whether CPUID reports x86-64-v3 with the crypto extensions
+  // kwemu advertises (check_cpuid_v3).
+  edgetest: ["sha_ni", "aes", "pclmulqdq", "rdrand", "rdseed", "fsgsbase"],
+  "rng-audit": ["rdrand", "rdseed"],
+};
+
+/** Why this host cannot be the reference at all, or null. */
+function hostUnsupported() {
+  if (process.platform !== "linux" || process.arch !== "x64")
+    return `the host is ${process.platform}/${process.arch}: the physical CPU reference needs Linux on x86-64`;
+  return null;
+}
+
+function hostFlags() {
+  try {
+    const line = readFileSync("/proc/cpuinfo", "utf8").split("\n").find((l) => l.startsWith("flags"));
+    return line ? new Set(line.slice(line.indexOf(":") + 1).trim().split(/\s+/)) : null;
+  } catch {
+    return null;
+  }
 }
 
 async function runWasm(elf, args, module, jit = null, eagerRequired = false) {
@@ -101,6 +155,7 @@ if (!isMainThread) {
   });
 } else {
   const prefix = resolve(process.argv[2] ?? "zig-out");
+  let ok = 0, skipped = 0;
   const jobs = Number(process.env.KWEMU_X64_TEST_JOBS ?? availableParallelism());
   if (!Number.isInteger(jobs) || jobs < 1) throw new Error("KWEMU_X64_TEST_JOBS must be a positive integer");
 
@@ -139,6 +194,16 @@ if (!isMainThread) {
   if (!cases.length) throw new Error("KWEMU_X64_TEST_FILTER selected no guests");
 
   let failed = 0;
+  // Skip what this host cannot run as the reference.
+  const unsupported = hostUnsupported();
+  const flags = unsupported ? null : hostFlags();
+  for (const c of cases) {
+    if (unsupported) c.skip = unsupported;
+    else if (flags) {
+      const missing = [...v3Flags, ...(caseFlags[c.guest] ?? [])].filter((f) => !flags.has(f));
+      if (missing.length) c.skip = `the host CPU lacks ${missing.join(", ")} (the physical CPU reference needs ${v3Flags.some((f) => missing.includes(f)) ? "x86-64-v3" : "them"})`;
+    }
+  }
 
   for (const name of ["kwemu.o", "kwemu-jit.o"]) {
     const obj = await WebAssembly.compile(await readFile(join(prefix, "lib", name)));
@@ -147,6 +212,7 @@ if (!isMainThread) {
       failed++;
       console.log(`FAIL x64 ${name} imports functions: ${bad.map((i) => i.name).join(", ")}`);
     } else {
+      ok++;
       console.log(`ok   x64 ${name} imports no functions`);
     }
   }
@@ -160,7 +226,7 @@ if (!isMainThread) {
   let jit32Bytes = null, jit32Module = null, jit32Note = "";
   {
     const wasmOpt = process.env.WASM_OPT ?? fileURLToPath(new URL("../vendor/toolchain/binaryen/bin/wasm-opt", import.meta.url));
-    if (!existsSync(wasmOpt)) jit32Note = `skipped x64 wasm32+jit: ${wasmOpt} not found (set WASM_OPT)`;
+    if (!existsSync(wasmOpt)) jit32Note = `SKIP x64 wasm32+jit: ${wasmOpt} not found (set WASM_OPT)`;
     else {
       const dir = await mkdtemp(join(tmpdir(), "kwemu-x64-jit32-"));
       const out = join(dir, "kwemu-harness-jit32.wasm");
@@ -189,6 +255,13 @@ if (!isMainThread) {
 
   const modeNames = ["native", "wasm64", "wasm64+jit", "wasm64+jit/thr", "wasm64+jit/nosimd", "lockstep"];
   if (jit32Module) modeNames.splice(4, 0, "wasm32+jit");
+  else skipped += cases.length;
+  for (const c of cases) {
+    if (!c.skip) continue;
+    skipped += modeNames.length;
+    console.log(`SKIP x64 ${c.dir}/${c.guest}: ${c.skip}`);
+  }
+  console.log(`x64: timeout ${timeout / 1000} s per run, ${lockstepTimeout / 1000} s per lockstep run`);
   const width = Math.max(...modeNames.map((m) => m.length));
   const wasm64Index = modeNames.indexOf("wasm64");
 
@@ -197,15 +270,16 @@ if (!isMainThread) {
   function spawnPoolWorker() {
     if (!useBytes) {
       try {
-        return new Worker(selfUrl, { workerData: { prefix, wasmModule, jitModule, jit32Module } });
+        return new Worker(selfUrl, { workerData: { prefix, timeout, wasmModule, jitModule, jit32Module } });
       } catch {
         useBytes = true;
       }
     }
-    return new Worker(selfUrl, { workerData: { prefix, wasmBytes, jitBytes, jit32Bytes } });
+    return new Worker(selfUrl, { workerData: { prefix, timeout, wasmBytes, jitBytes, jit32Bytes } });
   }
 
-  const poolSize = Math.min(jobs, Math.max(cases.length * modeNames.length, cases.length, 1));
+  const run = cases.filter((c) => !c.skip);
+  const poolSize = Math.min(jobs, Math.max(run.length * modeNames.length, run.length, 1));
   const workers = Array.from({ length: poolSize }, spawnPoolWorker);
 
   async function runPool(tasks) {
@@ -257,7 +331,7 @@ if (!isMainThread) {
   }
 
   try {
-    const refs = await runPool(cases.map((c) => ({
+    const refs = await runPool(run.map((c) => ({
       kind: "host",
       elf: join(prefix, "guest", c.dir, `${c.guest}.elf`),
       args: c.args,
@@ -265,23 +339,23 @@ if (!isMainThread) {
 
     const weight = { "fp-audit": 5, "isa-audit": 4, "integer-audit": 3, "x87-fp-audit": 2, "x87-audit": 1 };
     const modeTasks = [];
-    for (let ci = 0; ci < cases.length; ci++) {
-      if (refs[ci].status !== cases[ci].status) continue;
-      const elf = join(prefix, "guest", cases[ci].dir, `${cases[ci].guest}.elf`);
+    for (let ci = 0; ci < run.length; ci++) {
+      if (refs[ci].status !== run[ci].status) continue;
+      const elf = join(prefix, "guest", run[ci].dir, `${run[ci].guest}.elf`);
       for (let mi = 0; mi < modeNames.length; mi++) {
-        modeTasks.push({ ci, mi, kind: "mode", modeName: modeNames[mi], elf, args: cases[ci].args });
+        modeTasks.push({ ci, mi, kind: "mode", modeName: modeNames[mi], elf, args: run[ci].args });
       }
     }
-    modeTasks.sort((a, b) => (weight[cases[b.ci].guest] ?? 0) - (weight[cases[a.ci].guest] ?? 0) || a.ci - b.ci || a.mi - b.mi);
+    modeTasks.sort((a, b) => (weight[run[b.ci].guest] ?? 0) - (weight[run[a.ci].guest] ?? 0) || a.ci - b.ci || a.mi - b.mi);
 
     const flatResults = await runPool(modeTasks);
-    const modeResults = Array.from({ length: cases.length }, () => new Array(modeNames.length));
+    const modeResults = Array.from({ length: run.length }, () => new Array(modeNames.length));
     for (let i = 0; i < modeTasks.length; i++) {
       modeResults[modeTasks[i].ci][modeTasks[i].mi] = flatResults[i];
     }
 
-    for (let ci = 0; ci < cases.length; ci++) {
-      const c = cases[ci];
+    for (let ci = 0; ci < run.length; ci++) {
+      const c = run[ci];
       const ref = refs[ci];
       if (ref.status !== c.status) {
         failed++;
@@ -307,6 +381,7 @@ if (!isMainThread) {
           failed++;
           console.log(`FAIL x64 ${mode.padEnd(width)} ${c.guest}: ${why}\n--- stdout (first 4096 characters) ---\n${r.out.slice(0, 4096)}--- stderr ---\n${r.err}`);
         } else {
+          ok++;
           console.log(`ok   x64 ${mode.padEnd(width)} ${c.guest.padEnd(11)} = physical CPU (${stats(r)})`);
         }
       }
@@ -320,8 +395,6 @@ if (!isMainThread) {
     if (jit32Note.startsWith("FAIL")) failed++;
   }
 
-  if (failed) {
-    console.log(`${failed} x64 test(s) failed`);
-    process.exit(1);
-  }
+  console.log(`x64: ${ok} ok, ${failed} failed, ${skipped} skipped`);
+  if (failed) process.exit(1);
 }

@@ -38,10 +38,35 @@
 #define SYS_futex 202
 #define SYS_mkdir 83
 #define SYS_mount 165
+#define SYS_reboot 169
 #define SYS_exit_group 231
 #define SYS_epoll_wait 232
 #define SYS_epoll_ctl 233
 #define SYS_epoll_create1 291
+#define SYS_fcntl 72
+#define SYS_sigaltstack 131
+#define SYS_personality 135
+#define SYS_semget 64
+#define SYS_semctl 66
+#define SYS_symlinkat 266
+#define SYS_unlinkat 263
+#define SYS_openat2 437
+
+/* x86's open flags (arm64 numbers bits 14..17 otherwise). */
+#define X86_O_DIRECT 0040000
+#define X86_O_LARGEFILE 0100000
+#define X86_O_DIRECTORY 0200000
+#define X86_O_NOFOLLOW 0400000
+#define O_CLOEXEC 02000000
+#define F_GETFL 3
+#define PER_LINUX32 0x0008
+#define IPC_PRIVATE 0
+#define IPC_RMID 0
+#define IPC_STAT 2
+#define ENOENT 2
+#define ENOMEM 12
+#define ENOTDIR 20
+#define ELOOP 40
 
 #define AT_FDCWD (-100)
 #define O_RDONLY 0
@@ -336,6 +361,8 @@ static void trap_handler(int sig, struct x64_siginfo *info, void *uctx)
 	if (trap_saved_rip_target)
 		mctx[16] = trap_saved_rip_target;
 }
+
+static uint8_t stack_map_alt[4096] __attribute__((aligned(16)));
 
 static volatile int restart_sig_fired;
 static void restart_handler(int sig)
@@ -672,16 +699,100 @@ __attribute__((used)) void abitest_main(uint64_t *sp, uint64_t init_flags, uint6
 		clean_rc = (cstat >> 8) & 0xff;
 	check(clean_rc == 0, "dirty execve clears registers");
 
-	/* Only where there is an i386 build (and ABI) to run. */
+	/* uname follows PER_LINUX32 (linux32), as on x86. */
+	long pers = sc1(SYS_personality, 0xffffffff);
+	struct utsname uts32;
+	check(pers >= 0 && sc1(SYS_personality, PER_LINUX32) >= 0 && sc1(SYS_uname, (long)&uts32) == 0 &&
+	      streq(uts32.machine, "i686") && sc1(SYS_personality, pers) >= 0,
+	      "uname -m == i686 under PER_LINUX32");
+
+	/* openat2 with x86's open flags (struct open_how). */
+	struct { uint64_t flags, mode, resolve; } how = { X86_O_NOFOLLOW, 0, 0 };
+	sc3(SYS_unlinkat, AT_FDCWD, (long)"/abitest-x86-lnk", 0);
+	long lnk = sc3(SYS_symlinkat, (long)ABITEST_SELF, AT_FDCWD, (long)"/abitest-x86-lnk");
+	long o2 = sc4(SYS_openat2, AT_FDCWD, (long)"/abitest-x86-lnk", (long)&how, sizeof(how));
+	check(lnk == 0 && o2 == -ELOOP, "openat2(O_NOFOLLOW) on a symlink: ELOOP");
+	if (o2 >= 0)
+		sc1(SYS_close, o2);
+	sc3(SYS_unlinkat, AT_FDCWD, (long)"/abitest-x86-lnk", 0);
+	how.flags = X86_O_DIRECTORY;
+	o2 = sc4(SYS_openat2, AT_FDCWD, (long)ABITEST_SELF, (long)&how, sizeof(how));
+	check(o2 == -ENOTDIR, "openat2(O_DIRECTORY) on a file: ENOTDIR");
+	if (o2 >= 0)
+		sc1(SYS_close, o2);
+
+	/* fdinfo shows the reader's (x86's) O_DIRECTORY and O_LARGEFILE. */
+	long dfd = sc4(SYS_openat, AT_FDCWD, (long)"/", O_RDONLY | X86_O_DIRECTORY, 0);
+	int fdinfo_ok = 0;
+	if (dfd >= 0) {
+		char path[32] = "/proc/self/fdinfo/", info[256];
+		int n = 18;
+		if (dfd >= 10)
+			path[n++] = '0' + dfd / 10;
+		path[n++] = '0' + dfd % 10;
+		path[n] = 0;
+		if (read_file_buf(path, info, sizeof(info)) > 0) {
+			const char *f = info;
+			while (*f && !(f[0] == 'f' && f[1] == 'l' && f[2] == 'a' && f[3] == 'g' && f[4] == 's'))
+				f++;
+			if (*f) {
+				uint64_t v = 0;
+				for (f += 6; *f == '\t' || *f == ' '; f++)
+					;
+				for (; *f >= '0' && *f <= '7'; f++)
+					v = v * 8 + (*f - '0');
+				fdinfo_ok = (v & (X86_O_DIRECTORY | X86_O_LARGEFILE)) == (X86_O_DIRECTORY | X86_O_LARGEFILE) &&
+					    !(v & (X86_O_DIRECT | X86_O_NOFOLLOW));
+			}
+		}
+		sc1(SYS_close, dfd);
+	}
+	check(fdinfo_ok, "fdinfo flags in x86's numbering");
+
+	/* pipe2(O_DIRECT): a packet pipe, F_GETFL with x86's O_DIRECT. */
+	int dp[2] = { -1, -1 };
+	long dpr = sc2(SYS_pipe2, (long)dp, X86_O_DIRECT);
+	check(dpr == 0 && (sc2(SYS_fcntl, dp[1], F_GETFL) & (X86_O_DIRECT | X86_O_DIRECTORY)) == X86_O_DIRECT,
+	      "pipe2(O_DIRECT) and F_GETFL");
+	if (dpr == 0) {
+		sc1(SYS_close, dp[0]);
+		sc1(SYS_close, dp[1]);
+	}
+
+	/* sigaltstack: x86's MINSIGSTKSZ is 2048. */
+	struct { void *sp; int flags; uint64_t size; } ss = { (void *)stack_map_alt, 0, 2048 }, oss;
+	check(sc2(SYS_sigaltstack, (long)&ss, 0) == 0, "sigaltstack of 2048 bytes (MINSIGSTKSZ)");
+	ss.size = 2047;
+	check(sc2(SYS_sigaltstack, (long)&ss, 0) == -ENOMEM, "sigaltstack of 2047 bytes: ENOMEM");
+	ss.flags = 2; /* SS_DISABLE */
+	sc2(SYS_sigaltstack, (long)&ss, (long)&oss);
+
+	/* semctl(IPC_STAT): x86-64's struct semid64_ds (pads after the times). */
+	long semid = sc3(SYS_semget, IPC_PRIVATE, 3, 0600);
+	uint64_t semds[13];
+	for (int i = 0; i < 13; i++)
+		semds[i] = 0x5a5a5a5a5a5a5a5aULL;
+	check(semid >= 0 && sc4(SYS_semctl, semid, 0, IPC_STAT, (long)semds) == 0 &&
+	      semds[10] == 3 && semds[7] == 0 && semds[9] == 0 && semds[11] == 0 && semds[12] == 0 &&
+	      semds[8] != 0, "semctl(IPC_STAT) semid64_ds layout (sem_nsems at 80)");
+	if (semid >= 0)
+		sc4(SYS_semctl, semid, 0, IPC_RMID, 0);
+
+	/* The i386 build, which base-test.cpio carries next to this one. */
 	struct x64_stat st32;
 	if (sc2(SYS_newstat, (long)"/usr/bin/abitest32", (long)&st32) == 0) {
 		int rc32 = run_child_self("/usr/bin/abitest32", "--from64");
 		check(rc32 == 0, "64-bit -> 32-bit cross-mode execve (/usr/bin/abitest32)");
+	} else {
+		check(0, "64-bit -> 32-bit cross-mode execve: no /usr/bin/abitest32");
 	}
 
 	writes("abitest x86_64: ");
 	write_hex((uint64_t)failures);
 	writes(" failure(s)\n");
+	/* As /init: power off (exit 0), or halt on a failure (exit 1), like arm64's abitest. */
+	if (sc0(SYS_getpid) == 1)
+		sc4(SYS_reboot, 0xfee1dead, 672274793, failures ? 0xcdef0123 : 0x4321fedc, 0);
 	sc1(SYS_exit_group, failures ? 1 : 0);
 }
 

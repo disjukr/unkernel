@@ -50,7 +50,9 @@ pub const Blocks = struct {
         var raw_cursor: usize = 0;
         for (o) |op| {
             const off: usize = op.off;
-            for (0..op.len) |k| {
+            // A cross op's bytes on the next page are checked as it runs.
+            const here: usize = if (op.h == .cross) op.sz else op.len;
+            for (0..here) |k| {
                 if (Cpu.hostRead(u8, page + off + k) != raw[raw_cursor + k]) return false;
             }
             raw_cursor += op.len;
@@ -72,6 +74,7 @@ pub const Blocks = struct {
         var cur = pc;
         var end = false;
         var mask: u64 = 0;
+        var cross_inner: ?Op = null;
         // SIMD VEX forms require enabled XMM/YMM state. Keep raw CPUID
         // features intact; integer BMI VEX forms do not depend on XCR0.
         const isa = cpu.priv.x64.isa & (if (cpu.priv.x64.avx_disabled) ~c.featureBit(.avx) else std.math.maxInt(u64));
@@ -81,6 +84,16 @@ pub const Blocks = struct {
             var reader: d.PageReader = .{ .page = page, .off = off };
             const insn = d.decode(&reader, is_compat) catch |e| switch (e) {
                 error.CrossPage => {
+                    if (crossOp(cpu, page, off, cur, is_compat, isa, raw_len, n)) |x| {
+                        for (0..x.insn.len) |k| raw_buf[raw_len + k] = x.insn.raw[k];
+                        mask |= chunkBits(off, page_mask);
+                        raw_len += x.insn.len;
+                        o[n] = x.op;
+                        cross_inner = x.inner;
+                        n += 1;
+                        cur = if (is_compat) (cur +% x.insn.len) & 0xffff_ffff else (cur +% x.insn.len);
+                        break;
+                    }
                     if (n == 0) {
                         const avail = 4096 - off;
                         for (0..avail) |k| {
@@ -153,7 +166,12 @@ pub const Blocks = struct {
         // decoded instruction is private nursery data, never a second
         // dependency of the block's generation or compiled code.
         if (crossing) crossInsn(cpu, start).len = 0;
-        cpu.priv.ops_used += n + raw_slots + if (crossing) cross_slots else 0;
+        // A cross op's decoded op follows the raw bytes (jit/emit.zig slots).
+        if (cross_inner) |inner| {
+            o[n - 2].e = @intCast(n + raw_slots);
+            arena[start + n + raw_slots] = inner;
+        }
+        cpu.priv.ops_used += n + raw_slots + @as(usize, if (crossing) cross_slots else 0) + @intFromBool(cross_inner != null);
         b.* = .{
             .pc = key,
             .tgen = 0,
@@ -166,6 +184,65 @@ pub const Blocks = struct {
         };
     }
 };
+
+/// Reads an instruction's bytes from the end of one page on into the next.
+const TwoPageReader = struct {
+    page: u64,
+    page2: u64,
+    off: u64,
+
+    pub inline fn next(self: *TwoPageReader) d.DecodeError!u8 {
+        const b = try self.peek();
+        self.off += 1;
+        return b;
+    }
+
+    pub inline fn peek(self: *TwoPageReader) d.DecodeError!u8 {
+        if (self.off >= 4096 + 15) return error.TooLong;
+        return if (self.off < 4096) Cpu.hostRead(u8, self.page + self.off) else Cpu.hostRead(u8, self.page2 + self.off - 4096);
+    }
+};
+
+const CrossOp = struct { insn: d.Insn, op: Op, inner: Op };
+
+/// An instruction at page offset `off` (op n of the block, its bytes from
+/// raw offset `raw_off`) that crosses the page end, as a cross op: when the
+/// next page is mapped executable now and the instruction is one compiled
+/// code runs in line (no terminator, no reference-executor op). Its bytes
+/// on the next page are not part of the block's validation: the cross op
+/// compares them with that page's bytes, through its exec mapping, each
+/// time it runs. Anything else ends the block before it (a step_cross
+/// block of its own).
+fn crossOp(cpu: *Cpu, page: u64, off: u64, pc: u64, is_compat: bool, isa: u64, raw_off: usize, n: usize) ?CrossOp {
+    if (!jc.enabled) return null;
+    var va2 = (pc & ~page_mask) +% 4096;
+    if (is_compat) va2 &= 0xffff_ffff;
+    // A next page past the canonical half faults (#GP) as a fetch.
+    if (va2 >> 47 != 0) return null;
+    const host2 = cpu.execHostOf(va2) catch return null;
+    var reader: TwoPageReader = .{ .page = page, .page2 = host2 & ~page_mask, .off = off };
+    const insn = d.decode(&reader, is_compat) catch return null;
+    const avail = 4096 - off;
+    if (insn.len <= avail) return null;
+    // The cross op, its goto, the raw bytes and the decoded op must fit.
+    const raw_total = raw_off + insn.len;
+    if (n + 2 + (raw_total + 15) / 16 + 1 > Blocks.max_slots) return null;
+    const dec = ops.decode(insn, pc, @intCast(off), @intCast(raw_off), isa);
+    if (dec.ends or jit.family(dec.op.h) == .none or jit.family(dec.op.h) == .branch or !jit.supported(dec.op)) return null;
+    const u = jit.usage(dec.op);
+    return .{
+        .insn = insn,
+        .inner = dec.op,
+        .op = .{
+            .h = .cross,
+            .off = @intCast(off),
+            .len = insn.len,
+            .sz = @intCast(avail),
+            .d = @as(u8, @intFromBool(u.fs_read)) | (@as(u8, @intFromBool(u.flags_read)) << 1) | (@as(u8, @intFromBool(u.flags_write)) << 2),
+            .imm = @as(u64, u.read) | (@as(u64, u.write) << 16) | (@as(u64, u.vread) << 32) | (@as(u64, u.vwrite) << 48),
+        },
+    };
+}
 
 fn crossInsn(cpu: *Cpu, at: usize) *d.Insn {
     return @ptrCast(@alignCast(cpu.opArena(Op) + at + 2));
@@ -249,10 +326,15 @@ noinline fn markCatchUp(cpu: *Cpu, m: u64) void {
     cpu.syncX64WriteTlb();
 }
 
-inline fn epochCheck(cpu: *Cpu) bool {
-    if (!multi_cpu) return false;
+inline fn markCheck(cpu: *Cpu) void {
+    if (!multi_cpu) return;
     const m = markEpochNow();
     if (m != cpu.priv.x64.seen_mark_epoch) markCatchUp(cpu, m);
+}
+
+inline fn epochCheck(cpu: *Cpu) bool {
+    if (!multi_cpu) return false;
+    markCheck(cpu);
     const e = epochNow();
     if (e == cpu.priv.x64.seen_epoch) return false;
     epochCatchUp(cpu, e);
@@ -296,10 +378,19 @@ pub fn trapEvent(cpu: *Cpu, regs: *Regs) u32 {
     };
 }
 
+/// The work of REP string instructions beyond one instruction each
+/// (ctrl.execString), taken from the budget.
+inline fn takeRepCharge(cpu: *Cpu) u64 {
+    const charge = cpu.priv.x64.rep_charge;
+    if (charge != 0) cpu.priv.x64.rep_charge = 0;
+    return charge;
+}
+
 pub fn run(cpu: *Cpu, regs: *Regs) u32 {
     const start = cpu.budget;
     var left = start;
     defer {
+        left -|= takeRepCharge(cpu);
         cpu.budget = left;
         cpu.icount +%= start - left;
     }
@@ -317,6 +408,7 @@ pub fn run(cpu: *Cpu, regs: *Regs) u32 {
     var xb: *const Block = undefined;
 
     while (true) {
+        left -|= takeRepCharge(cpu);
         if (cpu.priv.x64.debug_changed) return stopEvent(cpu, .interrupt, .decoded, 0);
         if (left == 0) return stopEvent(cpu, .budget, .budget, 0);
         cpu.priv.x64.mem_segment = 0;
@@ -383,6 +475,10 @@ pub fn run(cpu: *Cpu, regs: *Regs) u32 {
                 continue;
             }
             if (go == .compiled) {
+                // Pages this CPU has just published (a decode, a compile)
+                // moved the mark epoch too: catch up, or the compiled poll
+                // (jit/emit.zig) leaves at its first back edge.
+                markCheck(cpu);
                 const jl = @min(left, jc.max_jl);
                 xs = jc.slotIndex(blk);
                 const ret = jc.enter(cpu, blk, x, jl);

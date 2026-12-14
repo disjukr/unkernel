@@ -1090,10 +1090,11 @@ pub fn execCrc32(s: c.St, insn: d.Insn, next_rip: u64) c.Error!c.Exit {
 
 pub fn execAdcxAdox(s: c.St, insn: d.Insn, next_rip: u64) c.Error!c.Exit {
     const size: u8 = if (insn.rexW()) 64 else 32;
+    const is_of = insn.p_f3;
+    // (#UD before any access to the operand)
+    if (!is_of and !insn.p_66) return c.ill(s, insn.rawWord());
     const a = c.getGpr(s.r, insn.regField(), size, insn.has_rex);
     const b = try readRm(s, insn, next_rip, size);
-    const is_of = insn.p_f3;
-    if (!is_of and !insn.p_66) return c.ill(s, insn.rawWord());
     const cin: u64 = if (is_of) @intFromBool((s.r.rflags & c.OF) != 0) else @intFromBool((s.r.rflags & c.CF) != 0);
     const m = widthMask(size);
     const ua = a & m;

@@ -1,7 +1,0 @@
-{
-  "_license": "SPDX-License-Identifier: GPL-2.0-or-later",
-  "_copyright": "Copyright (C) 2026 Jeremy Su",
-  "output": "i386-inspect: vdso=1 ptrace-fp=1 failures=0\ni386-abi: pointer=4 syscall=20 signals=2 failures=0\nmixed3: x64 pointer=8 left=0\ninteger 2d7caa9b\nmemory 7b679bbc\ninteger 2d7caa9b\nmemory 7b679bbc\n",
-  "ia32_personality": "setarch i686",
-  "status": 0
-}

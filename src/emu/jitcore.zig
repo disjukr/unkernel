@@ -79,6 +79,7 @@ pub const xfer_ways = 2;
 pub const xfer_n = xfer_sets * xfer_ways;
 const xfer_log_cap = 256;
 pub const Xfer = extern struct {
+    /// The target block's pc, x86 blocks' with `xfer_x86` flipped.
     pc: u64,
     /// bits 0..23: target Block offset from cpu; bits 24..31: ninsn;
     /// bits 32..47: pool slot index; bits 48..63: wasm table index.
@@ -412,6 +413,17 @@ pub fn forgetHost(cpu: *Cpu) void {
     clearXfer(cpu);
 }
 
+/// Flipped in the key of an x86 block's transfer-cache entry, and so in the
+/// pc an x86 module probes with: an A64 and an x86 block of the same pc
+/// never take each other's entry, even with both ISAs in one address space
+/// (the kernel runs one per address space, and kw_set_pgd clears the cache,
+/// but nothing else enforces it; the unit tests mix them). An x86 key is
+/// then not a pc A64 code can branch to (a BR target is `untag`ged: bits
+/// 56-63 clear, or bit 55 set), and an A64 block's pc (below 2^48) is not
+/// one an x86 module probes with (its targets are canonical or i386 keys).
+/// The set (`xferSet`) does not depend on it.
+pub const xfer_x86: u64 = page_x86;
+
 pub inline fn xferSet(pc: u64) usize {
     return @intCast(((pc >> 2) ^ (pc >> 13)) & (xfer_sets - 1));
 }
@@ -451,13 +463,15 @@ pub fn clearXfer(cpu: *Cpu) void {
     st.xfer_log_n = 0;
 }
 
+/// Drop the entry of the block at `pc` (either ISA's key: same set).
 inline fn dropXfer(cpu: *Cpu, pc: u64) void {
     if (pc != std.math.maxInt(u64)) {
         const s = xferSet(pc);
         const epc = emptyXferPc(s);
         const set = &cpu.priv.jit.xfer[s];
-        if (set[0].pc == pc) set[0].pc = epc;
-        if (set[1].pc == pc) set[1].pc = epc;
+        for (set) |*x| {
+            if (x.pc == pc or x.pc == pc ^ xfer_x86) x.pc = epc;
+        }
     }
 }
 
@@ -716,13 +730,15 @@ pub noinline fn enter(cpu: *Cpu, b: *Block, x: [*]u64, jl: u64) u64 {
     const boff: u64 = @intFromPtr(b) - @intFromPtr(cpu);
     if (tidx < (1 << 16) and boff < (1 << 24) and b.ninsn < 256) {
         const info = boff | (@as(u64, b.ninsn) << 24) | (@as(u64, slot) << 32) | (tidx << 48);
+        // The module's front end is its region's (`page_x86`).
+        const key = b.pc ^ (st.page[slot] & xfer_x86);
         const xs = xferSet(b.pc);
         const set = &st.xfer[xs];
-        if (set[0].pc == b.pc) {
+        if (set[0].pc == key) {
             set[0].info = info;
         } else {
             set[1] = set[0];
-            set[0] = .{ .pc = b.pc, .info = info };
+            set[0] = .{ .pc = key, .info = info };
         }
         const vpn = b.pc >> 12;
         st.xfer_pages[@intCast((vpn >> 6) & 15)] |= @as(u64, 1) << @intCast(vpn & 63);
@@ -1761,6 +1777,15 @@ pub fn Jit(comptime I: type) type {
             /// one block, whose side exits return code_side + k: refund the
             /// rest of the block here first (as `run` would), as a region's
             /// side exits do.
+            /// The transfer-cache key of the target (`xfer_x86`).
+            inline fn xferKey(e: *Emit) void {
+                e.get(I.l_npc);
+                if (x86_blocks) {
+                    e.k64(xfer_x86);
+                    e.op(W.i64_xor);
+                }
+            }
+
             pub fn chainOut(e: *Emit, side_ninsn: ?u64, can_grow: bool) void {
                 if (!e.chain) return;
                 if (side_ninsn) |ni| {
@@ -1809,7 +1834,7 @@ pub fn Jit(comptime I: type) type {
                 e.get(I.l_e);
                 e.addr();
                 e.mem(W.i64_load, 3, xfer_off);
-                e.get(I.l_npc);
+                xferKey(e);
                 e.op(W.i64_eq);
                 e.open(W.@"if", W.void_t);
                 e.get(I.l_e);
@@ -1822,7 +1847,7 @@ pub fn Jit(comptime I: type) type {
                 e.get(I.l_e);
                 e.addr();
                 e.mem(W.i64_load, 3, xfer_off + 16);
-                e.get(I.l_npc);
+                xferKey(e);
                 e.op(W.i64_ne);
                 e.op(W.br_if);
                 e.uleb(1); // miss -> leave (return to run, populates xfer)
@@ -2932,7 +2957,6 @@ pub fn Jit(comptime I: type) type {
             e.uleb(2 * k - 1);
             for (list) |m| {
                 e.close();
-                I.beginMember(e, &.{});
                 checkedEntry(e, rg, m);
                 e.close();
                 emitMember(e, cpu, rg, m);

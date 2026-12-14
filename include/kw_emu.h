@@ -247,8 +247,10 @@ void kw_host_reset(struct kw_cpu *cpu);
 
 /*
  * x86 user mode (x86-64 and i386 user mode on the same struct kw_cpu, the
- * same page tables and the same block cache; src/x64). kw_x64_isa_supported()
- * is 0 in a build without it, and the kernel then runs no x86 task.
+ * same page tables and the same block cache; src/x64). A kwemu built
+ * without it (zig build -Dkwemu-x86=false) has no kw_x64_* function, for a
+ * kernel without x86 tasks; a kernel that finds kw_x64_isa_supported() 0
+ * runs no x86 task.
  */
 struct kw_x64_st {
 	uint64_t sig;
@@ -348,7 +350,7 @@ uint64_t kw_x64_load_segment(struct kw_x64_regs *regs, uint32_t segment, uint32_
 #define KW_X64_ISA_FSGSBASE  (1ULL << 23)
 #define KW_X64_ISA_IA32      (1ULL << 24)
 
-/* The KW_X64_ISA_* features this build implements (0: no x86 front end),
+/* The KW_X64_ISA_* features this build implements (never 0 today),
  * and their enabled set, as kw_isa_supported() and kw_set_isa() for A64. */
 uint64_t kw_x64_isa_supported(void);
 uint64_t kw_x64_set_isa(struct kw_cpu *cpu, uint64_t isa);

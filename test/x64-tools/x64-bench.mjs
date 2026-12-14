@@ -2,17 +2,17 @@
 // Copyright (C) 2026 Jeremy Su
 // Interleaved CPU harness measurements checked against the physical x86
 // CPU, or qemu-aarch64 when the specification selects isa: "a64". See
-// test/x64-performance.md for the input format and reproduction commands.
+// test/x64-tools/README.md and x64-bench.example.json for the input format.
 import { readFile, writeFile, mkdir } from "node:fs/promises";
 import { resolve, join } from "node:path";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { cpus, hostname, platform, release } from "node:os";
 import { Session } from "node:inspector/promises";
-import { createJitHost } from "./kwemu-jit-host.mjs";
+import { createJitHost } from "../kwemu-jit-host.mjs";
 
 const [specPath, outPath] = process.argv.slice(2);
-if (!specPath || !outPath) throw new Error("usage: node test/x64-bench.mjs SPEC.json OUTPUT.json");
+if (!specPath || !outPath) throw new Error("usage: node test/x64-tools/x64-bench.mjs SPEC.json OUTPUT.json");
 const spec = JSON.parse(await readFile(specPath, "utf8"));
 const rounds = spec.rounds ?? 5;
 const isa = spec.isa ?? "x64";

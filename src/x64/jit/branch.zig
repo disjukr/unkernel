@@ -94,8 +94,22 @@ fn checkTarget(e: *Emit, at: At, local: u32) void {
     e.close();
 }
 
+/// A direct target: canonical in 64-bit mode; in compatibility mode within
+/// the CS limit (state.validBranchTarget), which far transfers can change
+/// between runs of the same code.
 fn checkFixedTarget(e: *Emit, at: At, target: u64) void {
-    if (!e.x.is_compat and !state.canonical(target)) e.handBack(at.k, at.pc);
+    if (!e.x.is_compat) {
+        if (!state.canonical(target)) e.handBack(at.k, at.pc);
+        return;
+    }
+    e.k64(target);
+    e.get(jc.l_x);
+    e.addr();
+    e.mem(W.i64_load32_u, 2, @offsetOf(state.Regs, "seg_limit") + 4);
+    e.op(W.i64_gt_u);
+    e.open(W.@"if", W.void_t);
+    e.handBack(at.k, at.pc);
+    e.close();
 }
 
 fn directExit(e: *Emit, pc: u64) void {
@@ -122,7 +136,7 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
             e.close();
         },
         .jcc_exit => {
-            if (!e.x.is_compat and !state.canonical(o.imm)) {
+            if (e.x.is_compat or !state.canonical(o.imm)) {
                 alu.cond(e, @truncate(o.d));
                 e.open(W.@"if", W.void_t);
                 checkFixedTarget(e, at, o.imm);
@@ -231,10 +245,10 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
 
             mem.advanceStack(e, -@as(i64, @intCast(step)));
 
+            // The target was checked above, before the stack changed.
             if (e.rg == null) jit.syncExact(e);
             e.get(cm.l_t);
             e.set(cm.l_npc);
-            checkTarget(e, at, cm.l_npc);
             e.k64(jc.code_done);
             e.set(cm.l_code);
         },
@@ -280,18 +294,48 @@ pub fn targets(o: Op, b: *const Block) [2]?u64 {
     };
 }
 
-fn indirectTargets(e: *Emit, rg: *Region) void {
+/// Whether member block tb may follow a call (as A64's isCallReturnSite): a
+/// CALL rel32 or a near CALL r/m ends right before it. Only an estimate (bytes
+/// before the block may be data or another instruction's tail): a return to a
+/// member it misses leaves the region, which stays correct.
+fn isCallReturnSite(tb: *const Block) bool {
+    const at = stripKey(tb.pc) & 0xfff;
+    if (at < 7) return true;
+    const p = tb.host;
+    const rd = struct {
+        fn f(h: u64, back: u64) u8 {
+            return kwemu.Cpu.hostRead(u8, h - back);
+        }
+    }.f;
+    if (rd(p, 5) == 0xe8) return true;
+    // FF /2 by ModR/M form: register or [reg], +disp8, +disp32 (with SIB).
+    const m2 = rd(p, 1);
+    if (rd(p, 2) == 0xff and ((m2 >= 0xd0 and m2 <= 0xd7) or (m2 >= 0x10 and m2 <= 0x17 and m2 != 0x14 and m2 != 0x15))) return true;
+    const m3 = rd(p, 2);
+    if (rd(p, 3) == 0xff and (m3 == 0x14 or (m3 >= 0x50 and m3 <= 0x57 and m3 != 0x54))) return true;
+    if (rd(p, 4) == 0xff and rd(p, 3) == 0x54) return true;
+    const m6 = rd(p, 5);
+    if (rd(p, 6) == 0xff and (m6 == 0x15 or (m6 >= 0x90 and m6 <= 0x97 and m6 != 0x94))) return true;
+    if (rd(p, 7) == 0xff and rd(p, 6) == 0x94) return true;
+    return false;
+}
+
+fn indirectTargets(e: *Emit, rg: *Region, ret: bool) void {
     // Sort indexes at emission time, keeping each member's dispatch slot.
-    // An unsigned comparison includes the compat tag and all PC bits.
+    // An unsigned comparison includes the compat tag and all PC bits. A
+    // return considers call return sites only.
     var ordered: [jc.max_members]usize = undefined;
+    var n: usize = 0;
     for (0..rg.n) |i| {
-        var pos = i;
+        if (ret and !isCallReturnSite(rg.block(i))) continue;
+        var pos = n;
         while (pos > 0 and rg.block(ordered[pos - 1]).pc > rg.block(i).pc) : (pos -= 1) {
             ordered[pos] = ordered[pos - 1];
         }
         ordered[pos] = i;
+        n += 1;
     }
-    targetTree(e, rg, ordered[0..rg.n]);
+    if (n != 0) targetTree(e, rg, ordered[0..n]);
 }
 
 fn targetTree(e: *Emit, rg: *Region, members: []const usize) void {
@@ -320,7 +364,7 @@ pub fn memberTail(e: *Emit, rg: *Region, b: *const Block, last: Op) bool {
                 if (rg.memberAt(pt)) |t| e.targetIf(rg, t);
             }
         },
-        .ret_op, .jmp_r, .call_r, .jmp_m, .call_m => indirectTargets(e, rg),
+        .ret_op, .jmp_r, .call_r, .jmp_m, .call_m => indirectTargets(e, rg, last.h == .ret_op),
         else => {},
     }
     // Member targets above preserve deferred flags. An unmatched target

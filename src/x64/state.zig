@@ -69,7 +69,15 @@ pub const Priv = extern struct {
     avx_disabled: bool = false,
     _mem_pad: [1]u8 = @splat(0),
     stop_tier: u32 = 0,
-    _stop_pad: u32 = 0,
+    /// Low 32 bits of (start pc + 1) of the last instruction that began in
+    /// an interrupt shadow (`beginInstruction`); a MOV SS or POP SS there
+    /// does not set the shadow again (Intel: only the first of consecutive
+    /// SS loads inhibits interrupts). 0: none.
+    shadow_pc: u32 = 0,
+    /// Elements a REP string instruction ran beyond the one instruction
+    /// the run loops charge (execString), and the extra cost of SS loads
+    /// (ctrl.ss_load_charge); the loops take it from the budget and zero it.
+    rep_charge: u32 = 0,
     stop_block: u64 = 0,
 };
 
@@ -78,6 +86,7 @@ comptime {
     std.debug.assert(@sizeOf(Priv) == 64);
     std.debug.assert(@offsetOf(Priv, "stop_tier") == 44);
     std.debug.assert(@offsetOf(Priv, "stop_block") == 56);
+    std.debug.assert(@offsetOf(Priv, "rep_charge") == 52);
 }
 
 pub const St = struct {
@@ -322,10 +331,20 @@ pub fn accessTrap(s: St, err: Error) Exit {
     };
 }
 
+/// Called at the start of an instruction (possibly twice: by the loop and
+/// by execInsn; in a decoded block rip stays the block's pc). The
+/// instruction that begins in a shadow always starts a block or a step
+/// (every tier stops after the instruction that sets it), so rip is its pc
+/// then. The mark it leaves is only read (and dropped) by an SS load at
+/// that pc (ctrl.ssLoadChained).
 pub fn beginInstruction(s: St) void {
     s.priv().mem_segment = 0;
     s.r.rflags &= ~@as(u64, 0x10000);
-    s.r.interrupt_shadow = 0;
+    if (s.r.interrupt_shadow != 0) {
+        @branchHint(.unlikely);
+        s.priv().shadow_pc = @truncate(maskVa(s.r, s.r.rip) +% 1);
+        s.r.interrupt_shadow = 0;
+    }
 }
 
 pub fn segmentAddress(s: St, segment: u8, offset: u64) u64 {
@@ -421,6 +440,72 @@ pub inline fn writeMem128(s: St, va: u64, v: [2]u64) Error!void {
     try s.m.probe(mva2, .write);
     try s.m.store(u64, mva, v[0]);
     try s.m.store(u64, mva2, v[1]);
+}
+
+/// 16-byte atomicity on SMP. Intel guarantees that the aligned 16-byte
+/// accesses of MOVAPS, MOVAPD, MOVDQA and their VEX.128 forms are atomic on
+/// CPUs with AVX, and libatomic (GCC 13 and later) builds its 16-byte
+/// atomic loads and stores on VMOVDQA when CPUID reports AVX and CX16 on an
+/// Intel or AMD vendor; its compare-and-swap is LOCK CMPXCHG16B. These
+/// accesses go through one seqlock per stripe of host addresses: writers
+/// (aligned stores, CMPXCHG16B) take it, loads retry until they saw no
+/// writer. Other accesses do not take part. Single CPU builds use the plain
+/// accesses.
+const Stripe16 = extern struct {
+    seq: u32 align(64) = 0,
+    _pad: [60]u8 = @splat(0),
+};
+var stripes16: [64]Stripe16 = @splat(.{});
+
+inline fn stripe16(host: u64) *u32 {
+    return &stripes16[@intCast((host >> 4) & 63)].seq;
+}
+
+/// Takes the writer side of the stripe of the 16-byte location at `host`.
+pub fn lock16(host: u64) *u32 {
+    const p = stripe16(host);
+    while (true) {
+        const v = @atomicLoad(u32, p, .monotonic);
+        if ((v & 1) == 0 and @cmpxchgWeak(u32, p, v, v +% 1, .acquire, .monotonic) == null) return p;
+        std.atomic.spinLoopHint();
+    }
+}
+
+pub fn unlock16(p: *u32) void {
+    @atomicStore(u32, p, @atomicLoad(u32, p, .monotonic) +% 1, .release);
+}
+
+/// The 16-byte aligned load of MOVAPS, MOVAPD and MOVDQA (`va` aligned).
+pub fn readMem128Atomic(s: St, va: u64) Error![2]u64 {
+    if (!smp) return readMem128(s, va);
+    try checkSegmentAccess(s, va, 16, false);
+    const mva = try checkAccessRange(s, va, 16);
+    const host: u64 = @intFromPtr(try s.m.readPtr([2]u64, mva));
+    const words: *[2]u64 = @ptrFromInt(@as(usize, @intCast(host)));
+    const seq = stripe16(host);
+    while (true) {
+        const before = @atomicLoad(u32, seq, .acquire);
+        if ((before & 1) != 0) {
+            std.atomic.spinLoopHint();
+            continue;
+        }
+        const lo = @atomicLoad(u64, &words[0], .acquire);
+        const hi = @atomicLoad(u64, &words[1], .acquire);
+        if (@atomicLoad(u32, seq, .acquire) == before) return .{ lo, hi };
+    }
+}
+
+/// The 16-byte aligned store of MOVAPS, MOVAPD and MOVDQA (`va` aligned).
+pub fn writeMem128Atomic(s: St, va: u64, v: [2]u64) Error!void {
+    if (!smp) return writeMem128(s, va, v);
+    try checkSegmentAccess(s, va, 16, true);
+    const mva = try checkAccessRange(s, va, 16);
+    const host: u64 = @intFromPtr(try s.m.rmwPtr([2]u64, mva));
+    const words: *[2]u64 = @ptrFromInt(@as(usize, @intCast(host)));
+    const seq = lock16(host);
+    @atomicStore(u64, &words[0], v[0], .monotonic);
+    @atomicStore(u64, &words[1], v[1], .monotonic);
+    unlock16(seq);
 }
 
 pub inline fn readMem256(s: St, va: u64) Error![4]u64 {

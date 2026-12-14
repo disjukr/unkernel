@@ -82,8 +82,16 @@ pub fn build(b: *std.Build) void {
     // in `zig build test`, and the first seed.
     const a64_fuzz = b.option(u32, "kwemu-a64-fuzz", "kwemu: programs in the A64 tier-vs-reference block fuzz of zig build test (default: 0 = 300)") orelse 0;
     const a64_fuzz_seed = b.option(u64, "kwemu-a64-fuzz-seed", "kwemu: first seed of the A64 block fuzz (default: 1)") orelse 1;
-    const kw_opts_mod = kwOptions(b, stats, jit, jit_threshold, jit_grow, jit_chain_grow_shift, a64_ref, a64_fuzz, a64_fuzz_seed);
-    const kw_opts_jit_mod = if (jit) kw_opts_mod else kwOptions(b, stats, true, jit_threshold, jit_grow, jit_chain_grow_shift, a64_ref, a64_fuzz, a64_fuzz_seed);
+    // The x86 random-instruction fuzz of zig build test-x64-unit (and
+    // test-x64-fuzz): instructions, 0 for the default (20000), and its seed.
+    const x64_fuzz = b.option(u32, "kwemu-x64-fuzz", "kwemu: instructions in the x86 random-instruction fuzz of zig build test-x64-unit (default: 0 = 20000)") orelse 0;
+    const x64_fuzz_seed = b.option(u64, "kwemu-x64-fuzz-seed", "kwemu: seed of the x86 fuzz (default: 1)") orelse 1;
+    // The x86 front end (src/x64, the kw_x64_* exports): off leaves it out
+    // of libkwemu and its objects, for a kernel without CONFIG_WASM_X86.
+    // The x86 harnesses need it, so install-x64 and test-x64 then fail.
+    const x86 = b.option(bool, "kwemu-x86", "kwemu: include the x86-64/i386 front end (src/x64, kw_x64_*) in libkwemu (default: true)") orelse true;
+    const kw_opts_mod = kwOptions(b, stats, jit, jit_threshold, jit_grow, jit_chain_grow_shift, a64_ref, a64_fuzz, a64_fuzz_seed, x64_fuzz, x64_fuzz_seed, x86);
+    const kw_opts_jit_mod = if (jit) kw_opts_mod else kwOptions(b, stats, true, jit_threshold, jit_grow, jit_chain_grow_shift, a64_ref, a64_fuzz, a64_fuzz_seed, x64_fuzz, x64_fuzz_seed, x86);
     // Which guest ISA a test harness drives (the library has both front ends).
     const harness_a64 = harnessOptions(b, false);
     const harness_x64 = harnessOptions(b, true);
@@ -116,10 +124,10 @@ pub fn build(b: *std.Build) void {
     const lib_wasm_mod = kwemuModule(b, wasm64, lib_optimize, kw_h_wasm, kw_opts_mod, stats);
     const lib_wasm = b.addLibrary(.{ .name = "kwemu", .linkage = .static, .root_module = lib_wasm_mod });
     // compiler-rt: the x86 front end's 128-bit and x87 arithmetic.
-    lib_wasm.bundle_compiler_rt = true;
+    lib_wasm.bundle_compiler_rt = x86;
     b.installArtifact(lib_wasm); // zig-out/lib/libkwemu.a
     const obj_wasm = b.addObject(.{ .name = "kwemu", .root_module = lib_wasm_mod });
-    obj_wasm.bundle_compiler_rt = true;
+    obj_wasm.bundle_compiler_rt = x86;
     b.getInstallStep().dependOn(&b.addInstallLibFile(obj_wasm.getEmittedBin(), "kwemu.o").step);
     b.getInstallStep().dependOn(&b.addInstallHeaderFile(b.path("include/kw_emu.h"), "kw_emu.h").step);
     const lib_native = b.addLibrary(.{ .name = "kwemu", .linkage = .static, .root_module = kwemuModule(b, native, optimize, kw_h_native, kw_opts_mod, stats) });
@@ -136,16 +144,19 @@ pub fn build(b: *std.Build) void {
         .linkage = .static,
         .root_module = kwemuModule(b, wasm64, lib_optimize, kw_h_wasm, kw_opts_jit_mod, stats),
     });
-    lib_wasm_jit.bundle_compiler_rt = true;
+    lib_wasm_jit.bundle_compiler_rt = x86;
     const hl: HarnessLibs = .{ .stats = stats, .native = native, .wasm64 = wasm64, .optimize = optimize, .lib_optimize = lib_optimize, .kw_h_native = kw_h_native, .kw_h_wasm = kw_h_wasm, .opts = kw_opts_mod, .opts_jit = kw_opts_jit_mod, .lib_native = lib_native, .lib_wasm = lib_wasm, .lib_wasm_jit = lib_wasm_jit };
     for (addHarnesses(b, hl, "kwemu-harness", harness_a64)) |h| b.installArtifact(h);
-    const x64_harnesses = addHarnesses(b, hl, "kwemu-x64-harness", harness_x64);
     const x64_install = b.step("install-x64", "Install the x86 test harnesses and guests (zig build test-x64 runs them)");
-    for (x64_harnesses) |h| x64_install.dependOn(&b.addInstallArtifact(h, .{}).step);
+    if (x86) {
+        for (addHarnesses(b, hl, "kwemu-x64-harness", harness_x64)) |h| x64_install.dependOn(&b.addInstallArtifact(h, .{}).step);
+    } else {
+        x64_install.dependOn(&b.addFail("the x86 harnesses need the x86 front end: drop -Dkwemu-x86=false").step);
+    }
     // The object a kernel links with the JIT (kernel/build.sh's default), so
     // that test/a64-test.mjs can check its imports too.
     const obj_wasm_jit = if (jit) obj_wasm else b.addObject(.{ .name = "kwemu-jit", .root_module = kwemuModule(b, wasm64, lib_optimize, kw_h_wasm, kw_opts_jit_mod, stats) });
-    obj_wasm_jit.bundle_compiler_rt = true;
+    obj_wasm_jit.bundle_compiler_rt = x86;
     b.getInstallStep().dependOn(&b.addInstallLibFile(obj_wasm_jit.getEmittedBin(), "kwemu-jit.o").step);
 
     // A64 guests: ARMv8.0-A (the generic cpu: FP and AdvSIMD, no LSE), no
@@ -371,17 +382,23 @@ pub fn build(b: *std.Build) void {
         x64_e2e.step.dependOn(x64_install);
         x64_e2e.has_side_effects = true;
         test_x64_units.dependOn(&b.addRunArtifact(unit_x64).step);
+        // The fuzz alone, with safety checks (ReleaseSafe).
+        const fuzz_x64 = b.addTest(.{ .name = "x64-fuzz", .root_module = unit_x64.root_module, .filters = &.{"x64 fuzz"} });
+        b.step("test-x64-fuzz", "Run the x86 random-instruction fuzz with safety checks (-Dkwemu-x64-fuzz=N, -Dkwemu-x64-fuzz-seed=S)").dependOn(&b.addRunArtifact(fuzz_x64).step);
         test_x64_units.dependOn(&unit_x64_wasm_run.step);
         test_x64_units.dependOn(&unit_x64_wasm_nosimd.step);
         test_x64_step.dependOn(&x64_e2e.step);
     }
 }
 
-fn kwOptions(b: *std.Build, stats: bool, jit: bool, jit_threshold: u32, jit_grow: u32, jit_chain_grow_shift: u32, a64_ref: bool, a64_fuzz: u32, a64_fuzz_seed: u64) *std.Build.Module {
+fn kwOptions(b: *std.Build, stats: bool, jit: bool, jit_threshold: u32, jit_grow: u32, jit_chain_grow_shift: u32, a64_ref: bool, a64_fuzz: u32, a64_fuzz_seed: u64, x64_fuzz: u32, x64_fuzz_seed: u64, x86: bool) *std.Build.Module {
     const o = b.addOptions();
+    o.addOption(bool, "x86", x86);
     o.addOption(bool, "a64_ref", a64_ref);
     o.addOption(u32, "a64_fuzz", a64_fuzz);
     o.addOption(u64, "a64_fuzz_seed", a64_fuzz_seed);
+    o.addOption(u32, "x64_fuzz", x64_fuzz);
+    o.addOption(u64, "x64_fuzz_seed", x64_fuzz_seed);
     o.addOption(bool, "stats", stats);
     o.addOption(bool, "jit", jit);
     o.addOption(u32, "jit_threshold", jit_threshold);

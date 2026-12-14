@@ -556,6 +556,19 @@ pub fn execInsn(s: c.St, insn: Insn, next_rip: u64) c.Error!c.Exit {
         s.r.rflags = old_flags;
     };
     if (!validEncoding(insn)) return c.ill(s, insn.rawWord());
+    // One function per opcode map keeps each frame small (see dispatch).
+    return switch (insn.map) {
+        .one => dispatch(.one, s, insn, next_rip),
+        .of => dispatch(.of, s, insn, next_rip),
+        .of38 => dispatch(.of38, s, insn, next_rip),
+        .of3a => dispatch(.of3a, s, insn, next_rip),
+    };
+}
+
+/// The instructions of one opcode map: the whole decoder switch in one
+/// function would need over a KiB of kernel stack for every instruction.
+noinline fn dispatch(comptime map: Map, s: c.St, insn: Insn, next_rip: u64) c.Error!c.Exit {
+    if (insn.map != map) unreachable;
     if (insn.is_vex) {
         if (insn.map == .of38) {
             switch (insn.op) {
@@ -582,7 +595,7 @@ pub fn execInsn(s: c.St, insn: Insn, next_rip: u64) c.Error!c.Exit {
             0x27, 0x2f, 0x37, 0x3f => return alu.execBcd(s, insn),
             0x40...0x4f => return alu.execIncDec32(s, insn),
             0x50...0x5f => return ctrl.execPushPopReg(s, insn),
-            0x06, 0x07, 0x0e, 0x16, 0x17, 0x1e, 0x1f => return ctrl.execPushPopSeg(s, insn),
+            0x06, 0x07, 0x0e, 0x16, 0x17, 0x1e, 0x1f => return ctrl.execPushPopSeg(s, insn, next_rip),
             0x60, 0x61 => return alu.execPushaPopa(s, insn),
             0x62 => return alu.execBound(s, insn, next_rip),
             0x63 => return if (insn.is_compat) alu.execArpl(s, insn, next_rip) else alu.execMovsxd(s, insn, next_rip),
@@ -603,7 +616,7 @@ pub fn execInsn(s: c.St, insn: Insn, next_rip: u64) c.Error!c.Exit {
             0x9c, 0x9d => return ctrl.execFlagsStack(s, insn),
             0x9e, 0x9f => return alu.execSahfLahf(s, insn),
             0xa0...0xa3 => return alu.execMovMoffs(s, insn),
-            0xa4...0xa7, 0xaa...0xaf => return ctrl.execString(s, insn),
+            0xa4...0xa7, 0xaa...0xaf => return ctrl.execString(s, insn, next_rip),
             0xa8, 0xa9 => return alu.execTestAcc(s, insn),
             0xb0...0xbf => return alu.execMovImm(s, insn),
             0xc0, 0xc1 => return alu.execShift(s, insn, next_rip),
@@ -645,7 +658,7 @@ pub fn execInsn(s: c.St, insn: Insn, next_rip: u64) c.Error!c.Exit {
             0x40...0x4f => return alu.execCmovcc(s, insn, next_rip),
             0x80...0x8f => return ctrl.execJcc(s, insn, next_rip),
             0x90...0x9f => return alu.execSetcc(s, insn, next_rip),
-            0xa0, 0xa1, 0xa8, 0xa9 => return ctrl.execPushPopSeg(s, insn),
+            0xa0, 0xa1, 0xa8, 0xa9 => return ctrl.execPushPopSeg(s, insn, next_rip),
             0xa2 => return ctrl.execCpuid(s),
             0xa3, 0xab, 0xb3, 0xba, 0xbb => return alu.execBitTest(s, insn, next_rip),
             0xa4, 0xa5, 0xac, 0xad => return alu.execShldShrd(s, insn, next_rip),

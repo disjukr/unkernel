@@ -33,8 +33,42 @@ fn readVecBytes(s: c.St, insn: d.Insn, next_rip: u64, nbytes: u8) c.Error![4]u64
     if (nbytes == 4) return .{ try c.readMem(s, u32, va), 0, 0, 0 };
     if (nbytes == 8) return .{ try c.readMem(s, u64, va), 0, 0, 0 };
     if (nbytes == 32) return c.readMem256(s, va);
+    if ((va & 15) != 0 and legacyNeedsAlignment(insn)) return error.GeneralProtection;
     const x = try c.readMem128(s, va);
     return .{ x[0], x[1], 0, 0 };
+}
+
+/// Legacy SSE instructions with a 16-byte memory operand raise #GP when it
+/// is not 16-byte aligned (before any page fault). Their VEX forms, the
+/// unaligned moves (MOVUPS, MOVUPD, MOVDQU, LDDQU), PCMPxSTRx, the MMX
+/// forms and smaller operands do not. (MOVAPS, MOVDQA and the
+/// non-temporal moves check where they are executed.)
+fn legacyNeedsAlignment(insn: d.Insn) bool {
+    if (insn.is_vex) return false;
+    const pp: u2 = if (insn.p_f2) 3 else if (insn.p_f3) 2 else if (insn.p_66) 1 else 0;
+    return switch (insn.map) {
+        .of => switch (insn.op) {
+            0x14, 0x15, 0x51...0x59, 0x5c...0x5f, 0xc2, 0xc6 => pp <= 1,
+            0x12, 0x16 => pp == 2,
+            0x5a => pp == 1,
+            0x5b => pp <= 2,
+            0x60...0x6d, 0x74...0x76, 0xd1...0xd5, 0xd8...0xdf, 0xe0...0xe5, 0xe8...0xef, 0xf1...0xf6, 0xf8...0xfe => pp == 1,
+            0x70 => pp != 0,
+            0x7c, 0x7d, 0xd0, 0xe6 => pp == 1 or pp == 3,
+            else => false,
+        },
+        .of38 => switch (insn.op) {
+            0x00...0x0b, 0x10, 0x14, 0x15, 0x17, 0x1c...0x1e, 0x28, 0x29, 0x2b, 0x37...0x41, 0xdb...0xdf => pp == 1,
+            0xc8...0xcd => pp == 0,
+            else => false,
+        },
+        .of3a => switch (insn.op) {
+            0x08, 0x09, 0x0c...0x0f, 0x40...0x42, 0x44, 0xdf => pp == 1,
+            0xcc => pp == 0,
+            else => false,
+        },
+        else => false,
+    };
 }
 
 fn readFpRm(s: c.St, insn: d.Insn, next_rip: u64, is_256: bool, pp: u2) c.Error![4]u64 {
@@ -394,6 +428,20 @@ fn execSsse3(op: u8, a: [4]u64, b: [4]u64, nbytes: usize) ?[4]u64 {
 }
 
 fn execIntAluVec(op: u8, a: [4]u64, b: [4]u64, nbytes: usize) ?[4]u64 {
+    // One function per opcode row keeps the frame of each small: the
+    // whole switch in one function needs several KiB of kernel stack.
+    return switch (op >> 4) {
+        0x6 => intAluRow(0x6, op, a, b, nbytes),
+        0x7 => intAluRow(0x7, op, a, b, nbytes),
+        0xd => intAluRow(0xd, op, a, b, nbytes),
+        0xe => intAluRow(0xe, op, a, b, nbytes),
+        0xf => intAluRow(0xf, op, a, b, nbytes),
+        else => null,
+    };
+}
+
+noinline fn intAluRow(comptime row: u8, op: u8, a: [4]u64, b: [4]u64, nbytes: usize) ?[4]u64 {
+    if ((op >> 4) != row) unreachable;
     var out: [4]u64 = .{ 0, 0, 0, 0 };
     const lane_bytes: usize = @min(nbytes, 16);
     switch (op) {
@@ -866,12 +914,23 @@ fn execSimd(s: c.St, insn: d.Insn, next_rip: u64, is_vex: bool, l: u1, pp: u2, v
                     } else {
                         const va = try d.effectiveAddress(s, insn, next_rip);
                         if (aligned and ((va & (if (is_256) @as(u64, 31) else @as(u64, 15))) != 0)) return c.gpf(s);
-                        if (is_256) try c.writeMem256(s, va, v) else try c.writeMem128(s, va, .{ v[0], v[1] });
+                        if (is_256) {
+                            try c.writeMem256(s, va, v);
+                        } else if (aligned) {
+                            try c.writeMem128Atomic(s, va, .{ v[0], v[1] });
+                        } else {
+                            try c.writeMem128(s, va, .{ v[0], v[1] });
+                        }
                     }
                 } else {
                     if (!insn.isReg() and aligned) {
                         const va = try d.effectiveAddress(s, insn, next_rip);
                         if ((va & (if (is_256) @as(u64, 31) else @as(u64, 15))) != 0) return c.gpf(s);
+                        if (!is_256) {
+                            const x = try c.readMem128Atomic(s, va);
+                            writeVec(r, dst, is_vex, l, .{ x[0], x[1], 0, 0 });
+                            return .next;
+                        }
                     }
                     const v = try readVecRm(s, insn, next_rip, is_256);
                     writeVec(r, dst, is_vex, l, v);
@@ -1734,6 +1793,8 @@ fn execOf38(s: c.St, insn: d.Insn, next_rip: u64, is_vex: bool, l: u1, pp: u2, v
             if (insn.op == 0x2a) {
                 if (insn.isReg()) return c.ill(s, insn.rawWord());
                 const va = try d.effectiveAddress(s, insn, next_rip);
+                // MOVNTDQA needs an aligned operand in every form.
+                if ((va & (if (is_256) @as(u64, 31) else 15)) != 0) return c.gpf(s);
                 const v = if (is_256) try c.readMem256(s, va) else blk: {
                     const x = try c.readMem128(s, va);
                     break :blk [4]u64{ x[0], x[1], 0, 0 };

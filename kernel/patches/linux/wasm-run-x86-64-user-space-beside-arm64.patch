@@ -7,9 +7,13 @@ Each task runs arm64, x86-64 or i386 code, picked at exec from the ELF
 header's e_machine (CONFIG_WASM_X86): SET_PERSONALITY sets TIF_X86,
 which makes TASK_SIZE that of x86-64 (2^47 less a page; the page tables
 still span 2^48), and start_thread() tags pt_regs with PT_ISA_X86 and
-fills its x86 register file (struct kw_x64_regs, after the arm64 one).
+fills its x86 register file (struct kw_x64_regs: not in pt_regs, which
+keeps arm64's size, but the task's own, allocated by the exec that sets
+TIF_X86 or the fork that copies it, and pointed to by pt_regs->x86).
 user_mode_loop() runs the task's ISA on kwemu (kw_run or kw_x64_run)
 and switches when an execve() changes it; arm64 tasks are unchanged.
+kw_x64_run() runs on a stack of its CPU (x86_cpu.c), not the task's:
+the x86 front end's frames go deeper than the 16 KiB every task keeps.
 
 An x86 task's syscalls go through the x86-64 table
 (kernel/syscalls/syscall_x86_64.tbl, generated at archheaders) to the
@@ -17,18 +21,26 @@ same pt_regs wrappers as arm64's: after the entry work rdi, rsi, rdx,
 r10, r8 and r9 move to the slots those read. Where x86-64's ABI differs
 from what the kernel implements for arm64 the table points at x86_sys.c:
 the open flags O_DIRECT, O_LARGEFILE, O_DIRECTORY and O_NOFOLLOW
-(remapped for open, openat, open_by_handle_at and fcntl), struct stat,
-clone's argument order, epoll_ctl's packed event, uname's machine,
-arch_prctl and MAP_32BIT; the legacy calls the table has (alarm, pause,
-fork, vfork, time, utime, getpgrp, fadvise64) are built too. openat2,
-modify_ldt return -ENOSYS. IA32 iopl and ioperm return -EPERM.
+(remapped for open, openat, openat2, open_by_handle_at and fcntl, and
+through the fs hooks oflags_from_user() and oflags_to_user()), struct
+stat, struct semid64_ds, clone's argument order, epoll_ctl's packed
+event, uname's machine (i686 under PER_LINUX32, as on x86),
+arch_prctl, MAP_32BIT and MINSIGSTKSZ (2048); the legacy calls the table
+has (alarm, pause, fork, vfork, time, utime, getpgrp, fadvise64) are
+built too. modify_ldt returns -ENOSYS. IA32 iopl and ioperm return
+-EPERM, IA32 arch_prctl -EINVAL.
 
 x86 tasks get x86-64's rt signal frame with the xsave area and
-rt_sigreturn (x86_signal.c), its ptrace regsets and core dump notes
-(x86_ptrace.c), a vDSO (syscall stubs and the sigreturn trampoline, for
-AT_SYSINFO_EHDR and handlers without SA_RESTORER), emulation of the
-vsyscall page, AT_PLATFORM x86_64, AT_HWCAP and /proc/cpuinfo in x86's
-format, AUDIT_ARCH_X86_64 and x86-64's strict seccomp numbers.
+rt_sigreturn (x86_signal.c; a handler set by an i386 sigaction gets the
+ia32 frame, as SA_IA32_ABI on x86), its ptrace regsets and core dump
+notes (x86_ptrace.c, x86-64's elf_prstatus), a vDSO (syscall stubs and
+the sigreturn trampoline, for AT_SYSINFO_EHDR and handlers without
+SA_RESTORER), emulation of the vsyscall page (seccomp sees it, as on
+x86), AT_PLATFORM x86_64, AT_HWCAP and /proc/cpuinfo in x86's format.
+The syscall's entry, not the code segment, picks the ABI: SYSCALL is
+x86-64's (AUDIT_ARCH_X86_64 and its strict seccomp numbers), int 0x80
+and SYSENTER i386's. An ELF interpreter of another machine than the
+program fails exec with -ELIBBAD.
 kw.x86isa= takes the x86 features to offer, as kw.isa= the arm64 ones.
 
 CONFIG_COMPAT adds the ELF32 loader, a 32-bit initial stack and auxv,
@@ -53,54 +65,58 @@ replaced the arm64 one.
 
 Co-developed-by: JeremySu0818 <xinghong.su0818@gmail.com>
 ---
- arch/wasm/Kconfig                            |  23 +
- arch/wasm/Makefile                           |   4 +
+ arch/wasm/Kconfig                            |  30 +
+ arch/wasm/Makefile                           |   6 +
  arch/wasm/include/asm/Kbuild                 |   5 +
- arch/wasm/include/asm/compat.h               | 119 ++++
- arch/wasm/include/asm/elf.h                  |  84 ++-
+ arch/wasm/include/asm/auxvec.h               |  14 +
+ arch/wasm/include/asm/compat.h               | 123 ++++
+ arch/wasm/include/asm/elf.h                  | 128 +++-
  arch/wasm/include/asm/hwcap.h                |   7 +
- arch/wasm/include/asm/kw_emu.h               | 123 +++-
+ arch/wasm/include/asm/kw_emu.h               | 125 +++-
  arch/wasm/include/asm/ldt.h                  |  32 +
  arch/wasm/include/asm/mmu.h                  |   3 +
  arch/wasm/include/asm/pgtable.h              |   8 +-
- arch/wasm/include/asm/processor.h            |  32 +-
- arch/wasm/include/asm/ptrace.h               |  45 ++
+ arch/wasm/include/asm/processor.h            |  36 +-
+ arch/wasm/include/asm/ptrace.h               |  49 ++
  arch/wasm/include/asm/seccomp.h              |   7 +
- arch/wasm/include/asm/syscall.h              |  66 +-
+ arch/wasm/include/asm/signal.h               |  17 +
+ arch/wasm/include/asm/stat.h                 |  25 +
+ arch/wasm/include/asm/syscall.h              |  69 +-
  arch/wasm/include/asm/syscall_wrapper.h      |  31 +
- arch/wasm/include/asm/thread_info.h          |  11 +-
+ arch/wasm/include/asm/thread_info.h          |   7 +-
  arch/wasm/include/asm/unistd.h               |  35 +
  arch/wasm/include/asm/user32.h               |  55 ++
- arch/wasm/include/asm/x86.h                  | 344 +++++++++
- arch/wasm/include/uapi/asm/auxvec.h          |   3 +-
- arch/wasm/include/uapi/asm/stat.h            |  21 +
+ arch/wasm/include/asm/x86.h                  | 356 +++++++++
  arch/wasm/kernel/Makefile                    |   3 +
  arch/wasm/kernel/cpu.c                       |   5 +
+ arch/wasm/kernel/entry.S                     |  29 +
  arch/wasm/kernel/kwemu_stub.c                |  26 +
- arch/wasm/kernel/process.c                   |  37 +
+ arch/wasm/kernel/process.c                   |  70 ++
  arch/wasm/kernel/prof.c                      |   8 +-
  arch/wasm/kernel/ptrace.c                    |  22 +
  arch/wasm/kernel/signal.c                    |   8 +
- arch/wasm/kernel/sys_ia32.c                  | 202 ++++++
- arch/wasm/kernel/syscalls/Makefile           |  40 ++
- arch/wasm/kernel/syscalls/syscall_32.tbl     | 480 +++++++++++++
- arch/wasm/kernel/syscalls/syscall_x86_64.tbl | 396 +++++++++++
- arch/wasm/kernel/traps.c                     | 323 ++++++++-
- arch/wasm/kernel/x86_cpu.c                   | 169 +++++
+ arch/wasm/kernel/sys_ia32.c                  | 202 +++++
+ arch/wasm/kernel/syscalls/Makefile           |  40 +
+ arch/wasm/kernel/syscalls/syscall_32.tbl     | 480 ++++++++++++
+ arch/wasm/kernel/syscalls/syscall_x86_64.tbl | 396 ++++++++++
+ arch/wasm/kernel/traps.c                     | 376 +++++++++-
+ arch/wasm/kernel/x86_cpu.c                   | 245 +++++++
  arch/wasm/kernel/x86_fpu.c                   | 112 +++
- arch/wasm/kernel/x86_ptrace.c                | 569 +++++++++++++++
- arch/wasm/kernel/x86_signal.c                | 698 +++++++++++++++++++
- arch/wasm/kernel/x86_sys.c                   | 528 ++++++++++++++
+ arch/wasm/kernel/x86_ptrace.c                | 638 ++++++++++++++++
+ arch/wasm/kernel/x86_signal.c                | 734 +++++++++++++++++++
+ arch/wasm/kernel/x86_sys.c                   | 665 +++++++++++++++++
  arch/wasm/kernel/x86_syscall_table.c         |  43 ++
  arch/wasm/mm/fault.c                         |  14 +
- arch/wasm/mm/sigpage.c                       | 276 +++++++-
+ arch/wasm/mm/sigpage.c                       | 276 ++++++-
  arch/wasm/mm/tlb.c                           |   6 +
- 42 files changed, 4999 insertions(+), 24 deletions(-)
+ 44 files changed, 5543 insertions(+), 23 deletions(-)
+ create mode 100644 arch/wasm/include/asm/auxvec.h
  create mode 100644 arch/wasm/include/asm/compat.h
  create mode 100644 arch/wasm/include/asm/ldt.h
+ create mode 100644 arch/wasm/include/asm/signal.h
+ create mode 100644 arch/wasm/include/asm/stat.h
  create mode 100644 arch/wasm/include/asm/user32.h
  create mode 100644 arch/wasm/include/asm/x86.h
- create mode 100644 arch/wasm/include/uapi/asm/stat.h
  create mode 100644 arch/wasm/kernel/sys_ia32.c
  create mode 100644 arch/wasm/kernel/syscalls/Makefile
  create mode 100644 arch/wasm/kernel/syscalls/syscall_32.tbl
@@ -115,15 +131,22 @@ Co-developed-by: JeremySu0818 <xinghong.su0818@gmail.com>
 diff --git a/arch/wasm/Kconfig b/arch/wasm/Kconfig
 --- a/arch/wasm/Kconfig
 +++ b/arch/wasm/Kconfig
-@@ -73,6 +73,29 @@ config SMP
+@@ -42,6 +42,7 @@ config WASM
+ 	select HAVE_PAGE_SIZE_4KB
+ 	select VMALLOC_FLAT
+ 	select HAVE_ARCH_MMAP_RND_BITS
++	select HAVE_ARCH_MMAP_RND_COMPAT_BITS if COMPAT
+ 	select LOCK_MM_AND_FIND_VMA
+ 	select GENERIC_SMP_IDLE_THREAD if SMP
+ 	select ARCH_USE_QUEUED_RWLOCKS if SMP
+@@ -71,6 +72,29 @@ config SMP
+ 	  (KW_PARK) work on SMP too; a snapshot restores only with the
+ 	  CPU count it was saved with.
  
- # Parking every task on demand (arch/wasm/kernel/park.c, linux/kw_park.h),
- # and the snapshots built on it (kernel.md, Parking).
 +config COMPAT
 +	def_bool WASM_X86
 +	select COMPAT_BINFMT_ELF
 +	select HAVE_UID16
-+	select OLD_SIGACTION
 +	select COMPAT_OLD_SIGACTION
 +	select OLD_SIGSUSPEND3
 +	select ARCH_WANT_OLD_COMPAT_IPC
@@ -135,6 +158,7 @@ diff --git a/arch/wasm/Kconfig b/arch/wasm/Kconfig
 +config WASM_X86
 +	bool "x86 user space beside arm64"
 +	default y
++	select ARCH_BINFMT_ELF_STATE
 +	help
 +	  Run x86-64 and i386 Linux ELF programs too, on kwemu's x86 front end
 +	  (kw_x64_run in include/kw_emu.h): each task runs arm64, x86-64
@@ -142,19 +166,34 @@ diff --git a/arch/wasm/Kconfig b/arch/wasm/Kconfig
 +	  the syscall table, signal frames and registers for their ABI;
 +	  arm64 tasks are unchanged.
 +
+ # Parking every task on demand (arch/wasm/kernel/park.c, linux/kw_park.h),
+ # and the snapshots built on it (kernel.md, Parking).
  config KW_PARK
- 	def_bool y
+@@ -112,6 +136,12 @@ config ARCH_MMAP_RND_BITS_MIN
+ config ARCH_MMAP_RND_BITS_MAX
+ 	default 24
  
++config ARCH_MMAP_RND_COMPAT_BITS_MIN
++	default 8
++
++config ARCH_MMAP_RND_COMPAT_BITS_MAX
++	default 16
++
+ config PGTABLE_LEVELS
+ 	int
+ 	default 4
 diff --git a/arch/wasm/Makefile b/arch/wasm/Makefile
 --- a/arch/wasm/Makefile
 +++ b/arch/wasm/Makefile
-@@ -59,6 +59,10 @@ ifneq ($(KWEMU),)
+@@ -59,6 +59,12 @@ ifneq ($(KWEMU),)
  libs-y += $(KWEMU)
  endif
  
 +# The x86-64 syscall table's headers (kernel/syscalls/Makefile).
 +archheaders:
++ifdef CONFIG_WASM_X86
 +	$(Q)$(MAKE) $(build)=arch/wasm/kernel/syscalls all
++endif
 +
  define archhelp
  	echo  '* vmlinux        - Standard Wasm kernel (KWEMU=/path/libkwemu.a)'
@@ -177,11 +216,30 @@ diff --git a/arch/wasm/include/asm/Kbuild b/arch/wasm/include/asm/Kbuild
  generic-y += vmlinux.lds.h
 +
 +generated-y += unistd_32_ia32.h syscalls_32.h
+diff --git a/arch/wasm/include/asm/auxvec.h b/arch/wasm/include/asm/auxvec.h
+new file mode 100644
+--- /dev/null
++++ b/arch/wasm/include/asm/auxvec.h
+@@ -0,0 +1,14 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef _ASM_WASM_AUXVEC_H
++#define _ASM_WASM_AUXVEC_H
++
++#include <uapi/asm/auxvec.h>
++
++#ifdef CONFIG_WASM_X86
++/* i386's vDSO entry point, and its third ARCH_DLINFO entry (asm/elf.h). */
++#define AT_SYSINFO	32
++#undef AT_VECTOR_SIZE_ARCH
++#define AT_VECTOR_SIZE_ARCH 3
++#endif
++
++#endif
 diff --git a/arch/wasm/include/asm/compat.h b/arch/wasm/include/asm/compat.h
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/include/asm/compat.h
-@@ -0,0 +1,119 @@
+@@ -0,0 +1,123 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +/* Copyright (C) 2026 Jeremy Su
 + * IA32 ABI adapted from JeremySu0818/unkernel x64-main.
@@ -216,7 +274,6 @@ new file mode 100644
 +
 +#define COMPAT_MINSIGSTKSZ 2048
 +
-+#define COMPAT_UTS_MACHINE "i686\0\0"
 +
 +typedef u16 compat_nlink_t;
 +
@@ -292,9 +349,14 @@ new file mode 100644
 +
 +#ifdef CONFIG_COMPAT
 +bool kw_in_compat_syscall(void);
-+static inline bool in_compat_syscall(void)
++/*
++ * Generic code asks this on hot paths (iovecs, timespecs, sockopts, evdev
++ * events): an arm64 task answers with one flag test. Only a task that
++ * runs x86 code (TIF_X86, asm/elf.h) makes compat syscalls.
++ */
++static __always_inline bool in_compat_syscall(void)
 +{
-+	return kw_in_compat_syscall();
++	return unlikely(test_thread_flag(TIF_X86)) && kw_in_compat_syscall();
 +}
 +#define in_compat_syscall in_compat_syscall
 +#define compat_need_64bit_alignment_fixup in_compat_syscall
@@ -304,7 +366,7 @@ new file mode 100644
 diff --git a/arch/wasm/include/asm/elf.h b/arch/wasm/include/asm/elf.h
 --- a/arch/wasm/include/asm/elf.h
 +++ b/arch/wasm/include/asm/elf.h
-@@ -24,26 +24,61 @@ typedef struct user_fpsimd_state elf_fpregset_t;
+@@ -24,26 +24,83 @@ typedef struct user_fpsimd_state elf_fpregset_t;
  #define ELF_CLASS	ELFCLASS64
  #define ELF_DATA	ELFDATA2LSB
  
@@ -313,6 +375,21 @@ diff --git a/arch/wasm/include/asm/elf.h b/arch/wasm/include/asm/elf.h
 +#define elf_check_arch(x) ((((x)->e_machine == EM_AARCH64) ||		\
 +			    ((x)->e_machine == EM_X86_64)) &&		\
 +			   ((x)->e_ident[EI_CLASS] == ELF_CLASS))
++
++/*
++ * A program's interpreter must be of its machine (load_elf_binary() checks
++ * it with elf_check_arch(), which takes both): another's fails exec as an
++ * interpreter of a foreign machine did before. x86 code needs kwemu's x86
++ * front end (x86_cpu.c).
++ */
++struct arch_elf_state {
++};
++#define INIT_ARCH_ELF_STATE {}
++#define arch_elf_pt_proc(ehdr, phdr, elf, interp, state)	(0)
++int wasm_check_elf(unsigned int machine, unsigned int interp_machine);
++#define arch_check_elf(ehdr, has_interp, interp_ehdr, state)		\
++	wasm_check_elf((ehdr)->e_machine, (has_interp) ?		\
++			(interp_ehdr)->e_machine : (ehdr)->e_machine)
 +#else
  #define elf_check_arch(x) (((x)->e_machine == EM_AARCH64) && \
  			   ((x)->e_ident[EI_CLASS] == ELF_CLASS))
@@ -320,7 +397,14 @@ diff --git a/arch/wasm/include/asm/elf.h b/arch/wasm/include/asm/elf.h
  
  #define ELF_EXEC_PAGESIZE	(PAGE_SIZE)
  #define ELF_ET_DYN_BASE		((DEFAULT_MAP_WINDOW / 3) * 2)
++#ifdef CONFIG_COMPAT
++/* An i386 task's 4 GiB: x86's 8 MiB of stack randomisation, not 1 GiB. */
++#define STACK_RND_MASK		(test_thread_flag(TIF_IA32) ?		\
++				 0x7ff >> (PAGE_SHIFT - 12) :		\
++				 0x3ffff >> (PAGE_SHIFT - 12))
++#else
  #define STACK_RND_MASK		(0x3ffff >> (PAGE_SHIFT - 12))
++#endif
  
  #define ELF_PLATFORM_SIZE	16
 +#ifdef CONFIG_WASM_X86
@@ -368,7 +452,32 @@ diff --git a/arch/wasm/include/asm/elf.h b/arch/wasm/include/asm/elf.h
  
  extern unsigned long signal_minsigstksz;
  
-@@ -65,7 +100,50 @@ do {									\
+@@ -55,6 +112,24 @@ extern int arch_setup_additional_pages(struct linux_binprm *bprm,
+ /* Core dump notes come from the ptrace regsets (ptrace.c), as on arm64. */
+ #define CORE_DUMP_USE_REGSET
+ 
++#ifdef CONFIG_WASM_X86
++/*
++ * An x86-64 task's NT_PRSTATUS is x86-64's struct elf_prstatus: 27
++ * registers (x86_ptrace.c), then pr_fpvalid, 336 bytes in all. i386 tasks
++ * dump through compat_binfmt_elf, whose struct is i386's.
++ */
++#define X86_64_PR_REG_SIZE	(27 * 8)
++#define wasm_x86_64_core()	\
++	(test_thread_flag(TIF_X86) && !test_thread_flag(TIF_IA32))
++#define PRSTATUS_SIZE							\
++	(wasm_x86_64_core() ? offsetof(struct elf_prstatus, pr_reg) +	\
++				      X86_64_PR_REG_SIZE + 8 :		\
++			      sizeof(struct elf_prstatus))
++#define SET_PR_FPVALID(S)						\
++	(*(int *)((char *)&(S)->pr_reg + (wasm_x86_64_core() ?		\
++			X86_64_PR_REG_SIZE : sizeof((S)->pr_reg))) = 1)
++#endif
++
+ /* struct user_pt_regs: x0..x30, sp, pc, pstate (NZCV, EL0t). */
+ #define ELF_CORE_COPY_REGS(dest, regs)					\
+ do {									\
+@@ -65,7 +140,54 @@ do {									\
  	__d->pstate = (regs)->user.nzcv;				\
  } while (0);
  
@@ -377,12 +486,14 @@ diff --git a/arch/wasm/include/asm/elf.h b/arch/wasm/include/asm/elf.h
 + * Before setup_new_exec() and setup_arg_pages(): the new program's ISA
 + * decides TASK_SIZE (asm/processor.h), and start_thread() its registers.
 + */
++void kw_x86_exec_regs(void);
 +#define SET_PERSONALITY(ex)                                            \
 +	do {                                                           \
 +		clear_thread_flag(TIF_IA32);                           \
-+		if ((ex).e_machine == EM_X86_64)                       \
++		if ((ex).e_machine == EM_X86_64) {                     \
++			kw_x86_exec_regs();                            \
 +			set_thread_flag(TIF_X86);                      \
-+		else                                                   \
++		} else                                                 \
 +			clear_thread_flag(TIF_X86);                    \
 +		set_personality(PER_LINUX |                            \
 +				(current->personality & (~PER_MASK))); \
@@ -402,9 +513,11 @@ diff --git a/arch/wasm/include/asm/elf.h b/arch/wasm/include/asm/elf.h
 +	((x)->e_machine == EM_386 && (x)->e_ident[EI_CLASS] == ELFCLASS32)
 +#define COMPAT_ELF_PLATFORM "i686"
 +#define COMPAT_ELF_HWCAP kw_x86_elf_hwcap
-+#define COMPAT_ELF_ET_DYN_BASE (TASK_UNMAPPED_BASE + 0x1000000)
++/* As x86's for i386 (the randomisation is mmap_rnd_compat_bits'). */
++#define COMPAT_ELF_ET_DYN_BASE 0x400000UL
 +#define COMPAT_SET_PERSONALITY(ex)         \
 +	do {                               \
++		kw_x86_exec_regs();        \
 +		set_thread_flag(TIF_X86);  \
 +		set_thread_flag(TIF_IA32); \
 +	} while (0)
@@ -476,14 +589,16 @@ diff --git a/arch/wasm/include/asm/kw_emu.h b/arch/wasm/include/asm/kw_emu.h
  };
  
  enum kw_access {
-@@ -234,6 +245,114 @@ uint64_t kw_set_isa(struct kw_cpu *cpu, uint64_t isa);
+@@ -234,6 +245,116 @@ uint64_t kw_set_isa(struct kw_cpu *cpu, uint64_t isa);
   */
  void kw_host_reset(struct kw_cpu *cpu);
  
 +/*
 + * x86 user mode (x86-64 and i386 user mode on the same struct kw_cpu, the
-+ * same page tables and the same block cache; src/x64). kw_x64_isa_supported()
-+ * is 0 in a build without it, and the kernel then runs no x86 task.
++ * same page tables and the same block cache; src/x64). A kwemu built
++ * without it (zig build -Dkwemu-x86=false) has no kw_x64_* function, for a
++ * kernel without x86 tasks; a kernel that finds kw_x64_isa_supported() 0
++ * runs no x86 task.
 + */
 +struct kw_x64_st {
 +	uint64_t sig;
@@ -583,7 +698,7 @@ diff --git a/arch/wasm/include/asm/kw_emu.h b/arch/wasm/include/asm/kw_emu.h
 +#define KW_X64_ISA_FSGSBASE  (1ULL << 23)
 +#define KW_X64_ISA_IA32      (1ULL << 24)
 +
-+/* The KW_X64_ISA_* features this build implements (0: no x86 front end),
++/* The KW_X64_ISA_* features this build implements (never 0 today),
 + * and their enabled set, as kw_isa_supported() and kw_set_isa() for A64. */
 +uint64_t kw_x64_isa_supported(void);
 +uint64_t kw_x64_set_isa(struct kw_cpu *cpu, uint64_t isa);
@@ -696,19 +811,24 @@ diff --git a/arch/wasm/include/asm/processor.h b/arch/wasm/include/asm/processor
  #define TASK_UNMAPPED_BASE	PAGE_ALIGN(TASK_SIZE / 3)
  
  #ifndef __ASSEMBLER__
-@@ -48,6 +65,11 @@ void kw_cond_resched_poll(void);
+@@ -47,7 +64,16 @@ void kw_cpu_relax(void);
+ void kw_cond_resched_poll(void);
  #define arch_cond_resched_poll kw_cond_resched_poll
  
++struct kw_x64_regs;
++
  struct thread_struct {
 +#ifdef CONFIG_WASM_X86
 +	/* An x86 task's last trap, for its signal frame (asm/x86.h). */
 +	unsigned long trap_nr;
 +	unsigned long error_code;
++	/* Its register file (pt_regs->x86), freed with the task (x86_sys.c). */
++	struct kw_x64_regs *x86_regs;
 +#endif
  	int (*fn)(void *);	/* kernel thread entry (until first run) */
  	void *fn_arg;
  	/* Parking (kernel/park.c): how the task resumes on a fresh stack. */
-@@ -91,8 +113,8 @@ static inline unsigned long __get_wchan(struct task_struct *p)
+@@ -90,8 +116,8 @@ static inline unsigned long __get_wchan(struct task_struct *p)
  #define task_pt_regs(task) \
  	((struct pt_regs *)(task_stack_page(task) + THREAD_SIZE) - 1)
  
@@ -722,21 +842,25 @@ diff --git a/arch/wasm/include/asm/processor.h b/arch/wasm/include/asm/processor
 diff --git a/arch/wasm/include/asm/ptrace.h b/arch/wasm/include/asm/ptrace.h
 --- a/arch/wasm/include/asm/ptrace.h
 +++ b/arch/wasm/include/asm/ptrace.h
-@@ -22,8 +22,29 @@ struct pt_regs {
+@@ -22,8 +22,33 @@ struct pt_regs {
  	unsigned long badaddr;
  	unsigned long kernel;	/* non-zero: frame interrupted kernel code */
  	unsigned long irqflags;	/* irq state at entry (kernel frames) */
 +#ifdef CONFIG_WASM_X86
 +	/*
 +	 * An x86-64 task (isa = PT_ISA_X86, set by start_thread() at exec)
-+	 * runs on kw_x64_run() with its registers in x86; user is then only
++	 * runs on kw_x64_run() with its registers in *x86; user is then only
 +	 * the argument slots of a syscall (orig_x0, x[1..5]: asm/x86.h).
++	 * The register file is not in pt_regs, so arm64 tasks and the
++	 * kernel-mode frames do not carry it: x86 is the task's own
++	 * (thread.x86_regs, x86_sys.c), allocated by the exec that sets
++	 * TIF_X86 or by a fork from such a task, NULL otherwise.
 +	 */
 +	unsigned long isa;
 +	unsigned long orig_ax;
 +	unsigned int syscall_compat; /* 0: native, 1: int80, 2: SYSENTER */
 +	unsigned int ia32_arg6;
-+	struct kw_x64_regs x86;
++	struct kw_x64_regs *x86;
 +#endif
  };
  
@@ -752,16 +876,16 @@ diff --git a/arch/wasm/include/asm/ptrace.h b/arch/wasm/include/asm/ptrace.h
  #define PT_CAUSE_NONE		(-1UL)
  #define PT_CAUSE_SYSCALL	0x15UL	/* like arm64 ESR_ELx_EC_SVC64 */
  
-@@ -35,24 +56,48 @@ struct pt_regs {
+@@ -35,24 +60,48 @@ struct pt_regs {
  #define KW_FPSR_MASK	((1U << 27) | (1U << 7) | 0x1fU)
  
  #define user_mode(regs)			(!(regs)->kernel)
 +#ifdef CONFIG_WASM_X86
 +/* x86-64 rsp and rax (struct kw_x64_regs gpr[4] and gpr[0]). */
 +#define instruction_pointer(regs)	\
-+	(pt_regs_is_x86(regs) ? (regs)->x86.rip : (regs)->user.pc)
++	(pt_regs_is_x86(regs) ? (regs)->x86->rip : (regs)->user.pc)
 +#define user_stack_pointer(regs)	\
-+	(pt_regs_is_x86(regs) ? (regs)->x86.gpr[4] : (regs)->user.sp)
++	(pt_regs_is_x86(regs) ? (regs)->x86->gpr[4] : (regs)->user.sp)
 +#else
  #define instruction_pointer(regs)	((regs)->user.pc)
  #define user_stack_pointer(regs)	((regs)->user.sp)
@@ -773,7 +897,7 @@ diff --git a/arch/wasm/include/asm/ptrace.h b/arch/wasm/include/asm/ptrace.h
  {
 +#ifdef CONFIG_WASM_X86
 +	if (pt_regs_is_x86(regs)) {
-+		regs->x86.rip = val;
++		regs->x86->rip = val;
 +		return;
 +	}
 +#endif
@@ -784,7 +908,7 @@ diff --git a/arch/wasm/include/asm/ptrace.h b/arch/wasm/include/asm/ptrace.h
  {
 +#ifdef CONFIG_WASM_X86
 +	if (pt_regs_is_x86(regs))
-+		return regs->x86.is_compat ? (long)(s32)regs->x86.gpr[0] : regs->x86.gpr[0];
++		return regs->x86->is_compat ? (long)(s32)regs->x86->gpr[0] : regs->x86->gpr[0];
 +#endif
  	return regs->user.x[0];
  }
@@ -794,7 +918,7 @@ diff --git a/arch/wasm/include/asm/ptrace.h b/arch/wasm/include/asm/ptrace.h
  {
 +#ifdef CONFIG_WASM_X86
 +	if (pt_regs_is_x86(regs)) {
-+		regs->x86.gpr[0] = val;
++		regs->x86->gpr[0] = val;
 +		return;
 +	}
 +#endif
@@ -816,6 +940,58 @@ diff --git a/arch/wasm/include/asm/seccomp.h b/arch/wasm/include/asm/seccomp.h
 +#endif
 +
  #endif /* _ASM_WASM_SECCOMP_H */
+diff --git a/arch/wasm/include/asm/signal.h b/arch/wasm/include/asm/signal.h
+new file mode 100644
+--- /dev/null
++++ b/arch/wasm/include/asm/signal.h
+@@ -0,0 +1,17 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef _ASM_WASM_SIGNAL_H
++#define _ASM_WASM_SIGNAL_H
++
++#include <uapi/asm/signal.h>
++
++#ifdef CONFIG_WASM_X86
++/*
++ * sigaltstack()'s minimum: x86's MINSIGSTKSZ (2048) for an x86-64 task,
++ * arm64's for an arm64 one (x86_signal.c). i386's is COMPAT_MINSIGSTKSZ.
++ */
++unsigned long wasm_minsigstksz(void);
++#undef MINSIGSTKSZ
++#define MINSIGSTKSZ	wasm_minsigstksz()
++#endif
++
++#endif /* _ASM_WASM_SIGNAL_H */
+diff --git a/arch/wasm/include/asm/stat.h b/arch/wasm/include/asm/stat.h
+new file mode 100644
+--- /dev/null
++++ b/arch/wasm/include/asm/stat.h
+@@ -0,0 +1,25 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/* Copyright (C) 2026 Jeremy Su */
++#ifndef _ASM_WASM_STAT_H
++#define _ASM_WASM_STAT_H
++
++#include <asm-generic/stat.h>
++
++#ifdef CONFIG_WASM_X86
++/* i386's oldstat, oldfstat and oldlstat (fs/stat.c, __ARCH_WANT_OLD_STAT). */
++struct __old_kernel_stat {
++	unsigned short st_dev;
++	unsigned short st_ino;
++	unsigned short st_mode;
++	unsigned short st_nlink;
++	unsigned short st_uid;
++	unsigned short st_gid;
++	unsigned short st_rdev;
++	unsigned int  st_size;
++	unsigned int  st_atime;
++	unsigned int  st_mtime;
++	unsigned int  st_ctime;
++};
++#endif
++
++#endif
 diff --git a/arch/wasm/include/asm/syscall.h b/arch/wasm/include/asm/syscall.h
 --- a/arch/wasm/include/asm/syscall.h
 +++ b/arch/wasm/include/asm/syscall.h
@@ -832,7 +1008,7 @@ diff --git a/arch/wasm/include/asm/syscall.h b/arch/wasm/include/asm/syscall.h
  {
 +#ifdef CONFIG_WASM_X86
 +	if (pt_regs_is_x86(regs)) {
-+		regs->x86.gpr[0] = regs->orig_ax;
++		regs->x86->gpr[0] = regs->orig_ax;
 +		return;
 +	}
 +#endif
@@ -869,22 +1045,22 @@ diff --git a/arch/wasm/include/asm/syscall.h b/arch/wasm/include/asm/syscall.h
  {
 +#ifdef CONFIG_WASM_X86
 +	if (pt_regs_is_x86(regs) && regs->syscall_compat) {
-+		args[0] = (u32)regs->x86.gpr[3];
-+		args[1] = (u32)regs->x86.gpr[1];
-+		args[2] = (u32)regs->x86.gpr[2];
-+		args[3] = (u32)regs->x86.gpr[6];
-+		args[4] = (u32)regs->x86.gpr[7];
++		args[0] = (u32)regs->x86->gpr[3];
++		args[1] = (u32)regs->x86->gpr[1];
++		args[2] = (u32)regs->x86->gpr[2];
++		args[3] = (u32)regs->x86->gpr[6];
++		args[4] = (u32)regs->x86->gpr[7];
 +		args[5] = regs->syscall_compat == 2 ? regs->ia32_arg6 :
-+			(u32)regs->x86.gpr[5];
++			(u32)regs->x86->gpr[5];
 +		return;
 +	}
 +	if (pt_regs_is_x86(regs)) {
-+		args[0] = regs->x86.gpr[7];	/* rdi */
-+		args[1] = regs->x86.gpr[6];	/* rsi */
-+		args[2] = regs->x86.gpr[2];	/* rdx */
-+		args[3] = regs->x86.gpr[10];	/* r10 */
-+		args[4] = regs->x86.gpr[8];	/* r8 */
-+		args[5] = regs->x86.gpr[9];	/* r9 */
++		args[0] = regs->x86->gpr[7];	/* rdi */
++		args[1] = regs->x86->gpr[6];	/* rsi */
++		args[2] = regs->x86->gpr[2];	/* rdx */
++		args[3] = regs->x86->gpr[10];	/* r10 */
++		args[4] = regs->x86->gpr[8];	/* r8 */
++		args[5] = regs->x86->gpr[9];	/* r9 */
 +		return;
 +	}
 +#endif
@@ -897,39 +1073,44 @@ diff --git a/arch/wasm/include/asm/syscall.h b/arch/wasm/include/asm/syscall.h
  {
 +#ifdef CONFIG_WASM_X86
 +	if (pt_regs_is_x86(regs) && regs->syscall_compat) {
-+		regs->x86.gpr[3] = (u32)args[0];
-+		regs->x86.gpr[1] = (u32)args[1];
-+		regs->x86.gpr[2] = (u32)args[2];
-+		regs->x86.gpr[6] = (u32)args[3];
-+		regs->x86.gpr[7] = (u32)args[4];
++		regs->x86->gpr[3] = (u32)args[0];
++		regs->x86->gpr[1] = (u32)args[1];
++		regs->x86->gpr[2] = (u32)args[2];
++		regs->x86->gpr[6] = (u32)args[3];
++		regs->x86->gpr[7] = (u32)args[4];
 +		regs->ia32_arg6 = (u32)args[5];
 +		if (regs->syscall_compat == 1)
-+			regs->x86.gpr[5] = (u32)args[5];
++			regs->x86->gpr[5] = (u32)args[5];
 +		return;
 +	}
 +	if (pt_regs_is_x86(regs)) {
-+		regs->x86.gpr[7] = args[0];
-+		regs->x86.gpr[6] = args[1];
-+		regs->x86.gpr[2] = args[2];
-+		regs->x86.gpr[10] = args[3];
-+		regs->x86.gpr[8] = args[4];
-+		regs->x86.gpr[9] = args[5];
++		regs->x86->gpr[7] = args[0];
++		regs->x86->gpr[6] = args[1];
++		regs->x86->gpr[2] = args[2];
++		regs->x86->gpr[10] = args[3];
++		regs->x86->gpr[8] = args[4];
++		regs->x86->gpr[9] = args[5];
 +		return;
 +	}
 +#endif
  	regs->orig_x0 = args[0];
  	regs->user.x[0] = args[0];
  	regs->user.x[1] = args[1];
-@@ -82,6 +135,13 @@ static inline void syscall_set_arguments(struct task_struct *task,
+@@ -80,8 +133,18 @@ static inline void syscall_set_arguments(struct task_struct *task,
+ 	regs->user.x[5] = args[5];
+ }
  
++/*
++ * An x86 task's arch is that of the syscall's entry (as x86's TS_COMPAT):
++ * an i386 task's 64-bit syscall uses x86-64's table, and an x86-64 task's
++ * int 0x80 the i386 one.
++ */
  static inline int syscall_get_arch(struct task_struct *task)
  {
 +#ifdef CONFIG_WASM_X86
 +	if (test_tsk_thread_flag(task, TIF_X86))
-+		return (test_tsk_thread_flag(task, TIF_IA32) ||
-+			task_pt_regs(task)->syscall_compat) ?
-+			       AUDIT_ARCH_I386 :
-+			       AUDIT_ARCH_X86_64;
++		return task_pt_regs(task)->syscall_compat ? AUDIT_ARCH_I386 :
++							    AUDIT_ARCH_X86_64;
 +#endif
  	return AUDIT_ARCH_AARCH64;
  }
@@ -976,23 +1157,17 @@ diff --git a/arch/wasm/include/asm/syscall_wrapper.h b/arch/wasm/include/asm/sys
 diff --git a/arch/wasm/include/asm/thread_info.h b/arch/wasm/include/asm/thread_info.h
 --- a/arch/wasm/include/asm/thread_info.h
 +++ b/arch/wasm/include/asm/thread_info.h
-@@ -10,9 +10,14 @@
+@@ -10,7 +10,8 @@
   * The kernel stack is the C "shadow" stack in linear memory, addressed by the
   * __stack_pointer Wasm global. Wasm locals and return addresses live on the
   * engine's own stack (one per task, switched with JSPI), so usage is modest,
 - * but the emulator and deep VFS paths share it: use 16 KiB.
-+ * but the emulator and deep VFS paths share it. The x86 SIMD reference
-+ * executor needs more room than the arm64 one, so use 32 KiB with x86.
++ * but the emulator and deep VFS paths share it. kwemu's x86 front end runs
++ * on a stack of its CPU instead (x86_cpu.c).
   */
-+#ifdef CONFIG_WASM_X86
-+#define THREAD_SIZE_ORDER	(3)
-+#else
  #define THREAD_SIZE_ORDER	(2)
-+#endif
  #define THREAD_SIZE		(PAGE_SIZE << THREAD_SIZE_ORDER)
- #define THREAD_MASK		(~(THREAD_SIZE - 1))
- 
-@@ -47,5 +52,9 @@ void arch_setup_new_exec(void);
+@@ -47,5 +48,9 @@ void arch_setup_new_exec(void);
  /* ptrace single-step: kw_run() one instruction at a time (traps.c) */
  #define TIF_SINGLESTEP		18
  #define _TIF_SINGLESTEP		(1 << TIF_SINGLESTEP)
@@ -1111,7 +1286,7 @@ diff --git a/arch/wasm/include/asm/x86.h b/arch/wasm/include/asm/x86.h
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/include/asm/x86.h
-@@ -0,0 +1,344 @@
+@@ -0,0 +1,356 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +/*
 + * x86-64 user space beside arm64 (CONFIG_WASM_X86): the x86 user ABI's
@@ -1179,6 +1354,12 @@ new file mode 100644
 +				 X86_EFLAGS_TF | X86_EFLAGS_SF | X86_EFLAGS_ZF | \
 +				 X86_EFLAGS_AF | X86_EFLAGS_PF | X86_EFLAGS_CF | \
 +				 X86_EFLAGS_RF)
++
++/*
++ * A handler set by an i386 syscall (sigaction_compat_abi(), x86_signal.c):
++ * it gets an ia32 frame, as on x86. A kernel-internal sa_flags bit.
++ */
++#define SA_IA32_ABI		0x02000000U
 +
 +/* arch_prctl() */
 +#define ARCH_SET_GS		0x1001
@@ -1411,6 +1592,9 @@ new file mode 100644
 +extern u64 kw_xcr0_default;
 +
 +void kw_x86_isa_init(struct kw_cpu *cpu);
++/* kw_x64_run() on the CPU's x86 executor stack (x86_cpu.c, entry.S). */
++u32 kw_x64_run_on(struct kw_cpu *cpu, struct kw_x64_regs *regs, void *sp);
++unsigned int kw_x64_run_stacked(struct kw_cpu *cpu, struct kw_x64_regs *regs);
 +u64 kw_x86_isa_enabled(void);
 +
 +struct user_regset_view;
@@ -1422,9 +1606,12 @@ new file mode 100644
 +/* x86_signal.c */
 +void x86_do_signal_or_restart(struct pt_regs *regs);
 +/* x86_sys.c (process setup) */
++struct kw_x64_regs *x86_alloc_regs(struct task_struct *p);
++void x86_free_regs(struct task_struct *p);
 +void x86_start_thread(struct pt_regs *regs, unsigned long pc, unsigned long sp);
 +void x86_copy_thread(struct pt_regs *childregs, const struct kernel_clone_args *args);
 +void x86_show_regs(struct pt_regs *regs);
++long x86_uname_machine(char __user *machine);
 +/* x86_fpu.c */
 +void kw_save_fxsave(const struct kw_x64_regs *r, struct user_fpregs_struct *fx);
 +void kw_restore_fxsave(struct kw_x64_regs *r, const struct user_fpregs_struct *fx);
@@ -1456,47 +1643,6 @@ new file mode 100644
 +#endif /* CONFIG_WASM_X86 */
 +
 +#endif /* _ASM_WASM_X86_H */
-diff --git a/arch/wasm/include/uapi/asm/auxvec.h b/arch/wasm/include/uapi/asm/auxvec.h
---- a/arch/wasm/include/uapi/asm/auxvec.h
-+++ b/arch/wasm/include/uapi/asm/auxvec.h
-@@ -18,9 +18,10 @@
- #define __ASM_AUXVEC_H
- 
- /* vDSO location */
-+#define AT_SYSINFO	32
- #define AT_SYSINFO_EHDR	33
- #define AT_MINSIGSTKSZ	51	/* stack needed for signal delivery */
- 
--#define AT_VECTOR_SIZE_ARCH 2 /* entries in ARCH_DLINFO */
-+#define AT_VECTOR_SIZE_ARCH 3 /* entries in ARCH_DLINFO */
- 
- #endif
-diff --git a/arch/wasm/include/uapi/asm/stat.h b/arch/wasm/include/uapi/asm/stat.h
-new file mode 100644
---- /dev/null
-+++ b/arch/wasm/include/uapi/asm/stat.h
-@@ -0,0 +1,21 @@
-+/* SPDX-License-Identifier: GPL-2.0 WITH Linux-syscall-note */
-+/* Copyright (C) 2026 Jeremy Su */
-+#ifndef _UAPI_WASM_STAT_H
-+#define _UAPI_WASM_STAT_H
-+#include <asm-generic/stat.h>
-+struct __old_kernel_stat {
-+	unsigned short st_dev;
-+	unsigned short st_ino;
-+	unsigned short st_mode;
-+	unsigned short st_nlink;
-+	unsigned short st_uid;
-+	unsigned short st_gid;
-+	unsigned short st_rdev;
-+	unsigned int  st_size;
-+	unsigned int  st_atime;
-+	unsigned int  st_mtime;
-+	unsigned int  st_ctime;
-+};
-+
-+
-+#endif
 diff --git a/arch/wasm/kernel/Makefile b/arch/wasm/kernel/Makefile
 --- a/arch/wasm/kernel/Makefile
 +++ b/arch/wasm/kernel/Makefile
@@ -1529,6 +1675,45 @@ diff --git a/arch/wasm/kernel/cpu.c b/arch/wasm/kernel/cpu.c
  	/* arm64's format (arch/arm64/kernel/cpuinfo.c), for kwemu's MIDR_EL1. */
  	seq_printf(m, "processor\t: %lu\n", cpu_id);
  	seq_printf(m, "BogoMIPS\t: %lu.%02lu\n",
+diff --git a/arch/wasm/kernel/entry.S b/arch/wasm/kernel/entry.S
+--- a/arch/wasm/kernel/entry.S
++++ b/arch/wasm/kernel/entry.S
+@@ -149,6 +149,35 @@ kw_secondary_resume:
+ #endif
+ #endif
+ 
++#ifdef CONFIG_WASM_X86
++/*
++ * u32 kw_x64_run_on(cpu, regs, sp): kw_x64_run(cpu, regs) with the C stack
++ * at sp (the CPU's x86 executor stack, x86_cpu.c) and the task's restored
++ * after it. Nothing else runs on this CPU meanwhile: kwemu calls no
++ * suspending import and nothing preempts it.
++ */
++.functype kw_x64_run(iLONG, iLONG) -> (i32)
++.globl kw_x64_run_on
++kw_x64_run_on:
++	.functype kw_x64_run_on(iLONG, iLONG, iLONG) -> (i32)
++	.local iLONG, i32 /* 3: the task's __stack_pointer, 4: the event */
++
++	global.get __stack_pointer
++	local.set 3
++	local.get 2
++	global.set __stack_pointer
++
++	local.get 0
++	local.get 1
++	call kw_x64_run
++	local.set 4
++
++	local.get 3
++	global.set __stack_pointer
++	local.get 4
++	end_function
++#endif
++
+ /*
+  * ret_from_fork(prev, next): entry point of every new task, called by the
+  * host on a fresh Wasm stack (JSPI "promising" export). Never returns.
 diff --git a/arch/wasm/kernel/kwemu_stub.c b/arch/wasm/kernel/kwemu_stub.c
 --- a/arch/wasm/kernel/kwemu_stub.c
 +++ b/arch/wasm/kernel/kwemu_stub.c
@@ -1574,13 +1759,59 @@ diff --git a/arch/wasm/kernel/process.c b/arch/wasm/kernel/process.c
  
  #ifdef CONFIG_SMP
  /*
-@@ -436,12 +438,32 @@ int copy_thread(struct task_struct *p, const struct kernel_clone_args *args)
+@@ -415,25 +417,78 @@ void flush_thread(void)
+ {
+ }
+ 
++#ifdef CONFIG_WASM_X86
++/* A task's x86 register file is its own (x86_sys.c): copy_thread() gives
++ * the child one. */
++int arch_dup_task_struct(struct task_struct *dst, struct task_struct *src)
++{
++	*dst = *src;
++	dst->thread.x86_regs = NULL;
++	return 0;
++}
++
++void arch_release_task_struct(struct task_struct *tsk)
++{
++	x86_free_regs(tsk);
++}
++#endif
++
+ int copy_thread(struct task_struct *p, const struct kernel_clone_args *args)
+ {
+ 	struct pt_regs *childregs = task_pt_regs(p);
++#ifdef CONFIG_WASM_X86
++	struct kw_x64_regs *x86 = NULL;
++
++	/* Also a user worker of an x86 task: it keeps TIF_X86. */
++	if (test_thread_flag(TIF_X86)) {
++		x86 = x86_alloc_regs(p);
++		if (!x86)
++			return -ENOMEM;
++	}
++#endif
+ 
+ 	task_thread_info(p)->flags |= _TIF_NEVER_RUN;
+ 
+ 	if (unlikely(args->fn)) {
+ 		/* Kernel thread (or user worker). */
+ 		memset(childregs, 0, sizeof(*childregs));
++#ifdef CONFIG_WASM_X86
++		childregs->x86 = x86;
++#endif
+ 		p->thread.fn = args->fn;
  		p->thread.fn_arg = args->fn_arg;
  	} else {
  		*childregs = *current_pt_regs();
 +#ifdef CONFIG_WASM_X86
++		childregs->x86 = x86;
++		if (x86)
++			*x86 = *current->thread.x86_regs;
 +		if (pt_regs_is_x86(childregs)) {
-+			if (childregs->x86.is_compat && (args->flags & CLONE_SETTLS)) {
++			/* As x86: a user_desc when clone came in as an i386 syscall. */
++			if (childregs->syscall_compat && (args->flags & CLONE_SETTLS)) {
 +				struct user_desc info;
 +				int ret;
 +				if (copy_from_user(&info, (void __user *)args->tls, sizeof(info)))
@@ -1607,7 +1838,7 @@ diff --git a/arch/wasm/kernel/process.c b/arch/wasm/kernel/process.c
  		p->thread.fn = NULL;
  		p->thread.fn_arg = NULL;
  	}
-@@ -501,6 +523,15 @@ void arch_setup_new_exec(void)
+@@ -492,6 +547,15 @@ void arch_setup_new_exec(void)
   */
  void start_thread(struct pt_regs *regs, unsigned long pc, unsigned long sp)
  {
@@ -1623,7 +1854,7 @@ diff --git a/arch/wasm/kernel/process.c b/arch/wasm/kernel/process.c
  	memset(&regs->user, 0, sizeof(regs->user));
  	regs->user.pc = pc;
  	regs->user.sp = sp;
-@@ -512,6 +543,12 @@ void show_regs(struct pt_regs *regs)
+@@ -503,6 +567,12 @@ void show_regs(struct pt_regs *regs)
  	int i;
  
  	show_regs_print_info(KERN_DEFAULT);
@@ -1765,11 +1996,11 @@ new file mode 100644
 +#include <asm/ptrace.h>
 +#include <asm/syscall.h>
 +
++/* By the entry, as syscall_get_arch() (asm/syscall.h). */
 +bool kw_in_compat_syscall(void)
 +{
 +	return pt_regs_is_x86(current_pt_regs()) &&
-+	       (current_pt_regs()->syscall_compat ||
-+		test_thread_flag(TIF_IA32));
++	       current_pt_regs()->syscall_compat;
 +}
 +
 +SYSCALL_DEFINE5(ia32_pread64, unsigned int, fd, char __user *, ubuf, u32, count,
@@ -2071,7 +2302,7 @@ new file mode 100644
 +56	i386	mpx
 +57	i386	setpgid			sys_setpgid
 +58	i386	ulimit
-+59	i386	oldolduname		sys_olduname
++59	i386	oldolduname		sys_ia32_olduname
 +60	i386	umask			sys_umask
 +61	i386	chroot			sys_chroot
 +62	i386	ustat			sys_ustat			compat_sys_ustat
@@ -2121,7 +2352,7 @@ new file mode 100644
 +106	i386	stat			sys_newstat			compat_sys_newstat
 +107	i386	lstat			sys_newlstat			compat_sys_newlstat
 +108	i386	fstat			sys_newfstat			compat_sys_newfstat
-+109	i386	olduname		sys_uname
++109	i386	olduname		sys_ia32_uname
 +110	i386	iopl			sys_iopl
 +111	i386	vhangup			sys_vhangup
 +112	i386	idle
@@ -2354,7 +2585,7 @@ new file mode 100644
 +339	i386	fanotify_mark		sys_fanotify_mark		compat_sys_fanotify_mark
 +340	i386	prlimit64		sys_prlimit64
 +341	i386	name_to_handle_at	sys_name_to_handle_at
-+342	i386	open_by_handle_at	sys_open_by_handle_at		compat_sys_open_by_handle_at
++342	i386	open_by_handle_at	sys_open_by_handle_at		sys_ia32_open_by_handle_at
 +343	i386	clock_adjtime		sys_clock_adjtime32
 +344	i386	syncfs			sys_syncfs
 +345	i386	sendmmsg		sys_sendmmsg			compat_sys_sendmmsg
@@ -2396,7 +2627,7 @@ new file mode 100644
 +381	i386	pkey_alloc		sys_pkey_alloc
 +382	i386	pkey_free		sys_pkey_free
 +383	i386	statx			sys_statx
-+384	i386	arch_prctl		sys_arch_prctl
++384	i386	arch_prctl		sys_ia32_arch_prctl
 +385	i386	io_pgetevents		sys_io_pgetevents_time32	compat_sys_io_pgetevents
 +386	i386	rseq			sys_rseq
 +393	i386	semget			sys_semget
@@ -2489,7 +2720,7 @@ new file mode 100644
 +# arch/x86/entry/syscalls/syscall_64.tbl without its x32 entries. The
 +# entry points are the generic wrappers, except where x86-64's ABI is not
 +# the one the kernel implements for arm64 (sys_x86_*: x86_sys.c,
-+# x86_signal.c). modify_ldt, iopl, ioperm and openat2 have none (ENOSYS).
++# x86_signal.c). modify_ldt, iopl and ioperm have none (ENOSYS).
 +#
 +# <number> <abi> <name> <entry point> [<compat entry point> [noreturn]]
 +#
@@ -2559,7 +2790,7 @@ new file mode 100644
 +63	common	uname			sys_x86_newuname
 +64	common	semget			sys_semget
 +65	common	semop			sys_semop
-+66	common	semctl			sys_semctl
++66	common	semctl			sys_x86_semctl
 +67	common	shmdt			sys_shmdt
 +68	common	msgget			sys_msgget
 +69	common	msgsnd			sys_msgsnd
@@ -2843,7 +3074,7 @@ new file mode 100644
 +434	common	pidfd_open			sys_pidfd_open
 +435	common	clone3			sys_clone3
 +436	common	close_range			sys_close_range
-+437	common	openat2
++437	common	openat2			sys_openat2
 +438	common	pidfd_getfd			sys_pidfd_getfd
 +439	common	faccessat2			sys_faccessat2
 +440	common	process_madvise			sys_process_madvise
@@ -2882,16 +3113,27 @@ new file mode 100644
 diff --git a/arch/wasm/kernel/traps.c b/arch/wasm/kernel/traps.c
 --- a/arch/wasm/kernel/traps.c
 +++ b/arch/wasm/kernel/traps.c
-@@ -23,6 +23,8 @@
+@@ -23,6 +23,10 @@
  #include <asm/syscall.h>
  #include <asm/tlbflush.h>
  #include <asm/wasm.h>
 +#include <asm/x86.h>
++#ifdef CONFIG_COMPAT
 +#include <asm/unistd_32_ia32.h>
++#endif
  
  /*
   * Instructions per slice; timers, host IRQs and the host yield are checked
-@@ -130,7 +132,8 @@ static void do_user_interrupt(struct pt_regs *regs)
+@@ -35,6 +39,8 @@
+  */
+ #define KW_SLICE	200000ULL
+ #define KW_ENTRY_COST	1000ULL
++/* x86: a slice after a run of SS loads (x86_user_mode_loop()). */
++#define KW_SHADOW_SLICE	4096ULL
+ 
+ int show_unhandled_signals = 1;
+ 
+@@ -130,7 +136,8 @@ static void do_user_interrupt(struct pt_regs *regs)
  		kw_yield_now();
  }
  
@@ -2901,7 +3143,7 @@ diff --git a/arch/wasm/kernel/traps.c b/arch/wasm/kernel/traps.c
  {
  	struct kw_cpu *cpu = wasm_kw_cpu;
  	unsigned int ev;
-@@ -222,6 +225,9 @@ void __noreturn user_mode_loop(struct pt_regs *regs)
+@@ -222,6 +229,9 @@ void __noreturn user_mode_loop(struct pt_regs *regs)
  		switch (ev) {
  		case KW_EV_SYSCALL:
  			do_syscall(regs);
@@ -2911,13 +3153,15 @@ diff --git a/arch/wasm/kernel/traps.c b/arch/wasm/kernel/traps.c
  			break;
  		case KW_EV_FAULT:
  			do_user_fault(regs, cpu->ev.addr, cpu->ev.access);
-@@ -246,3 +252,318 @@ void __noreturn user_mode_loop(struct pt_regs *regs)
+@@ -246,3 +256,367 @@ void __noreturn user_mode_loop(struct pt_regs *regs)
  		}
  	}
  }
 +
 +#ifdef CONFIG_WASM_X86
 +#include <linux/random.h>
++#include <linux/seccomp.h>
++#include <linux/sched/signal.h>
 +#include <asm/unistd_x86_64.h>
 +
 +/*
@@ -2928,7 +3172,7 @@ diff --git a/arch/wasm/kernel/traps.c b/arch/wasm/kernel/traps.c
 + */
 +static void x86_syscall_args(struct pt_regs *regs)
 +{
-+	const u64 *g = regs->x86.gpr;
++	const u64 *g = regs->x86->gpr;
 +
 +	regs->orig_x0 = g[X64_RDI];
 +	regs->user.x[0] = g[X64_RDI];
@@ -2941,7 +3185,7 @@ diff --git a/arch/wasm/kernel/traps.c b/arch/wasm/kernel/traps.c
 +
 +static void x86_do_syscall(struct pt_regs *regs, u64 kind)
 +{
-+	struct kw_x64_regs *r = &regs->x86;
++	struct kw_x64_regs *r = regs->x86;
 +	long nr;
 +
 +	if (kind != KW_SYSCALL_64 || r->is_compat) {
@@ -2958,8 +3202,8 @@ diff --git a/arch/wasm/kernel/traps.c b/arch/wasm/kernel/traps.c
 +		regs->syscallno = nr;
 +		regs->syscall_compat = kind == KW_SYSCALL_SYSENTER ? 2 : 1;
 +		regs->ia32_arg6 = arg6;
-+		if (nr == NO_SYSCALL)
-+			r->gpr[X64_RAX] = r->is_compat ? (u32)-ENOSYS : (u64)-ENOSYS;
++		/* As x86: a tracer's entry stop sees -ENOSYS, which a skipped call keeps. */
++		r->gpr[X64_RAX] = r->is_compat ? (u32)-ENOSYS : (u64)-ENOSYS;
 +		regs->cause = PT_CAUSE_SYSCALL;
 +		if (syscall_enter_from_user_mode_randomize_stack(regs, &nr) && nr != NO_SYSCALL) {
 +			long ret = -ENOSYS;
@@ -2990,8 +3234,8 @@ diff --git a/arch/wasm/kernel/traps.c b/arch/wasm/kernel/traps.c
 +	regs->syscallno = nr;
 +	regs->cause = PT_CAUSE_SYSCALL;
 +
-+	if (nr == NO_SYSCALL)
-+		r->gpr[X64_RAX] = (u64)-ENOSYS;
++	/* As x86: a tracer's entry stop sees -ENOSYS, which a skipped call keeps. */
++	r->gpr[X64_RAX] = (u64)-ENOSYS;
 +
 +	if (syscall_enter_from_user_mode_randomize_stack(regs, &nr) &&
 +	    nr != NO_SYSCALL) {
@@ -3014,13 +3258,13 @@ diff --git a/arch/wasm/kernel/traps.c b/arch/wasm/kernel/traps.c
 +	current->thread.trap_nr = vector;
 +	current->thread.error_code = error_code;
 +	if (vector != 1 && vector != 3 && vector != 4)
-+		regs->x86.rflags |= X86_EFLAGS_RF;
++		regs->x86->rflags |= X86_EFLAGS_RF;
 +	irqentry_enter_from_user_mode(regs);
 +	local_irq_enable();
 +	if (show_unhandled_signals && unhandled_signal(current, signo))
 +		pr_info_ratelimited("%s[%d]: unhandled trap sig=%d rip=%llx addr=%lx insn=%llx\n",
 +				    current->comm, task_pid_nr(current), signo,
-+				    regs->x86.rip, addr,
++				    regs->x86->rip, addr,
 +				    (unsigned long long)wasm_kw_cpu->ev.insn);
 +	force_sig_fault(signo, code, (void __user *)addr);
 +	local_irq_disable();
@@ -3034,33 +3278,68 @@ diff --git a/arch/wasm/kernel/traps.c b/arch/wasm/kernel/traps.c
 +/*
 + * The legacy vsyscall page (0xffffffffff600000: gettimeofday, time and
 + * getcpu at 0, 0x400 and 0x800), as x86-64's emulate mode: a call there
-+ * faults, runs the syscall and returns to the caller.
++ * faults, runs the syscall and returns to the caller. As there, seccomp
++ * sees the syscall (with rip at the entry); ptrace's syscall stops and
++ * audit do not.
 + */
 +static bool x86_emulate_vsyscall(struct pt_regs *regs, unsigned long addr)
 +{
-+	struct kw_x64_regs *r = &regs->x86;
++	struct kw_x64_regs *r = regs->x86;
 +	u64 ret_addr = 0;
-+	long ret;
++	long nr, ret;
++	bool skip;
 +
-+	if (r->is_compat || get_user(ret_addr, (u64 __user *)r->gpr[X64_RSP]))
++	if (r->is_compat || r->rip != addr)
 +		return false;
-+	x86_syscall_args(regs);
 +	switch (addr & 0xfffUL) {
 +	case 0x000:
-+		ret = __wasm_sys_gettimeofday(regs);
++		nr = __NR_x86_gettimeofday;
 +		break;
 +	case 0x400:
-+		ret = __wasm_sys_time(regs);
++		nr = __NR_x86_time;
 +		break;
 +	case 0x800:
-+		ret = __wasm_sys_getcpu(regs);
++		nr = __NR_x86_getcpu;
 +		break;
 +	default:
 +		return false;
 +	}
-+	r->gpr[X64_RAX] = (u64)ret;
++
++	irqentry_enter_from_user_mode(regs);
++	local_irq_enable();
++	if (get_user(ret_addr, (u64 __user *)r->gpr[X64_RSP])) {
++		force_sig(SIGSEGV);
++		goto out;
++	}
++	regs->syscall_compat = 0;
++	regs->orig_ax = nr;
++	regs->syscallno = nr;
++	regs->cause = PT_CAUSE_SYSCALL;
++	r->gpr[X64_RAX] = (u64)-ENOSYS;
++	skip = !seccomp_permit_syscall();
++	regs->cause = PT_CAUSE_NONE;
++	if ((!skip && regs->orig_ax != nr) || r->rip != addr) {
++		/* A tracer changed the number or rip at a seccomp stop. */
++		force_exit_sig(SIGSYS);
++		goto out;
++	}
++	regs->orig_ax = -1;
++	regs->syscallno = NO_SYSCALL;
++	if (!skip) {
++		x86_syscall_args(regs);
++		if (nr == __NR_x86_gettimeofday)
++			ret = __wasm_sys_gettimeofday(regs);
++		else if (nr == __NR_x86_time)
++			ret = __wasm_sys_time(regs);
++		else
++			ret = __wasm_sys_getcpu(regs);
++		r->gpr[X64_RAX] = (u64)ret;
++	}
 +	r->gpr[X64_RSP] += 8;
 +	r->rip = ret_addr;
++out:
++	local_irq_disable();
++	irqentry_exit_to_user_mode(regs);
 +	return true;
 +}
 +
@@ -3074,7 +3353,7 @@ diff --git a/arch/wasm/kernel/traps.c b/arch/wasm/kernel/traps.c
 +	current->thread.trap_nr = 14;
 +	current->thread.error_code = 4 | (access == KW_ACCESS_WRITE ? 2 : 0) |
 +				     (access == KW_ACCESS_EXEC ? 16 : 0);
-+	regs->x86.rflags |= X86_EFLAGS_RF;
++	regs->x86->rflags |= X86_EFLAGS_RF;
 +	do_user_fault(regs, addr, access);
 +}
 +
@@ -3097,11 +3376,12 @@ diff --git a/arch/wasm/kernel/traps.c b/arch/wasm/kernel/traps.c
 +void x86_user_mode_loop(struct pt_regs *regs)
 +{
 +	struct kw_cpu *cpu = wasm_kw_cpu;
++	bool shadow_done = false;
 +	unsigned int ev;
 +
 +	for (;;) {
 +		u64 prof_rest, step_rest = 0;
-+		bool prof, step;
++		bool prof, step, shadow_again = false;
 +
 +		regs->cause = PT_CAUSE_NONE;
 +
@@ -3110,7 +3390,7 @@ diff --git a/arch/wasm/kernel/traps.c b/arch/wasm/kernel/traps.c
 +			kw_park_user();
 +
 +		step = unlikely(test_thread_flag(TIF_SINGLESTEP) ||
-+				(regs->x86.rflags & X86_EFLAGS_TF)) && cpu->budget;
++				(regs->x86->rflags & X86_EFLAGS_TF)) && cpu->budget;
 +		if (unlikely(step)) {
 +			step_rest = cpu->budget - 1;
 +			cpu->budget = 1;
@@ -3126,28 +3406,39 @@ diff --git a/arch/wasm/kernel/traps.c b/arch/wasm/kernel/traps.c
 +#else
 +		local_irq_enable();
 +#endif
-+		ev = kw_x64_run(cpu, &regs->x86);
++		ev = kw_x64_run_stacked(cpu, regs->x86);
 +		local_irq_disable();
 +
 +		if (unlikely(prof) && kw_prof_leave(cpu, regs, ev, prof_rest))
 +			goto resume;
 +
-+		/* MOV/POP SS and LSS suppress an interrupt/debug boundary:
-+		 * complete the next instruction first. */
-+		if (regs->x86.interrupt_shadow &&
++		/*
++		 * MOV/POP SS and LSS suppress an interrupt/debug boundary:
++		 * complete the next instruction first. Only once: that
++		 * instruction may load SS again (as on x86, only the first of
++		 * consecutive SS loads is sure to inhibit interrupts). kwemu
++		 * does not stop for an interrupt in a shadow, so after a
++		 * shadow set again the next slice is short.
++		 */
++		if (regs->x86->interrupt_shadow &&
 +		    (ev == KW_EV_BUDGET || ev == KW_EV_INTERRUPT)) {
-+			cpu->budget += step_rest;
-+			if (!cpu->budget)
-+				cpu->budget = 1;
-+			continue;
++			if (!shadow_done) {
++				shadow_done = true;
++				cpu->budget += step_rest;
++				if (!cpu->budget)
++					cpu->budget = 1;
++				continue;
++			}
++			shadow_again = true;
 +		}
++		shadow_done = false;
 +
 +		if (unlikely(step)) {
 +			bool retired = !cpu->budget;
 +
 +			cpu->budget += step_rest;
 +			if (retired && (ev == KW_EV_BUDGET || ev == KW_EV_INTERRUPT)) {
-+				x86_do_user_trap(regs, SIGTRAP, TRAP_TRACE, regs->x86.rip, 1, 0);
++				x86_do_user_trap(regs, SIGTRAP, TRAP_TRACE, regs->x86->rip, 1, 0);
 +				continue;
 +			}
 +		}
@@ -3162,9 +3453,9 @@ diff --git a/arch/wasm/kernel/traps.c b/arch/wasm/kernel/traps.c
 +
 +			if (ready)
 +				get_random_bytes(&value, sizeof(value));
-+			kw_x64_complete_entropy(cpu, &regs->x86, value, ready);
++			kw_x64_complete_entropy(cpu, regs->x86, value, ready);
 +			if (unlikely(step))
-+				x86_do_user_trap(regs, SIGTRAP, TRAP_TRACE, regs->x86.rip, 1, 0);
++				x86_do_user_trap(regs, SIGTRAP, TRAP_TRACE, regs->x86->rip, 1, 0);
 +			break;
 +		}
 +		case KW_EV_SYSCALL:
@@ -3179,15 +3470,15 @@ diff --git a/arch/wasm/kernel/traps.c b/arch/wasm/kernel/traps.c
 +		case KW_EV_BUDGET:
 +		case KW_EV_INTERRUPT:
 +			do_user_interrupt(regs);
-+			cpu->budget = KW_SLICE;
++			cpu->budget = shadow_again ? KW_SHADOW_SLICE : KW_SLICE;
 +			break;
 +		case KW_EV_ILLEGAL:
-+			x86_do_user_trap(regs, SIGILL, ILL_ILLOPN, regs->x86.rip, 6, 0);
++			x86_do_user_trap(regs, SIGILL, ILL_ILLOPN, regs->x86->rip, 6, 0);
 +			break;
 +		case KW_EV_BREAKPOINT:
 +			/* The CPU has retired the whole prefixed instruction. */
 +			if (cpu->ev.insn == 0xf1)
-+				x86_do_user_trap(regs, SIGTRAP, TRAP_BRKPT, regs->x86.rip, 1, 0);
++				x86_do_user_trap(regs, SIGTRAP, TRAP_BRKPT, regs->x86->rip, 1, 0);
 +			else
 +				x86_do_user_trap(regs, SIGTRAP, SI_KERNEL, 0, 3, 0);
 +			break;
@@ -3195,7 +3486,7 @@ diff --git a/arch/wasm/kernel/traps.c b/arch/wasm/kernel/traps.c
 +			x86_do_user_trap(regs, SIGBUS, BUS_ADRALN, cpu->ev.addr, 17, 0);
 +			break;
 +		case KW_EV_FPE:
-+			x86_do_user_trap(regs, SIGFPE, kw_fpe_code((u32)cpu->ev.insn), regs->x86.rip,
++			x86_do_user_trap(regs, SIGFPE, kw_fpe_code((u32)cpu->ev.insn), regs->x86->rip,
 +					 ((cpu->ev.insn >> 32) & 0xff) ?: ((u32)cpu->ev.insn <= 2 ? 0 : 19), 0);
 +			break;
 +		case KW_EV_GPF: {
@@ -3207,7 +3498,7 @@ diff --git a/arch/wasm/kernel/traps.c b/arch/wasm/kernel/traps.c
 +			break;
 +		}
 +		default:
-+			x86_do_user_trap(regs, SIGILL, ILL_ILLTRP, regs->x86.rip, 6, 0);
++			x86_do_user_trap(regs, SIGILL, ILL_ILLTRP, regs->x86->rip, 6, 0);
 +			break;
 +		}
 +	}
@@ -3234,7 +3525,7 @@ diff --git a/arch/wasm/kernel/x86_cpu.c b/arch/wasm/kernel/x86_cpu.c
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/kernel/x86_cpu.c
-@@ -0,0 +1,169 @@
+@@ -0,0 +1,245 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * x86 tasks (CONFIG_WASM_X86): which x86 features kwemu runs, and what an
@@ -3251,11 +3542,74 @@ new file mode 100644
 +#include <linux/kernel.h>
 +#include <linux/cpumask.h>
 +#include <linux/delay.h>
++#include <linux/elf.h>
++#include <linux/gfp.h>
 +#include <linux/printk.h>
 +#include <linux/seq_file.h>
++#include <linux/percpu.h>
++#include <linux/sched/signal.h>
++#include <linux/sizes.h>
 +#include <linux/string.h>
 +#include <asm/hwcap.h>
 +#include <asm/x86.h>
++
++/*
++ * kw_x64_run() does not run on the task's kernel stack but on one of its
++ * CPU: the x86 front end's frames (the reference SIMD and x87 paths) go
++ * deeper than anything an arm64 task or the kernel runs, and so every
++ * task keeps THREAD_SIZE. A task runs no other kernel code while it is in
++ * kw_x64_run() (kw_x64_run_on(), entry.S), so one stack per CPU is enough.
++ * Below its KW_X64_STACK_SIZE bytes lies a guard of KW_X64_STACK_GUARD
++ * bytes of KW_X64_STACK_FILL: its top word is checked after every run,
++ * the whole guard at every slice end. A run that reached the guard ends
++ * its task; one that went past it may have written outside: panic.
++ */
++#define KW_X64_STACK_SIZE	SZ_32K
++#define KW_X64_STACK_GUARD	SZ_8K
++#define KW_X64_STACK_FILL	0x5a
++
++static DEFINE_PER_CPU_READ_MOSTLY(u8 *, kw_x64_stack);
++
++static int __init kw_x64_stack_init(void)
++{
++	int cpu;
++
++	for_each_possible_cpu(cpu) {
++		u8 *s = alloc_pages_exact(KW_X64_STACK_GUARD + KW_X64_STACK_SIZE,
++					  GFP_KERNEL);
++
++		if (!s)
++			panic("kwemu: no x86 executor stack for CPU %d\n", cpu);
++		memset(s, KW_X64_STACK_FILL, KW_X64_STACK_GUARD);
++		per_cpu(kw_x64_stack, cpu) = s;
++	}
++	return 0;
++}
++early_initcall(kw_x64_stack_init);
++
++static noinline void kw_x64_stack_overflow(u8 *s)
++{
++	if (s[0] != KW_X64_STACK_FILL)
++		panic("kwemu: x86 executor stack overflow past its guard\n");
++	pr_err("kwemu: x86 executor stack overflow (%s[%d]), task killed\n",
++	       current->comm, task_pid_nr(current));
++	memset(s, KW_X64_STACK_FILL, KW_X64_STACK_GUARD);
++	force_fatal_sig(SIGSEGV);
++}
++
++unsigned int kw_x64_run_stacked(struct kw_cpu *cpu, struct kw_x64_regs *regs)
++{
++	u8 *s = raw_cpu_read(kw_x64_stack);
++	unsigned int ev;
++
++	ev = kw_x64_run_on(cpu, regs, s + KW_X64_STACK_GUARD + KW_X64_STACK_SIZE);
++	if (unlikely(*(u64 *)(s + KW_X64_STACK_GUARD - 8) !=
++		     0x0101010101010101ULL * KW_X64_STACK_FILL) ||
++	    ((ev == KW_EV_BUDGET || ev == KW_EV_INTERRUPT) &&
++	     unlikely(memchr_inv(s, KW_X64_STACK_FILL, KW_X64_STACK_GUARD))))
++		kw_x64_stack_overflow(s);
++	return ev;
++}
 +
 +struct kw_x86_ext {
 +	const char *name;
@@ -3342,6 +3696,16 @@ new file mode 100644
 +}
 +early_param("kw.x86isa", kw_x86_isa_param);
 +
++/* arch_check_elf() (asm/elf.h). */
++int wasm_check_elf(unsigned int machine, unsigned int interp_machine)
++{
++	if (machine != interp_machine)
++		return -ELIBBAD;
++	if (machine != EM_AARCH64 && !kw_x64_isa_supported())
++		return -ENOEXEC;
++	return 0;
++}
++
 +/* CPU 0 at boot (tlb.c), after kw_cpu_init; the others take kw_x86_isa_enabled(). */
 +void __init kw_x86_isa_init(struct kw_cpu *cpu)
 +{
@@ -3349,7 +3713,10 @@ new file mode 100644
 +	u64 got;
 +	int i;
 +
-+	/* No i386 tasks yet (no CONFIG_COMPAT): leave its mode out. */
++	/*
++	 * KW_X64_ISA_IA32 is no CPUID feature, and i386 tasks (CONFIG_COMPAT)
++	 * do not depend on it: the CPU runs 32-bit code segments either way.
++	 */
 +	got = kw_x64_set_isa(cpu, kw_x86_want & ~KW_X64_ISA_IA32);
 +	kw_x86_got = got;
 +	if ((got & (KW_X64_ISA_XSAVE | KW_X64_ISA_AVX)) == (KW_X64_ISA_XSAVE | KW_X64_ISA_AVX))
@@ -3525,7 +3892,7 @@ diff --git a/arch/wasm/kernel/x86_ptrace.c b/arch/wasm/kernel/x86_ptrace.c
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/kernel/x86_ptrace.c
-@@ -0,0 +1,569 @@
+@@ -0,0 +1,638 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * x86 tasks (CONFIG_WASM_X86): ABI-specific ptrace regsets (NT_PRSTATUS with
@@ -3549,67 +3916,107 @@ new file mode 100644
 +
 +static void kw_regs_to_user64(const struct pt_regs *regs, struct x86_user_regs_struct *ur)
 +{
-+	ur->r15 = regs->x86.gpr[X64_R15];
-+	ur->r14 = regs->x86.gpr[X64_R14];
-+	ur->r13 = regs->x86.gpr[X64_R13];
-+	ur->r12 = regs->x86.gpr[X64_R12];
-+	ur->bp = regs->x86.gpr[X64_RBP];
-+	ur->bx = regs->x86.gpr[X64_RBX];
-+	ur->r11 = regs->x86.gpr[X64_R11];
-+	ur->r10 = regs->x86.gpr[X64_R10];
-+	ur->r9 = regs->x86.gpr[X64_R9];
-+	ur->r8 = regs->x86.gpr[X64_R8];
-+	ur->ax = regs->x86.gpr[X64_RAX];
-+	ur->cx = regs->x86.gpr[X64_RCX];
-+	ur->dx = regs->x86.gpr[X64_RDX];
-+	ur->si = regs->x86.gpr[X64_RSI];
-+	ur->di = regs->x86.gpr[X64_RDI];
++	ur->r15 = regs->x86->gpr[X64_R15];
++	ur->r14 = regs->x86->gpr[X64_R14];
++	ur->r13 = regs->x86->gpr[X64_R13];
++	ur->r12 = regs->x86->gpr[X64_R12];
++	ur->bp = regs->x86->gpr[X64_RBP];
++	ur->bx = regs->x86->gpr[X64_RBX];
++	ur->r11 = regs->x86->gpr[X64_R11];
++	ur->r10 = regs->x86->gpr[X64_R10];
++	ur->r9 = regs->x86->gpr[X64_R9];
++	ur->r8 = regs->x86->gpr[X64_R8];
++	ur->ax = regs->x86->gpr[X64_RAX];
++	ur->cx = regs->x86->gpr[X64_RCX];
++	ur->dx = regs->x86->gpr[X64_RDX];
++	ur->si = regs->x86->gpr[X64_RSI];
++	ur->di = regs->x86->gpr[X64_RDI];
 +	ur->orig_ax = regs->orig_ax;
-+	ur->ip = regs->x86.rip;
-+	ur->cs = regs->x86.cs;
-+	ur->flags = regs->x86.rflags;
-+	ur->sp = regs->x86.gpr[X64_RSP];
-+	ur->ss = regs->x86.ss;
-+	ur->fs_base = regs->x86.fs_base;
-+	ur->gs_base = regs->x86.gs_base;
-+	ur->ds = regs->x86.ds;
-+	ur->es = regs->x86.es;
-+	ur->fs = regs->x86.fs;
-+	ur->gs = regs->x86.gs;
++	ur->ip = regs->x86->rip;
++	ur->cs = regs->x86->cs;
++	ur->flags = regs->x86->rflags;
++	ur->sp = regs->x86->gpr[X64_RSP];
++	ur->ss = regs->x86->ss;
++	ur->fs_base = regs->x86->fs_base;
++	ur->gs_base = regs->x86->gs_base;
++	ur->ds = regs->x86->ds;
++	ur->es = regs->x86->es;
++	ur->fs = regs->x86->fs;
++	ur->gs = regs->x86->gs;
++}
++
++/* What loading the six selectors changes (kw_x64_load_segment()). */
++struct kw_seg_state {
++	u16 sel[6];
++	u32 base[4], limit[6], attr[6], is_compat;
++	u64 fs_base, gs_base;
++};
++
++/*
++ * Load ES, CS, SS, DS, FS and GS, or, if one is not valid, leave every
++ * segment register as it was: a failed ptrace write changes nothing.
++ */
++static int kw_set_selectors(struct kw_x64_regs *r, const u16 sel[6])
++{
++	struct kw_seg_state s = {
++		.sel = { r->es, r->cs, r->ss, r->ds, r->fs, r->gs },
++		.is_compat = r->is_compat, .fs_base = r->fs_base, .gs_base = r->gs_base,
++	};
++
++	memcpy(s.base, r->seg_base, sizeof(s.base));
++	memcpy(s.limit, r->seg_limit, sizeof(s.limit));
++	memcpy(s.attr, r->seg_attr, sizeof(s.attr));
++	r->es = sel[0];
++	r->cs = sel[1];
++	r->ss = sel[2];
++	r->ds = sel[3];
++	r->fs = sel[4];
++	r->gs = sel[5];
++	if (!kw_reload_segment_caches(r, 0x3f))
++		return 0;
++	r->es = s.sel[0];
++	r->cs = s.sel[1];
++	r->ss = s.sel[2];
++	r->ds = s.sel[3];
++	r->fs = s.sel[4];
++	r->gs = s.sel[5];
++	memcpy(r->seg_base, s.base, sizeof(s.base));
++	memcpy(r->seg_limit, s.limit, sizeof(s.limit));
++	memcpy(r->seg_attr, s.attr, sizeof(s.attr));
++	r->is_compat = s.is_compat;
++	r->fs_base = s.fs_base;
++	r->gs_base = s.gs_base;
++	return -EINVAL;
 +}
 +
 +static int kw_user64_to_regs(struct pt_regs *regs, const struct x86_user_regs_struct *ur)
 +{
-+	regs->x86.gpr[X64_R15] = ur->r15;
-+	regs->x86.gpr[X64_R14] = ur->r14;
-+	regs->x86.gpr[X64_R13] = ur->r13;
-+	regs->x86.gpr[X64_R12] = ur->r12;
-+	regs->x86.gpr[X64_RBP] = ur->bp;
-+	regs->x86.gpr[X64_RBX] = ur->bx;
-+	regs->x86.gpr[X64_R11] = ur->r11;
-+	regs->x86.gpr[X64_R10] = ur->r10;
-+	regs->x86.gpr[X64_R9] = ur->r9;
-+	regs->x86.gpr[X64_R8] = ur->r8;
-+	regs->x86.gpr[X64_RAX] = ur->ax;
-+	regs->x86.gpr[X64_RCX] = ur->cx;
-+	regs->x86.gpr[X64_RDX] = ur->dx;
-+	regs->x86.gpr[X64_RSI] = ur->si;
-+	regs->x86.gpr[X64_RDI] = ur->di;
++	const u16 sel[6] = { ur->es, ur->cs, ur->ss, ur->ds, ur->fs, ur->gs };
++
++	if (kw_set_selectors(regs->x86, sel))
++		return -EINVAL;
++	regs->x86->gpr[X64_R15] = ur->r15;
++	regs->x86->gpr[X64_R14] = ur->r14;
++	regs->x86->gpr[X64_R13] = ur->r13;
++	regs->x86->gpr[X64_R12] = ur->r12;
++	regs->x86->gpr[X64_RBP] = ur->bp;
++	regs->x86->gpr[X64_RBX] = ur->bx;
++	regs->x86->gpr[X64_R11] = ur->r11;
++	regs->x86->gpr[X64_R10] = ur->r10;
++	regs->x86->gpr[X64_R9] = ur->r9;
++	regs->x86->gpr[X64_R8] = ur->r8;
++	regs->x86->gpr[X64_RAX] = ur->ax;
++	regs->x86->gpr[X64_RCX] = ur->cx;
++	regs->x86->gpr[X64_RDX] = ur->dx;
++	regs->x86->gpr[X64_RSI] = ur->si;
++	regs->x86->gpr[X64_RDI] = ur->di;
 +	regs->orig_ax = ur->orig_ax;
 +	regs->syscallno = (int)ur->orig_ax;
-+	regs->x86.rip = ur->ip;
-+	regs->x86.rflags = (regs->x86.rflags & ~X86_FIX_EFLAGS) | (ur->flags & X86_FIX_EFLAGS);
-+	regs->x86.gpr[X64_RSP] = ur->sp;
-+	regs->x86.cs = ur->cs;
-+	regs->x86.ss = ur->ss;
-+	regs->x86.ds = ur->ds;
-+	regs->x86.es = ur->es;
-+	regs->x86.fs = ur->fs;
-+	regs->x86.gs = ur->gs;
-+	if (kw_reload_segment_caches(&regs->x86, 0x3f))
-+		return -EINVAL;
-+	regs->x86.fs_base = ur->fs_base;
-+	regs->x86.gs_base = ur->gs_base;
++	regs->x86->rip = ur->ip;
++	regs->x86->rflags = (regs->x86->rflags & ~X86_FIX_EFLAGS) | (ur->flags & X86_FIX_EFLAGS);
++	regs->x86->gpr[X64_RSP] = ur->sp;
++	regs->x86->fs_base = ur->fs_base;
++	regs->x86->gs_base = ur->gs_base;
 +	return 0;
 +}
 +
@@ -3643,7 +4050,7 @@ new file mode 100644
 +{
 +	struct user_fpregs_struct fx;
 +
-+	kw_save_fxsave(&task_pt_regs(target)->x86, &fx);
++	kw_save_fxsave(task_pt_regs(target)->x86, &fx);
 +	return membuf_write(&to, &fx, sizeof(fx));
 +}
 +
@@ -3656,24 +4063,26 @@ new file mode 100644
 +	struct user_fpregs_struct fx;
 +	int ret;
 +
-+	kw_save_fxsave(&regs->x86, &fx);
++	kw_save_fxsave(regs->x86, &fx);
 +	ret = user_regset_copyin(&pos, &count, &kbuf, &ubuf, &fx, 0, sizeof(fx));
 +	if (ret)
 +		return ret;
-+	kw_restore_fxsave(&regs->x86, &fx);
++	kw_restore_fxsave(regs->x86, &fx);
 +	return 0;
 +}
 +
 +static int xstateregs_get(struct task_struct *target,
 +			  const struct user_regset *regset, struct membuf to)
 +{
-+	const struct kw_x64_regs *r = &task_pt_regs(target)->x86;
++	const struct kw_x64_regs *r = task_pt_regs(target)->x86;
 +	struct user_fpregs_struct fx;
 +	u64 hdr[8] = { r->xcr0, 0 };
 +	u8 ymmh[256];
 +	int i;
 +
 +	kw_save_fxsave(r, &fx);
++	/* As x86: XCR0 in the software-reserved bytes (gdb reads it). */
++	memcpy((u8 *)&fx + 464, &r->xcr0, sizeof(r->xcr0));
 +	membuf_write(&to, &fx, sizeof(fx));
 +	membuf_write(&to, hdr, sizeof(hdr));
 +	for (i = 0; i < 16; i++)
@@ -3686,7 +4095,7 @@ new file mode 100644
 +			  unsigned int count, const void *kbuf,
 +			  const void __user *ubuf)
 +{
-+	struct kw_x64_regs *r = &task_pt_regs(target)->x86;
++	struct kw_x64_regs *r = task_pt_regs(target)->x86;
 +	struct {
 +		struct user_fpregs_struct fx;
 +		u64 hdr[8];
@@ -3745,23 +4154,23 @@ new file mode 100644
 +static void kw_regs_to_user32(const struct pt_regs *regs,
 +			      struct user_regs_struct32 *ur)
 +{
-+	ur->bx = regs->x86.gpr[X64_RBX];
-+	ur->cx = regs->x86.gpr[X64_RCX];
-+	ur->dx = regs->x86.gpr[X64_RDX];
-+	ur->si = regs->x86.gpr[X64_RSI];
-+	ur->di = regs->x86.gpr[X64_RDI];
-+	ur->bp = regs->x86.gpr[X64_RBP];
-+	ur->ax = regs->x86.gpr[X64_RAX];
-+	ur->ds = regs->x86.ds;
-+	ur->es = regs->x86.es;
-+	ur->fs = regs->x86.fs;
-+	ur->gs = regs->x86.gs;
++	ur->bx = regs->x86->gpr[X64_RBX];
++	ur->cx = regs->x86->gpr[X64_RCX];
++	ur->dx = regs->x86->gpr[X64_RDX];
++	ur->si = regs->x86->gpr[X64_RSI];
++	ur->di = regs->x86->gpr[X64_RDI];
++	ur->bp = regs->x86->gpr[X64_RBP];
++	ur->ax = regs->x86->gpr[X64_RAX];
++	ur->ds = regs->x86->ds;
++	ur->es = regs->x86->es;
++	ur->fs = regs->x86->fs;
++	ur->gs = regs->x86->gs;
 +	ur->orig_ax = regs->orig_ax;
-+	ur->ip = regs->x86.rip;
-+	ur->cs = regs->x86.cs;
-+	ur->flags = regs->x86.rflags;
-+	ur->sp = regs->x86.gpr[X64_RSP];
-+	ur->ss = regs->x86.ss;
++	ur->ip = regs->x86->rip;
++	ur->cs = regs->x86->cs;
++	ur->flags = regs->x86->rflags;
++	ur->sp = regs->x86->gpr[X64_RSP];
++	ur->ss = regs->x86->ss;
 +}
 +
 +static int gpr32_get(struct task_struct *target,
@@ -3780,6 +4189,7 @@ new file mode 100644
 +{
 +	struct pt_regs *regs = task_pt_regs(target);
 +	struct user_regs_struct32 ur;
++	u16 sel[6];
 +	int ret;
 +
 +	kw_regs_to_user32(regs, &ur);
@@ -3787,34 +4197,35 @@ new file mode 100644
 +				 sizeof(ur));
 +	if (ret)
 +		return ret;
-+	regs->x86.gpr[X64_RBX] = ur.bx;
-+	regs->x86.gpr[X64_RCX] = ur.cx;
-+	regs->x86.gpr[X64_RDX] = ur.dx;
-+	regs->x86.gpr[X64_RSI] = ur.si;
-+	regs->x86.gpr[X64_RDI] = ur.di;
-+	regs->x86.gpr[X64_RBP] = ur.bp;
-+	regs->x86.gpr[X64_RAX] = ur.ax;
++	/* CS as given: a 64-bit tracee of a 32-bit tracer keeps its 0x33. */
++	sel[0] = ur.es ? (ur.es | 3) : 0;
++	sel[1] = ur.cs;
++	sel[2] = ur.ss;
++	sel[3] = ur.ds ? (ur.ds | 3) : 0;
++	sel[4] = ur.fs ? (ur.fs | 3) : 0;
++	sel[5] = ur.gs ? (ur.gs | 3) : 0;
++	if (kw_set_selectors(regs->x86, sel))
++		return -EINVAL;
++	regs->x86->gpr[X64_RBX] = ur.bx;
++	regs->x86->gpr[X64_RCX] = ur.cx;
++	regs->x86->gpr[X64_RDX] = ur.dx;
++	regs->x86->gpr[X64_RSI] = ur.si;
++	regs->x86->gpr[X64_RDI] = ur.di;
++	regs->x86->gpr[X64_RBP] = ur.bp;
++	regs->x86->gpr[X64_RAX] = ur.ax;
 +	regs->orig_ax = ur.orig_ax;
 +	regs->syscallno = (int)ur.orig_ax;
-+	regs->x86.rip = ur.ip;
-+	regs->x86.rflags = (regs->x86.rflags & ~X86_FIX_EFLAGS) |
++	regs->x86->rip = ur.ip;
++	regs->x86->rflags = (regs->x86->rflags & ~X86_FIX_EFLAGS) |
 +			   (ur.flags & X86_FIX_EFLAGS);
-+	regs->x86.gpr[X64_RSP] = ur.sp;
-+	regs->x86.cs = __USER32_CS;
-+	regs->x86.ss = __USER_DS;
-+	regs->x86.ds = ur.ds ? (ur.ds | 3) : 0;
-+	regs->x86.es = ur.es ? (ur.es | 3) : 0;
-+	regs->x86.fs = ur.fs ? (ur.fs | 3) : 0;
-+	regs->x86.gs = ur.gs ? (ur.gs | 3) : 0;
-+	if (kw_reload_segment_caches(&regs->x86, 0x3f))
-+		return -EINVAL;
++	regs->x86->gpr[X64_RSP] = ur.sp;
 +	return 0;
 +}
 +
 +static int fpr32_get(struct task_struct *target,
 +		     const struct user_regset *regset, struct membuf to)
 +{
-+	const struct kw_x64_regs *r = &task_pt_regs(target)->x86;
++	const struct kw_x64_regs *r = task_pt_regs(target)->x86;
 +	struct user_i387_ia32_struct fp = {};
 +	int i, top = (r->fpu_sw >> 11) & 7;
 +	fp.cwd = r->fpu_cw | 0xffff0000U;
@@ -3837,7 +4248,7 @@ new file mode 100644
 +		     unsigned int count, const void *kbuf,
 +		     const void __user *ubuf)
 +{
-+	struct kw_x64_regs *r = &task_pt_regs(target)->x86;
++	struct kw_x64_regs *r = task_pt_regs(target)->x86;
 +	struct user_i387_ia32_struct fp;
 +	int ret, i, top;
 +
@@ -3866,7 +4277,7 @@ new file mode 100644
 +{
 +	struct user32_fxsr_struct fx;
 +
-+	kw_save_fxsave32(&task_pt_regs(target)->x86, &fx);
++	kw_save_fxsave32(task_pt_regs(target)->x86, &fx);
 +	return membuf_write(&to, &fx, sizeof(fx));
 +}
 +
@@ -3875,7 +4286,7 @@ new file mode 100644
 +		    unsigned int count, const void *kbuf,
 +		    const void __user *ubuf)
 +{
-+	struct kw_x64_regs *r = &task_pt_regs(target)->x86;
++	struct kw_x64_regs *r = task_pt_regs(target)->x86;
 +	struct user32_fxsr_struct fx;
 +	int ret;
 +
@@ -3914,7 +4325,7 @@ new file mode 100644
 +{
 +	struct kw_xsave32 x;
 +
-+	save_xsave32(&task_pt_regs(target)->x86, &x);
++	save_xsave32(task_pt_regs(target)->x86, &x);
 +	return membuf_write(&to, &x, sizeof(x));
 +}
 +
@@ -3923,7 +4334,7 @@ new file mode 100644
 +		       unsigned int count, const void *kbuf,
 +		       const void __user *ubuf)
 +{
-+	struct kw_x64_regs *r = &task_pt_regs(target)->x86;
++	struct kw_x64_regs *r = task_pt_regs(target)->x86;
 +	struct kw_xsave32 x;
 +	int ret, i;
 +
@@ -3967,7 +4378,7 @@ new file mode 100644
 +
 +	for (i = 0; i < ARRAY_SIZE(desc); i++)
 +		kw_fill_user_desc(&desc[i], GDT_ENTRY_TLS_MIN + i,
-+				  &task_pt_regs(target)->x86);
++				  task_pt_regs(target)->x86);
 +	return membuf_write(&to, desc, sizeof(desc));
 +}
 +
@@ -3981,7 +4392,7 @@ new file mode 100644
 +
 +	for (i = 0; i < ARRAY_SIZE(desc); i++)
 +		kw_fill_user_desc(&desc[i], GDT_ENTRY_TLS_MIN + i,
-+				  &task_pt_regs(target)->x86);
++				  task_pt_regs(target)->x86);
 +	ret = user_regset_copyin(&pos, &count, &kbuf, &ubuf, desc, 0, sizeof(desc));
 +	if (ret)
 +		return ret;
@@ -4063,7 +4474,7 @@ new file mode 100644
 +		if (addr < GDT_ENTRY_TLS_MIN || addr > GDT_ENTRY_TLS_MAX)
 +			return -EIO;
 +		if (request == 25) {
-+			kw_fill_user_desc(&desc, addr, &task_pt_regs(child)->x86);
++			kw_fill_user_desc(&desc, addr, task_pt_regs(child)->x86);
 +			return copy_to_user(buf, &desc, sizeof(desc)) ? -EFAULT : 0;
 +		}
 +		if (copy_from_user(&desc, buf, sizeof(desc)))
@@ -4074,15 +4485,39 @@ new file mode 100644
 +	}
 +	case PTRACE_PEEKUSR:
 +	case PTRACE_POKEUSR: {
++		/*
++		 * struct user: the registers, then (u_debugreg[8]) the debug
++		 * registers at 848 (x86-64) or 252 (i386), its end at 912 or
++		 * 284. There are no hardware breakpoints: the debug registers
++		 * read 0 and take writes that set none, the rest reads 0.
++		 */
 +		unsigned int word = compat ? 4 : 8;
++		unsigned long dr0 = compat ? 252 : 848;
 +		u64 value = data;
 +
-+		if (addr % word || addr >= view->regsets[0].n * view->regsets[0].size)
++		if (addr % word || addr >= dr0 + 8 * word)
 +			return -EIO;
-+		if (request == PTRACE_POKEUSR)
-+			return view->regsets[0].set(child, &view->regsets[0],
-+				addr, word, &value, NULL);
-+		return copy_regset_to_user(child, view, 0, addr, word, buf);
++		if (addr < view->regsets[0].n * view->regsets[0].size) {
++			if (request == PTRACE_POKEUSR)
++				return view->regsets[0].set(child, &view->regsets[0],
++					addr, word, &value, NULL);
++			return copy_regset_to_user(child, view, 0, addr, word, buf);
++		}
++		if (request == PTRACE_PEEKUSR)
++			return compat ? put_user(0U, (u32 __user *)buf) :
++				put_user(0UL, (unsigned long __user *)buf);
++		if (addr < dr0)
++			return -EIO;
++		switch ((addr - dr0) / word) {
++		case 0 ... 3:	/* DR0-DR3: no address */
++			return value ? -EIO : 0;
++		case 6:		/* DR6: status */
++			return 0;
++		case 7:		/* DR7: no L0-G3 enables */
++			return value & 0xff ? -EIO : 0;
++		default:
++			return -EIO;
++		}
 +	}
 +	default:
 +		return compat ? compat_ptrace_request(child, request, addr, data) :
@@ -4092,6 +4527,7 @@ new file mode 100644
 +		copy_regset_to_user(child, view, set, 0, size, buf);
 +}
 +
++static_assert(sizeof(struct x86_user_regs_struct) == X86_64_PR_REG_SIZE);
 +static_assert(sizeof(struct user_regs_struct32) == 68);
 +static_assert(sizeof(struct user_i387_ia32_struct) == 108);
 +static_assert(sizeof(struct kw_xsave32) == 832);
@@ -4099,7 +4535,7 @@ diff --git a/arch/wasm/kernel/x86_signal.c b/arch/wasm/kernel/x86_signal.c
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/kernel/x86_signal.c
-@@ -0,0 +1,698 @@
+@@ -0,0 +1,734 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * x86 tasks (CONFIG_WASM_X86): x86-64's rt signal frame (siginfo,
@@ -4233,7 +4669,7 @@ new file mode 100644
 +	unsigned long sp;
 +	int err = 0;
 +
-+	sp = sigsp(regs->x86.gpr[X64_RSP], ksig) - 128;
++	sp = sigsp(regs->x86->gpr[X64_RSP], ksig) - 128;
 +	sp = round_down(sp - sizeof(struct kw_xstate_64), 64);
 +	fp = (void __user *)sp;
 +	sp = round_down(sp - sizeof(struct x86_rt_sigframe), 16) - 8;
@@ -4242,32 +4678,32 @@ new file mode 100644
 +	if (!access_ok(frame, sizeof(*frame)) || !access_ok(fp, sizeof(struct kw_xstate_64)))
 +		return -EFAULT;
 +
-+	if (save_xstate_to_user(fp, &regs->x86))
++	if (save_xstate_to_user(fp, regs->x86))
 +		return -EFAULT;
 +
 +	memset(&sc, 0, sizeof(sc));
-+	sc.r8 = regs->x86.gpr[X64_R8];
-+	sc.r9 = regs->x86.gpr[X64_R9];
-+	sc.r10 = regs->x86.gpr[X64_R10];
-+	sc.r11 = regs->x86.gpr[X64_R11];
-+	sc.r12 = regs->x86.gpr[X64_R12];
-+	sc.r13 = regs->x86.gpr[X64_R13];
-+	sc.r14 = regs->x86.gpr[X64_R14];
-+	sc.r15 = regs->x86.gpr[X64_R15];
-+	sc.di = regs->x86.gpr[X64_RDI];
-+	sc.si = regs->x86.gpr[X64_RSI];
-+	sc.bp = regs->x86.gpr[X64_RBP];
-+	sc.bx = regs->x86.gpr[X64_RBX];
-+	sc.dx = regs->x86.gpr[X64_RDX];
-+	sc.ax = regs->x86.gpr[X64_RAX];
-+	sc.cx = regs->x86.gpr[X64_RCX];
-+	sc.sp = regs->x86.gpr[X64_RSP];
-+	sc.ip = regs->x86.rip;
-+	sc.flags = regs->x86.rflags;
-+	sc.cs = regs->x86.cs;
-+	sc.gs = regs->x86.gs;
-+	sc.fs = regs->x86.fs;
-+	sc.ss = regs->x86.ss;
++	sc.r8 = regs->x86->gpr[X64_R8];
++	sc.r9 = regs->x86->gpr[X64_R9];
++	sc.r10 = regs->x86->gpr[X64_R10];
++	sc.r11 = regs->x86->gpr[X64_R11];
++	sc.r12 = regs->x86->gpr[X64_R12];
++	sc.r13 = regs->x86->gpr[X64_R13];
++	sc.r14 = regs->x86->gpr[X64_R14];
++	sc.r15 = regs->x86->gpr[X64_R15];
++	sc.di = regs->x86->gpr[X64_RDI];
++	sc.si = regs->x86->gpr[X64_RSI];
++	sc.bp = regs->x86->gpr[X64_RBP];
++	sc.bx = regs->x86->gpr[X64_RBX];
++	sc.dx = regs->x86->gpr[X64_RDX];
++	sc.ax = regs->x86->gpr[X64_RAX];
++	sc.cx = regs->x86->gpr[X64_RCX];
++	sc.sp = regs->x86->gpr[X64_RSP];
++	sc.ip = regs->x86->rip;
++	sc.flags = regs->x86->rflags;
++	sc.cs = regs->x86->cs;
++	sc.gs = regs->x86->gs;
++	sc.fs = regs->x86->fs;
++	sc.ss = regs->x86->ss;
 +	sc.trapno = current->thread.trap_nr;
 +	sc.err = current->thread.error_code;
 +	sc.cr2 = regs->badaddr;
@@ -4277,12 +4713,17 @@ new file mode 100644
 +	err |= __put_user(UC_FP_XSTATE | UC_SIGCONTEXT_SS | UC_STRICT_RESTORE_SS,
 +			  &frame->uc.uc_flags);
 +	err |= __put_user(NULL, &frame->uc.uc_link);
-+	err |= __save_altstack(&frame->uc.uc_stack, regs->x86.gpr[X64_RSP]);
++	err |= __save_altstack(&frame->uc.uc_stack, regs->x86->gpr[X64_RSP]);
 +	err |= __copy_to_user(&frame->uc.uc_mcontext, &sc, sizeof(sc));
 +	err |= __copy_to_user(&frame->uc.uc_sigmask, set, sizeof(*set));
-+	/* The caller's restorer, else the vDSO's trampoline (mm/sigpage.c). */
++	/*
++	 * The caller's restorer, else the vDSO's trampoline (mm/sigpage.c);
++	 * an i386 task's vDSO has none for this frame.
++	 */
 +	if (ksig->ka.sa.sa_flags & SA_RESTORER)
 +		err |= __put_user((char __user *)ksig->ka.sa.sa_restorer, &frame->pretcode);
++	else if (test_thread_flag(TIF_IA32))
++		return -EFAULT;
 +	else
 +		err |= __put_user((char __user *)current->mm->context.sigpage, &frame->pretcode);
 +	if (ksig->ka.sa.sa_flags & SA_SIGINFO)
@@ -4290,18 +4731,18 @@ new file mode 100644
 +	if (err)
 +		return -EFAULT;
 +
-+	regs->x86.gpr[X64_RDI] = ksig->sig;
-+	regs->x86.gpr[X64_RAX] = 0;
-+	regs->x86.gpr[X64_RSI] = (unsigned long)&frame->info;
-+	regs->x86.gpr[X64_RDX] = (unsigned long)&frame->uc;
-+	regs->x86.rip = (unsigned long)ksig->ka.sa.sa_handler;
-+	regs->x86.gpr[X64_RSP] = (unsigned long)frame;
-+	clear_signal_xstate(&regs->x86);
-+	regs->x86.rflags &= ~(X86_EFLAGS_DF | X86_EFLAGS_TF);
-+	regs->x86.cs = __USER_CS;
-+	regs->x86.ss = __USER_DS;
-+	regs->x86.is_compat = 0;
-+	kw_reload_segment_caches(&regs->x86, 0x06);
++	regs->x86->gpr[X64_RDI] = ksig->sig;
++	regs->x86->gpr[X64_RAX] = 0;
++	regs->x86->gpr[X64_RSI] = (unsigned long)&frame->info;
++	regs->x86->gpr[X64_RDX] = (unsigned long)&frame->uc;
++	regs->x86->rip = (unsigned long)ksig->ka.sa.sa_handler;
++	regs->x86->gpr[X64_RSP] = (unsigned long)frame;
++	clear_signal_xstate(regs->x86);
++	regs->x86->rflags &= ~(X86_EFLAGS_DF | X86_EFLAGS_TF);
++	regs->x86->cs = __USER_CS;
++	regs->x86->ss = __USER_DS;
++	regs->x86->is_compat = 0;
++	kw_reload_segment_caches(regs->x86, 0x06);
 +	return 0;
 +}
 +
@@ -4310,13 +4751,15 @@ new file mode 100644
 +	struct pt_regs *regs = current_pt_regs();
 +	struct x86_rt_sigframe __user *frame;
 +	struct sigcontext_64 sc;
++	unsigned long uc_flags;
 +	sigset_t set;
 +
 +	current->restart_block.fn = do_no_restart_syscall;
-+	frame = (struct x86_rt_sigframe __user *)(regs->x86.gpr[X64_RSP] - sizeof(unsigned long));
++	frame = (struct x86_rt_sigframe __user *)(regs->x86->gpr[X64_RSP] - sizeof(unsigned long));
 +	if (!access_ok(frame, sizeof(*frame)))
 +		goto badframe;
-+	if (__copy_from_user(&set, &frame->uc.uc_sigmask, sizeof(set)))
++	if (__copy_from_user(&set, &frame->uc.uc_sigmask, sizeof(set)) ||
++	    __get_user(uc_flags, &frame->uc.uc_flags))
 +		goto badframe;
 +	set_current_blocked(&set);
 +	if (restore_altstack(&frame->uc.uc_stack))
@@ -4324,32 +4767,35 @@ new file mode 100644
 +	if (__copy_from_user(&sc, &frame->uc.uc_mcontext, sizeof(sc)))
 +		goto badframe;
 +
-+	regs->x86.gpr[X64_R8] = sc.r8;
-+	regs->x86.gpr[X64_R9] = sc.r9;
-+	regs->x86.gpr[X64_R10] = sc.r10;
-+	regs->x86.gpr[X64_R11] = sc.r11;
-+	regs->x86.gpr[X64_R12] = sc.r12;
-+	regs->x86.gpr[X64_R13] = sc.r13;
-+	regs->x86.gpr[X64_R14] = sc.r14;
-+	regs->x86.gpr[X64_R15] = sc.r15;
-+	regs->x86.gpr[X64_RDI] = sc.di;
-+	regs->x86.gpr[X64_RSI] = sc.si;
-+	regs->x86.gpr[X64_RBP] = sc.bp;
-+	regs->x86.gpr[X64_RBX] = sc.bx;
-+	regs->x86.gpr[X64_RDX] = sc.dx;
-+	regs->x86.gpr[X64_RAX] = sc.ax;
-+	regs->x86.gpr[X64_RCX] = sc.cx;
-+	regs->x86.gpr[X64_RSP] = sc.sp;
-+	regs->x86.rip = sc.ip;
-+	regs->x86.rflags = (regs->x86.rflags & ~X86_FIX_EFLAGS) | (sc.flags & X86_FIX_EFLAGS);
-+	regs->x86.cs = __USER_CS;
-+	regs->x86.ss = __USER_DS;
-+	if (kw_reload_segment_caches(&regs->x86, 0x0f))
++	regs->x86->gpr[X64_R8] = sc.r8;
++	regs->x86->gpr[X64_R9] = sc.r9;
++	regs->x86->gpr[X64_R10] = sc.r10;
++	regs->x86->gpr[X64_R11] = sc.r11;
++	regs->x86->gpr[X64_R12] = sc.r12;
++	regs->x86->gpr[X64_R13] = sc.r13;
++	regs->x86->gpr[X64_R14] = sc.r14;
++	regs->x86->gpr[X64_R15] = sc.r15;
++	regs->x86->gpr[X64_RDI] = sc.di;
++	regs->x86->gpr[X64_RSI] = sc.si;
++	regs->x86->gpr[X64_RBP] = sc.bp;
++	regs->x86->gpr[X64_RBX] = sc.bx;
++	regs->x86->gpr[X64_RDX] = sc.dx;
++	regs->x86->gpr[X64_RAX] = sc.ax;
++	regs->x86->gpr[X64_RCX] = sc.cx;
++	regs->x86->gpr[X64_RSP] = sc.sp;
++	regs->x86->rip = sc.ip;
++	regs->x86->rflags = (regs->x86->rflags & ~X86_FIX_EFLAGS) | (sc.flags & X86_FIX_EFLAGS);
++	/* As x86: CS and SS from the frame (a handler may return to 32-bit code). */
++	regs->x86->cs = sc.cs | 3;
++	regs->x86->ss = sc.ss | 3;
++	if (!(uc_flags & UC_STRICT_RESTORE_SS) && regs->x86->cs == __USER_CS)
++		regs->x86->ss = __USER_DS;
++	if (kw_reload_segment_caches(regs->x86, 0x0f))
 +		goto badframe;
-+	if (sc.fpstate && restore_xstate_from_user(&regs->x86, (const void __user *)sc.fpstate))
++	if (sc.fpstate && restore_xstate_from_user(regs->x86, (const void __user *)sc.fpstate))
 +		goto badframe;
 +	regs->cause = PT_CAUSE_NONE;
-+	return regs->x86.gpr[X64_RAX];
++	return regs->x86->gpr[X64_RAX];
 +
 +badframe:
 +	force_sig(SIGSEGV);
@@ -4492,23 +4938,23 @@ new file mode 100644
 +		     void __user *fp, u32 oldmask)
 +{
 +	memset(sc, 0, sizeof(*sc));
-+	sc->gs = regs->x86.gs;
-+	sc->fs = regs->x86.fs;
-+	sc->es = regs->x86.es;
-+	sc->ds = regs->x86.ds;
-+	sc->di = regs->x86.gpr[X64_RDI];
-+	sc->si = regs->x86.gpr[X64_RSI];
-+	sc->bp = regs->x86.gpr[X64_RBP];
-+	sc->sp = regs->x86.gpr[X64_RSP];
-+	sc->bx = regs->x86.gpr[X64_RBX];
-+	sc->dx = regs->x86.gpr[X64_RDX];
-+	sc->cx = regs->x86.gpr[X64_RCX];
-+	sc->ax = regs->x86.gpr[X64_RAX];
-+	sc->ip = regs->x86.rip;
-+	sc->cs = regs->x86.cs;
-+	sc->flags = regs->x86.rflags;
-+	sc->sp_at_signal = regs->x86.gpr[X64_RSP];
-+	sc->ss = regs->x86.ss;
++	sc->gs = regs->x86->gs;
++	sc->fs = regs->x86->fs;
++	sc->es = regs->x86->es;
++	sc->ds = regs->x86->ds;
++	sc->di = regs->x86->gpr[X64_RDI];
++	sc->si = regs->x86->gpr[X64_RSI];
++	sc->bp = regs->x86->gpr[X64_RBP];
++	sc->sp = regs->x86->gpr[X64_RSP];
++	sc->bx = regs->x86->gpr[X64_RBX];
++	sc->dx = regs->x86->gpr[X64_RDX];
++	sc->cx = regs->x86->gpr[X64_RCX];
++	sc->ax = regs->x86->gpr[X64_RAX];
++	sc->ip = regs->x86->rip;
++	sc->cs = regs->x86->cs;
++	sc->flags = regs->x86->rflags;
++	sc->sp_at_signal = regs->x86->gpr[X64_RSP];
++	sc->ss = regs->x86->ss;
 +	sc->fpstate = (u32)(unsigned long)fp;
 +	sc->oldmask = oldmask;
 +	sc->cr2 = regs->badaddr;
@@ -4519,27 +4965,27 @@ new file mode 100644
 +
 +static int restore_sc32(struct pt_regs *regs, const struct sigcontext_32 *sc)
 +{
-+	regs->x86.gpr[X64_RBX] = sc->bx;
-+	regs->x86.gpr[X64_RCX] = sc->cx;
-+	regs->x86.gpr[X64_RDX] = sc->dx;
-+	regs->x86.gpr[X64_RSI] = sc->si;
-+	regs->x86.gpr[X64_RDI] = sc->di;
-+	regs->x86.gpr[X64_RBP] = sc->bp;
-+	regs->x86.gpr[X64_RAX] = sc->ax;
-+	regs->x86.gpr[X64_RSP] = sc->sp;
-+	regs->x86.rip = sc->ip;
-+	regs->x86.cs = __USER32_CS;
-+	regs->x86.ss = __USER_DS;
-+	regs->x86.rflags = (regs->x86.rflags & ~X86_FIX_EFLAGS) |
++	regs->x86->gpr[X64_RBX] = sc->bx;
++	regs->x86->gpr[X64_RCX] = sc->cx;
++	regs->x86->gpr[X64_RDX] = sc->dx;
++	regs->x86->gpr[X64_RSI] = sc->si;
++	regs->x86->gpr[X64_RDI] = sc->di;
++	regs->x86->gpr[X64_RBP] = sc->bp;
++	regs->x86->gpr[X64_RAX] = sc->ax;
++	regs->x86->gpr[X64_RSP] = sc->sp;
++	regs->x86->rip = sc->ip;
++	regs->x86->cs = sc->cs | 3;
++	regs->x86->ss = sc->ss | 3;
++	regs->x86->rflags = (regs->x86->rflags & ~X86_FIX_EFLAGS) |
 +			   (sc->flags & X86_FIX_EFLAGS);
-+	regs->x86.ds = sc->ds <= 3 ? sc->ds : (sc->ds | 3);
-+	regs->x86.es = sc->es <= 3 ? sc->es : (sc->es | 3);
-+	regs->x86.fs = sc->fs <= 3 ? sc->fs : (sc->fs | 3);
-+	regs->x86.gs = sc->gs <= 3 ? sc->gs : (sc->gs | 3);
-+	if (kw_reload_segment_caches(&regs->x86, 0x3f))
++	regs->x86->ds = sc->ds <= 3 ? sc->ds : (sc->ds | 3);
++	regs->x86->es = sc->es <= 3 ? sc->es : (sc->es | 3);
++	regs->x86->fs = sc->fs <= 3 ? sc->fs : (sc->fs | 3);
++	regs->x86->gs = sc->gs <= 3 ? sc->gs : (sc->gs | 3);
++	if (kw_reload_segment_caches(regs->x86, 0x3f))
 +		return -EINVAL;
 +	if (sc->fpstate)
-+		return ia32_restore_xstate_from_user(&regs->x86,
++		return ia32_restore_xstate_from_user(regs->x86,
 +						     compat_ptr(sc->fpstate));
 +	return 0;
 +}
@@ -4555,7 +5001,7 @@ new file mode 100644
 +	const u8 code[8] = { 0x58, 0xb8, 119, 0, 0, 0, 0xcd, 0x80 };
 +	int err = 0;
 +
-+	sp = sigsp(regs->x86.gpr[X64_RSP] & 0xffffffffUL, ksig);
++	sp = sigsp(regs->x86->gpr[X64_RSP] & 0xffffffffUL, ksig);
 +	sp = round_down(sp - sizeof(struct kw_xstate_32), 64);
 +	fp = (void __user *)sp;
 +	sp = ((sp - sizeof(*frame)) & ~15UL) - 4;
@@ -4564,15 +5010,19 @@ new file mode 100644
 +	if (!access_ok(frame, sizeof(*frame)) ||
 +	    !access_ok(fp, sizeof(struct kw_xstate_32)))
 +		return -EFAULT;
-+	if (ia32_save_xstate_to_user(fp, &regs->x86))
++	if (ia32_save_xstate_to_user(fp, regs->x86))
 +		return -EFAULT;
 +
 +	sig32[0] = (u32)set->sig[0];
 +	sig32[1] = (u32)(set->sig[0] >> 32);
 +	fill_sc32(&sc, regs, fp, sig32[0]);
-+	restorer = (ksig->ka.sa.sa_flags & SA_RESTORER) ?
-+			   ptr_to_compat(ksig->ka.sa.sa_restorer) :
-+			   (u32)current->mm->context.sigpage;
++	/* The caller's restorer, the vDSO's, or (x86-64's vDSO) retcode. */
++	if (ksig->ka.sa.sa_flags & SA_RESTORER)
++		restorer = ptr_to_compat(ksig->ka.sa.sa_restorer);
++	else if (test_thread_flag(TIF_IA32))
++		restorer = (u32)current->mm->context.sigpage;
++	else
++		restorer = ptr_to_compat(frame->retcode);
 +
 +	err |= __put_user(restorer, &frame->pretcode);
 +	err |= __put_user(ksig->sig, &frame->sig);
@@ -4582,19 +5032,19 @@ new file mode 100644
 +	if (err)
 +		return -EFAULT;
 +
-+	regs->x86.gpr[X64_RSP] = (u32)(unsigned long)frame;
-+	regs->x86.rip = (u32)(unsigned long)ksig->ka.sa.sa_handler;
-+	regs->x86.gpr[X64_RAX] = ksig->sig;
-+	regs->x86.gpr[X64_RDX] = 0;
-+	regs->x86.gpr[X64_RCX] = 0;
-+	regs->x86.rflags &= ~(X86_EFLAGS_DF | X86_EFLAGS_TF);
-+	regs->x86.ds = __USER_DS;
-+	regs->x86.es = __USER_DS;
-+	regs->x86.cs = __USER32_CS;
-+	regs->x86.ss = __USER_DS;
-+	regs->x86.is_compat = 1;
-+	clear_signal_xstate(&regs->x86);
-+	if (kw_reload_segment_caches(&regs->x86, 0x0f))
++	regs->x86->gpr[X64_RSP] = (u32)(unsigned long)frame;
++	regs->x86->rip = (u32)(unsigned long)ksig->ka.sa.sa_handler;
++	regs->x86->gpr[X64_RAX] = ksig->sig;
++	regs->x86->gpr[X64_RDX] = 0;
++	regs->x86->gpr[X64_RCX] = 0;
++	regs->x86->rflags &= ~(X86_EFLAGS_DF | X86_EFLAGS_TF);
++	regs->x86->ds = __USER_DS;
++	regs->x86->es = __USER_DS;
++	regs->x86->cs = __USER32_CS;
++	regs->x86->ss = __USER_DS;
++	regs->x86->is_compat = 1;
++	clear_signal_xstate(regs->x86);
++	if (kw_reload_segment_caches(regs->x86, 0x0f))
 +		return -EINVAL;
 +	return 0;
 +}
@@ -4610,7 +5060,7 @@ new file mode 100644
 +	const u8 code[8] = { 0xb8, 173, 0, 0, 0, 0xcd, 0x80, 0 };
 +	int err = 0;
 +
-+	sp = sigsp(regs->x86.gpr[X64_RSP] & 0xffffffffUL, ksig);
++	sp = sigsp(regs->x86->gpr[X64_RSP] & 0xffffffffUL, ksig);
 +	sp = round_down(sp - sizeof(struct kw_xstate_32), 64);
 +	fp = (void __user *)sp;
 +	sp = ((sp - sizeof(*frame)) & ~15UL) - 4;
@@ -4619,15 +5069,18 @@ new file mode 100644
 +	if (!access_ok(frame, sizeof(*frame)) ||
 +	    !access_ok(fp, sizeof(struct kw_xstate_32)))
 +		return -EFAULT;
-+	if (ia32_save_xstate_to_user(fp, &regs->x86))
++	if (ia32_save_xstate_to_user(fp, regs->x86))
 +		return -EFAULT;
 +
 +	sig32[0] = (u32)set->sig[0];
 +	sig32[1] = (u32)(set->sig[0] >> 32);
 +	fill_sc32(&sc, regs, fp, sig32[0]);
-+	restorer = (ksig->ka.sa.sa_flags & SA_RESTORER) ?
-+			   ptr_to_compat(ksig->ka.sa.sa_restorer) :
-+			   (u32)(current->mm->context.sigpage + 8);
++	if (ksig->ka.sa.sa_flags & SA_RESTORER)
++		restorer = ptr_to_compat(ksig->ka.sa.sa_restorer);
++	else if (test_thread_flag(TIF_IA32))
++		restorer = (u32)(current->mm->context.sigpage + 8);
++	else
++		restorer = ptr_to_compat(frame->retcode);
 +
 +	err |= __put_user(restorer, &frame->pretcode);
 +	err |= __put_user(ksig->sig, &frame->sig);
@@ -4636,7 +5089,7 @@ new file mode 100644
 +	err |= __put_user(UC_FP_XSTATE, &frame->uc.uc_flags);
 +	err |= __put_user(0, &frame->uc.uc_link);
 +	err |= __compat_save_altstack(&frame->uc.uc_stack,
-+				      regs->x86.gpr[X64_RSP]);
++				      regs->x86->gpr[X64_RSP]);
 +	err |= __copy_to_user(&frame->uc.uc_mcontext, &sc, sizeof(sc));
 +	err |= __copy_to_user(&frame->uc.uc_sigmask, sig32, sizeof(sig32));
 +	err |= __copy_to_user(frame->retcode, code, sizeof(code));
@@ -4644,19 +5097,19 @@ new file mode 100644
 +	if (err)
 +		return -EFAULT;
 +
-+	regs->x86.gpr[X64_RSP] = (u32)(unsigned long)frame;
-+	regs->x86.rip = (u32)(unsigned long)ksig->ka.sa.sa_handler;
-+	regs->x86.gpr[X64_RAX] = ksig->sig;
-+	regs->x86.gpr[X64_RDX] = ptr_to_compat(&frame->info);
-+	regs->x86.gpr[X64_RCX] = ptr_to_compat(&frame->uc);
-+	regs->x86.rflags &= ~(X86_EFLAGS_DF | X86_EFLAGS_TF);
-+	regs->x86.ds = __USER_DS;
-+	regs->x86.es = __USER_DS;
-+	regs->x86.cs = __USER32_CS;
-+	regs->x86.ss = __USER_DS;
-+	regs->x86.is_compat = 1;
-+	clear_signal_xstate(&regs->x86);
-+	if (kw_reload_segment_caches(&regs->x86, 0x0f))
++	regs->x86->gpr[X64_RSP] = (u32)(unsigned long)frame;
++	regs->x86->rip = (u32)(unsigned long)ksig->ka.sa.sa_handler;
++	regs->x86->gpr[X64_RAX] = ksig->sig;
++	regs->x86->gpr[X64_RDX] = ptr_to_compat(&frame->info);
++	regs->x86->gpr[X64_RCX] = ptr_to_compat(&frame->uc);
++	regs->x86->rflags &= ~(X86_EFLAGS_DF | X86_EFLAGS_TF);
++	regs->x86->ds = __USER_DS;
++	regs->x86->es = __USER_DS;
++	regs->x86->cs = __USER32_CS;
++	regs->x86->ss = __USER_DS;
++	regs->x86->is_compat = 1;
++	clear_signal_xstate(regs->x86);
++	if (kw_reload_segment_caches(regs->x86, 0x0f))
 +		return -EINVAL;
 +	return 0;
 +}
@@ -4671,7 +5124,7 @@ new file mode 100644
 +
 +	current->restart_block.fn = do_no_restart_syscall;
 +	frame = (struct sigframe_ia32 __user
-+			 *)(unsigned long)((u32)regs->x86.gpr[X64_RSP] - 8U);
++			 *)(unsigned long)((u32)regs->x86->gpr[X64_RSP] - 8U);
 +	if (!access_ok(frame, sizeof(*frame)))
 +		goto badframe;
 +	if (__copy_from_user(&sc, &frame->sc, sizeof(sc)) ||
@@ -4683,7 +5136,7 @@ new file mode 100644
 +	if (restore_sc32(regs, &sc))
 +		goto badframe;
 +	regs->cause = PT_CAUSE_NONE;
-+	return (u32)regs->x86.gpr[X64_RAX];
++	return (u32)regs->x86->gpr[X64_RAX];
 +
 +badframe:
 +	force_sig(SIGSEGV);
@@ -4700,7 +5153,7 @@ new file mode 100644
 +
 +	current->restart_block.fn = do_no_restart_syscall;
 +	frame = (struct rt_sigframe_ia32 __user
-+			 *)(unsigned long)((u32)regs->x86.gpr[X64_RSP] - 4U);
++			 *)(unsigned long)((u32)regs->x86->gpr[X64_RSP] - 4U);
 +	if (!access_ok(frame, sizeof(*frame)))
 +		goto badframe;
 +	if (__copy_from_user(sig32, &frame->uc.uc_sigmask, sizeof(sig32)))
@@ -4715,20 +5168,33 @@ new file mode 100644
 +	if (restore_sc32(regs, &sc))
 +		goto badframe;
 +	regs->cause = PT_CAUSE_NONE;
-+	return (u32)regs->x86.gpr[X64_RAX];
++	return (u32)regs->x86->gpr[X64_RAX];
 +
 +badframe:
 +	force_sig(SIGSEGV);
 +	return 0;
 +}
 +
++#ifdef CONFIG_COMPAT
++/* As x86: a handler set by an i386 syscall gets i386's frames. */
++void sigaction_compat_abi(struct k_sigaction *act, struct k_sigaction *oact)
++{
++	if (act && in_compat_syscall())
++		act->sa.sa_flags |= SA_IA32_ABI;
++}
++#endif
++
++/*
++ * The frame is the handler's ABI's (SA_IA32_ABI), whatever mode the CPU is
++ * in: it loads the handler's code segment.
++ */
 +static void x86_handle_signal(struct ksignal *ksig, struct pt_regs *regs)
 +{
 +	sigset_t *oldset = sigmask_to_save();
 +	int ret;
 +
 +	rseq_signal_deliver(ksig, regs);
-+	if (regs->x86.is_compat)
++	if (IS_ENABLED(CONFIG_COMPAT) && (ksig->ka.sa.sa_flags & SA_IA32_ABI))
 +		ret = (ksig->ka.sa.sa_flags & SA_SIGINFO) ?
 +			ia32_setup_rt_frame(ksig, oldset, regs) : ia32_setup_frame(ksig, oldset, regs);
 +	else
@@ -4746,9 +5212,9 @@ new file mode 100644
 +	bool has_signal;
 +
 +	if (syscall) {
-+		continue_addr = regs->x86.rip;
++		continue_addr = regs->x86->rip;
 +		restart_addr = continue_addr - 2;
-+		retval = regs->syscall_compat ? (s32)regs->x86.gpr[X64_RAX] : (long)regs->x86.gpr[X64_RAX];
++		retval = regs->syscall_compat ? (s32)regs->x86->gpr[X64_RAX] : (long)regs->x86->gpr[X64_RAX];
 +
 +		regs->cause = PT_CAUSE_NONE;
 +		switch (retval) {
@@ -4756,8 +5222,8 @@ new file mode 100644
 +		case -ERESTARTSYS:
 +		case -ERESTARTNOINTR:
 +		case -ERESTART_RESTARTBLOCK:
-+			regs->x86.gpr[X64_RAX] = regs->orig_ax;
-+			regs->x86.rip = restart_addr;
++			regs->x86->gpr[X64_RAX] = regs->orig_ax;
++			regs->x86->rip = restart_addr;
 +			break;
 +		}
 +	}
@@ -4768,8 +5234,8 @@ new file mode 100644
 +	     retval == -ERESTART_RESTARTBLOCK ||
 +	     (retval == -ERESTARTSYS &&
 +	      !(ksig.ka.sa.sa_flags & SA_RESTART)))) {
-+		regs->x86.gpr[X64_RAX] = (u64)(long)(-EINTR);
-+		regs->x86.rip = continue_addr;
++		regs->x86->gpr[X64_RAX] = (u64)(long)(-EINTR);
++		regs->x86->rip = continue_addr;
 +	}
 +
 +	if (has_signal) {
@@ -4777,12 +5243,18 @@ new file mode 100644
 +		return;
 +	}
 +
-+	if (syscall && regs->x86.rip == restart_addr &&
++	if (syscall && regs->x86->rip == restart_addr &&
 +	    retval == -ERESTART_RESTARTBLOCK)
-+		regs->x86.gpr[X64_RAX] =
++		regs->x86->gpr[X64_RAX] =
 +			regs->syscall_compat ? 0 : X86_NR_restart_syscall;
 +
 +	restore_saved_sigmask();
++}
++
++unsigned long wasm_minsigstksz(void)
++{
++	/* x86's MINSIGSTKSZ, or arm64's (uapi/asm/signal.h). */
++	return test_thread_flag(TIF_X86) ? 2048 : 5120;
 +}
 +
 +static int __init x86_init_signal_minsigstksz(void)
@@ -4802,7 +5274,7 @@ diff --git a/arch/wasm/kernel/x86_sys.c b/arch/wasm/kernel/x86_sys.c
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/kernel/x86_sys.c
-@@ -0,0 +1,528 @@
+@@ -0,0 +1,665 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * x86 tasks (CONFIG_WASM_X86): their registers at exec and fork, and the
@@ -4812,12 +5284,15 @@ new file mode 100644
 + * numbers something differently:
 + *  - open flags: O_DIRECT, O_LARGEFILE, O_DIRECTORY and O_NOFOLLOW are
 + *    bits 14..17 in another order (open, openat, open_by_handle_at,
-+ *    fcntl's F_GETFL and F_SETFL; openat2 is left out);
++ *    fcntl's F_GETFL and F_SETFL here; openat2, pipe2, fanotify_init,
++ *    io_uring and fdinfo by oflags_from_user() and oflags_to_user(),
++ *    linux/fcntl.h);
 + *  - struct stat (stat, fstat, lstat, newfstatat);
 + *  - clone's argument order (arm64 is CLONE_BACKWARDS);
 + *  - epoll_ctl's struct epoll_event, packed on x86-64 (epoll_wait's are
 + *    packed by epoll_put_uevent());
 + *  - uname's machine, arch_prctl, and mmap's MAP_32BIT;
++ *  - struct semid64_ds, with padding after its times on x86-64;
 + *  - SECCOMP_MODE_STRICT's syscall numbers (asm/seccomp.h).
 + * Each wrapper adjusts the argument slots the generic wrapper reads
 + * (traps.c copied rdi, rsi, rdx, r10, r8, r9 to orig_x0 and x[1..5]) and
@@ -4838,16 +5313,58 @@ new file mode 100644
 +#include <linux/syscalls.h>
 +#include <linux/uaccess.h>
 +#include <linux/utsname.h>
++#include <linux/personality.h>
 +#include <linux/eventpoll.h>
++#include <linux/sem.h>
 +#include <asm/ptrace.h>
 +#include <asm/seccomp.h>
 +#include <asm/x86.h>
 +
 +/* ---- process setup (process.c calls these for x86 tasks) ---- */
 +
++/*
++ * An x86 task's register file (pt_regs->x86): out of pt_regs, so that
++ * arm64 tasks and the kernel-mode frames carry only arm64's. The task owns
++ * it (thread.x86_regs) from the exec that sets TIF_X86, or from a fork of a
++ * task with TIF_X86, until it is freed (arch_release_task_struct(): after
++ * the stack, so a reader holding the stack sees it).
++ */
++static struct kmem_cache *kw_x64_regs_cachep __ro_after_init;
++
++static int __init kw_x64_regs_cache_init(void)
++{
++	kw_x64_regs_cachep = KMEM_CACHE(kw_x64_regs, SLAB_PANIC | SLAB_ACCOUNT);
++	return 0;
++}
++core_initcall(kw_x64_regs_cache_init);
++
++/* SET_PERSONALITY of an x86 program, before it sets TIF_X86. */
++void kw_x86_exec_regs(void)
++{
++	struct thread_struct *t = &current->thread;
++
++	if (!t->x86_regs)
++		t->x86_regs = kmem_cache_alloc(kw_x64_regs_cachep,
++					       GFP_KERNEL | __GFP_NOFAIL);
++	current_pt_regs()->x86 = t->x86_regs;
++}
++
++/* copy_thread() of a task with TIF_X86: the child's own, zeroed. */
++struct kw_x64_regs *x86_alloc_regs(struct task_struct *p)
++{
++	p->thread.x86_regs = kmem_cache_zalloc(kw_x64_regs_cachep, GFP_KERNEL);
++	return p->thread.x86_regs;
++}
++
++void x86_free_regs(struct task_struct *p)
++{
++	if (p->thread.x86_regs)
++		kmem_cache_free(kw_x64_regs_cachep, p->thread.x86_regs);
++}
++
 +void x86_start_thread(struct pt_regs *regs, unsigned long pc, unsigned long sp)
 +{
-+	struct kw_x64_regs *r = &regs->x86;
++	struct kw_x64_regs *r = regs->x86;
 +
 +	regs->isa = PT_ISA_X86;
 +	regs->syscall_compat = test_thread_flag(TIF_IA32);
@@ -4869,12 +5386,12 @@ new file mode 100644
 +
 +void x86_copy_thread(struct pt_regs *childregs, const struct kernel_clone_args *args)
 +{
-+	struct kw_x64_regs *r = &childregs->x86;
++	struct kw_x64_regs *r = childregs->x86;
 +
 +	r->gpr[X64_RAX] = 0;	/* child returns 0 */
 +	if (args->stack)
 +		r->gpr[X64_RSP] = args->stack;
-+	if ((args->flags & CLONE_SETTLS) && !r->is_compat) {
++	if ((args->flags & CLONE_SETTLS) && !childregs->syscall_compat) {
 +		r->fs_base = args->tls;
 +		r->fs = 0;
 +	}
@@ -4882,7 +5399,7 @@ new file mode 100644
 +
 +void x86_show_regs(struct pt_regs *regs)
 +{
-+	const struct kw_x64_regs *r = &regs->x86;
++	const struct kw_x64_regs *r = regs->x86;
 +
 +	pr_cont("rip: %016llx rsp: %016llx rflags: %08llx cs: %04x\n",
 +		r->rip, r->gpr[X64_RSP], r->rflags, r->cs);
@@ -4906,19 +5423,19 @@ new file mode 100644
 +	case ARCH_SET_FS:
 +		if (arg2 >= TASK_SIZE_X86)
 +			return -EPERM;
-+		regs->x86.fs_base = arg2;
-+		regs->x86.fs = 0;
++		regs->x86->fs_base = arg2;
++		regs->x86->fs = 0;
 +		return 0;
 +	case ARCH_GET_FS:
-+		return put_user(regs->x86.fs_base, (unsigned long __user *)arg2);
++		return put_user(regs->x86->fs_base, (unsigned long __user *)arg2);
 +	case ARCH_SET_GS:
 +		if (arg2 >= TASK_SIZE_X86)
 +			return -EPERM;
-+		regs->x86.gs_base = arg2;
-+		regs->x86.gs = 0;
++		regs->x86->gs_base = arg2;
++		regs->x86->gs = 0;
 +		return 0;
 +	case ARCH_GET_GS:
-+		return put_user(regs->x86.gs_base, (unsigned long __user *)arg2);
++		return put_user(regs->x86->gs_base, (unsigned long __user *)arg2);
 +	default:
 +		return -EINVAL;
 +	}
@@ -4964,6 +5481,17 @@ new file mode 100644
 +	return out;
 +}
 +
++/* oflags_from_user() and oflags_to_user() of an x86 task (linux/fcntl.h). */
++unsigned long wasm_x86_oflags_from_user(unsigned long flags)
++{
++	return oflags_from_x86(flags);
++}
++
++unsigned long wasm_x86_oflags_to_user(unsigned long flags)
++{
++	return oflags_to_x86(flags);
++}
++
 +SYSCALL_DEFINE0(x86_open)
 +{
 +	struct pt_regs *regs = current_pt_regs();
@@ -5002,6 +5530,46 @@ new file mode 100644
 +	return ret;
 +}
 +
++/*
++ * x86-64's struct semid64_ds has a padding word after each time. The
++ * generic semctl() writes the kernel's layout (asm-generic/sembuf.h) to
++ * the caller's buffer, which is larger; spread it out there.
++ */
++struct x86_semid64_ds {
++	struct ipc64_perm sem_perm;
++	long sem_otime;
++	unsigned long __unused1;
++	long sem_ctime;
++	unsigned long __unused2;
++	unsigned long sem_nsems;
++	unsigned long __unused3;
++	unsigned long __unused4;
++};
++
++asmlinkage long __wasm_sys_semctl(const struct pt_regs *regs);
++
++SYSCALL_DEFINE0(x86_semctl)
++{
++	struct pt_regs *regs = current_pt_regs();
++	void __user *buf = (void __user *)regs->user.x[3];
++	int cmd = regs->user.x[2];
++	struct x86_semid64_ds x;
++	struct semid64_ds k;
++	long ret;
++
++	ret = __wasm_sys_semctl(regs);
++	if (ret < 0 || (cmd != IPC_STAT && cmd != SEM_STAT && cmd != SEM_STAT_ANY))
++		return ret;
++	if (copy_from_user(&k, buf, sizeof(k)))
++		return -EFAULT;
++	memset(&x, 0, sizeof(x));
++	x.sem_perm = k.sem_perm;
++	x.sem_otime = k.sem_otime;
++	x.sem_ctime = k.sem_ctime;
++	x.sem_nsems = k.sem_nsems;
++	return copy_to_user(buf, &x, sizeof(x)) ? -EFAULT : ret;
++}
++
 +/* x86-64: clone(flags, newsp, parent_tid, child_tid, tls). */
 +SYSCALL_DEFINE0(x86_clone)
 +{
@@ -5011,17 +5579,26 @@ new file mode 100644
 +	return __wasm_sys_clone(regs);
 +}
 +
++/*
++ * uname's machine for an x86 task, x86-64 or i386: i686 under PER_LINUX32
++ * (linux32), else x86_64, as x86-64 Linux's COMPAT_UTS_MACHINE override
++ * (an i386 task's AT_PLATFORM is i686 either way). arm64 tasks keep the
++ * kernel's aarch64 (there is no COMPAT_UTS_MACHINE).
++ */
++long x86_uname_machine(char __user *machine)
++{
++	const char *m = personality(current->personality) == PER_LINUX32 ?
++				"i686" : "x86_64";
++
++	return copy_to_user(machine, m, strlen(m) + 1) ? -EFAULT : 0;
++}
++
 +SYSCALL_DEFINE0(x86_newuname)
 +{
 +	struct pt_regs *regs = current_pt_regs();
 +	struct new_utsname __user *name = (void __user *)regs->orig_x0;
-+	const char *machine = regs->x86.is_compat ? "i686" : "x86_64";
-+	long ret;
 +
-+	ret = __wasm_sys_newuname(regs);
-+	if (!ret && copy_to_user(name->machine, machine, strlen(machine) + 1))
-+		ret = -EFAULT;
-+	return ret;
++	return __wasm_sys_newuname(regs) ?: x86_uname_machine(name->machine);
 +}
 +
 +static int cp_x86_stat(struct kstat *stat, struct x86_stat __user *statbuf)
@@ -5204,27 +5781,27 @@ new file mode 100644
 +	    (!info->seg_32bit || info->contents > 1 || info->seg_not_present))
 +		return -EINVAL;
 +	if (kw_ldt_empty(info) || kw_ldt_zero(info)) {
-+		regs->x86.tls_base[slot] = 0;
-+		regs->x86.tls_limit[slot] = 0;
-+		regs->x86.tls_flags[slot] = 0;
++		regs->x86->tls_base[slot] = 0;
++		regs->x86->tls_limit[slot] = 0;
++		regs->x86->tls_flags[slot] = 0;
 +	} else {
-+		regs->x86.tls_base[slot] = info->base_addr;
-+		regs->x86.tls_limit[slot] = info->limit & 0xfffff;
-+		regs->x86.tls_flags[slot] = kw_pack_tls_flags(info) |
++		regs->x86->tls_base[slot] = info->base_addr;
++		regs->x86->tls_limit[slot] = info->limit & 0xfffff;
++		regs->x86->tls_flags[slot] = kw_pack_tls_flags(info) |
 +					    (1U << 31);
 +	}
 +	sel = (idx << 3) | 3;
-+	if ((regs->x86.fs & ~3U) == (idx << 3)) {
-+		regs->x86.fs = (kw_ldt_empty(info) || kw_ldt_zero(info)) ? 0 :
++	if ((regs->x86->fs & ~3U) == (idx << 3)) {
++		regs->x86->fs = (kw_ldt_empty(info) || kw_ldt_zero(info)) ? 0 :
 +									   sel;
-+		regs->x86.fs_base = regs->x86.tls_base[slot];
-+		kw_reload_segment_caches(&regs->x86, 1 << 4);
++		regs->x86->fs_base = regs->x86->tls_base[slot];
++		kw_reload_segment_caches(regs->x86, 1 << 4);
 +	}
-+	if ((regs->x86.gs & ~3U) == (idx << 3)) {
-+		regs->x86.gs = (kw_ldt_empty(info) || kw_ldt_zero(info)) ? 0 :
++	if ((regs->x86->gs & ~3U) == (idx << 3)) {
++		regs->x86->gs = (kw_ldt_empty(info) || kw_ldt_zero(info)) ? 0 :
 +									   sel;
-+		regs->x86.gs_base = regs->x86.tls_base[slot];
-+		kw_reload_segment_caches(&regs->x86, 1 << 5);
++		regs->x86->gs_base = regs->x86->tls_base[slot];
++		kw_reload_segment_caches(regs->x86, 1 << 5);
 +	}
 +	return 0;
 +}
@@ -5236,7 +5813,7 @@ new file mode 100644
 +
 +	if (idx == -1) {
 +		for (i = 0; i < GDT_ENTRY_TLS_ENTRIES; i++) {
-+			if (regs->x86.tls_flags[i] == 0) {
++			if (regs->x86->tls_flags[i] == 0) {
 +				idx = GDT_ENTRY_TLS_MIN + i;
 +				break;
 +			}
@@ -5274,7 +5851,7 @@ new file mode 100644
 +		return -EFAULT;
 +	if (idx < GDT_ENTRY_TLS_MIN || idx > GDT_ENTRY_TLS_MAX)
 +		return -EINVAL;
-+	kw_fill_user_desc(&info, idx, &regs->x86);
++	kw_fill_user_desc(&info, idx, regs->x86);
 +	if (copy_to_user(u_info, &info, sizeof(info)))
 +		return -EFAULT;
 +	return 0;
@@ -5289,6 +5866,7 @@ new file mode 100644
 +asmlinkage long __wasm_compat_sys_open(const struct pt_regs *);
 +asmlinkage long __wasm_compat_sys_openat(const struct pt_regs *);
 +asmlinkage long __wasm_compat_sys_fcntl64(const struct pt_regs *);
++asmlinkage long __wasm_compat_sys_open_by_handle_at(const struct pt_regs *);
 +SYSCALL_DEFINE0(ia32_open)
 +{
 +	struct pt_regs *regs = current_pt_regs();
@@ -5300,6 +5878,37 @@ new file mode 100644
 +	struct pt_regs *regs = current_pt_regs();
 +	regs->user.x[2] = oflags_from_x86(regs->user.x[2]);
 +	return __wasm_compat_sys_openat(regs);
++}
++/*
++ * i386's arch_prctl has no FS or GS operations (x86's compat one has only
++ * the common ones, none of which x86-64's here has either).
++ */
++SYSCALL_DEFINE2(ia32_arch_prctl, int, option, unsigned long, arg2)
++{
++	return -EINVAL;
++}
++asmlinkage long __wasm_sys_uname(const struct pt_regs *);
++asmlinkage long __wasm_sys_olduname(const struct pt_regs *);
++/* i386's old unames (the machine as x86_newuname's). */
++SYSCALL_DEFINE0(ia32_uname)
++{
++	struct pt_regs *regs = current_pt_regs();
++	struct old_utsname __user *name = (void __user *)regs->orig_x0;
++
++	return __wasm_sys_uname(regs) ?: x86_uname_machine(name->machine);
++}
++SYSCALL_DEFINE0(ia32_olduname)
++{
++	struct pt_regs *regs = current_pt_regs();
++	struct oldold_utsname __user *name = (void __user *)regs->orig_x0;
++
++	return __wasm_sys_olduname(regs) ?: x86_uname_machine(name->machine);
++}
++SYSCALL_DEFINE0(ia32_open_by_handle_at)
++{
++	struct pt_regs *regs = current_pt_regs();
++	regs->user.x[2] = oflags_from_x86(regs->user.x[2]);
++	return __wasm_compat_sys_open_by_handle_at(regs);
 +}
 +SYSCALL_DEFINE0(ia32_fcntl)
 +{
@@ -5326,8 +5935,8 @@ new file mode 100644
 +
 +const int *wasm_seccomp_mode1_syscalls(const int *native)
 +{
-+	if (test_thread_flag(TIF_IA32) ||
-+	    (pt_regs_is_x86(current_pt_regs()) && current_pt_regs()->syscall_compat))
++	/* By the entry, as syscall_get_arch() (asm/syscall.h). */
++	if (pt_regs_is_x86(current_pt_regs()) && current_pt_regs()->syscall_compat)
 +		return ia32_seccomp_mode1_syscalls;
 +	return test_thread_flag(TIF_X86) ? x86_seccomp_mode1_syscalls : native;
 +}

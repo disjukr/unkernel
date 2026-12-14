@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Jeremy Su
 // Diagnostic preload for synchronous Wasm JIT compilation failures:
 // KWEMU_JIT_CAPTURE_DIR=vendor/build/jit-failures node --import \
-//   ./test/kwemu-jit-capture.mjs test/x86-kernel-bench.mjs SPEC OUTPUT
+//   ./test/x64-tools/kwemu-jit-capture.mjs test/x64-tools/x86-kernel-bench.mjs SPEC OUTPUT
 // Keep diagnostic timings separate from performance acceptance runs.
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";

@@ -43,7 +43,7 @@ def main():
     parser.add_argument("--xed", required=True, type=Path)
     parser.add_argument("--out", required=True, type=Path)
     args = parser.parse_args()
-    root = Path(__file__).resolve().parent.parent
+    root = Path(__file__).resolve().parents[2]
     xed, out = args.xed.resolve(), args.out.resolve()
     out.mkdir(parents=True, exist_ok=True)
     enum = re.search(r"pub const Feature = enum\(u6\) \{(.*?)\n\};", (root / "src/x64/state.zig").read_text(), re.S)
@@ -54,7 +54,7 @@ def main():
     (out / "isa-sets.txt").write_text("\n".join(selected) + "\n")
     binary = out / "xed-inventory"
     subprocess.run(["cc", "-O2", "-Wall", "-Wextra", "-I" + str(xed / "obj/wkit/include/xed"),
-                    str(root / "test/x64-xed-inventory.c"), str(xed / "obj/libxed.a"), "-o", str(binary)], check=True)
+                    str(root / "test/x64-tools/x64-xed-inventory.c"), str(xed / "obj/libxed.a"), "-o", str(binary)], check=True)
     table = out / "all-templates.tsv"
     with table.open("w") as stream:
         subprocess.run([str(binary)], stdout=stream, check=True)

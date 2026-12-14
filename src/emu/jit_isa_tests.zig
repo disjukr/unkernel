@@ -159,3 +159,208 @@ test "a64 jit: a foreign block replacing a region guest is excluded on rebuild" 
     try expectRegionIsas(cpu);
     try t.expectEqual(@as(u64, 0), cpu.priv.jit.fails);
 }
+
+const xtier = @import("../x64/tier.zig");
+
+/// The physical address of the frame mapped at `va` in `m`.
+fn paAt(m: *mach.Machine, va: u64) u64 {
+    return mach.pa_base + (@intFromPtr(m.at(va).ptr) - @intFromPtr(m.mem.ptr)) - (va & 4095);
+}
+
+test "a64 jit: a tenured x86 block keeps its code mark across a nursery reset" {
+    for ([_]bool{ false, true }) |compat| {
+        var m = try mach.Machine.init(t.allocator);
+        defer m.deinit();
+        m.code(0x10000, &.{0xd503201f});
+        // NOP; NOP; INT3 (valid in both modes)
+        @memcpy(m.at(0x10080)[0..3], &[_]u8{ 0x90, 0x90, 0xcc });
+        m.map(0x20000, paAt(&m, 0x10000), 2 | 4); // R|W alias of the code frame
+        // An i386 block's key has bit 63 set: the nursery reset must look
+        // its page up by its virtual address.
+        const key: u64 = 0x10080 | (@as(u64, @intFromBool(compat)) << 63);
+        const b = try m.cpu.lookupIn(xtier.Blocks, key);
+        try t.expect(m.cpu.isMarked(b.host));
+        m.cpu.tenure(b, 32); // as a compile does
+        m.cpu.resetNursery();
+        try t.expect(m.cpu.isMarked(b.host));
+        // Rewrite the first NOP into INT3 through the alias: the block is
+        // stale and must not be found valid.
+        try m.cpu.store(u8, 0x20080, 0xcc);
+        m.cpu.finishSmc();
+        const b2 = try m.cpu.lookupIn(xtier.Blocks, key);
+        try t.expect(xtier.Blocks.validate(m.cpu, b2));
+    }
+}
+
+test "a64 jit: x86 code leaves the shared page table when it is gone" {
+    const base = kwemu.x64SharedRefs();
+    var m = try mach.Machine.init(t.allocator);
+    defer m.deinit();
+    m.code(0x10000, &.{0xd503201f});
+    @memcpy(m.at(0x10080)[0..3], &[_]u8{ 0x90, 0x90, 0xcc });
+    const pa = paAt(&m, 0x10000);
+    m.map(0x20000, pa, 2 | 4);
+    const other = try m.newCpu();
+    defer m.freeCpu(other);
+    _ = try m.cpu.lookupIn(xtier.Blocks, 0x10080);
+    try t.expectEqual(base + 1, kwemu.x64SharedRefs());
+    // Another CPU's stores into the page take the code path.
+    try other.store(u8, 0x20800, 1);
+    other.finishSmc();
+    try t.expect(other.writeFast(0x20800, 1) == null);
+    // The x86 code's exec mapping goes (an unmap, a switch to another
+    // address space): its reference goes with it, and a fill no longer
+    // flags the frame, wherever its stores come from (an arm64 task's data).
+    m.cpu.flushRange(0x10000, 0x11000);
+    try t.expectEqual(base, kwemu.x64SharedRefs());
+    other.flushAll();
+    try other.store(u8, 0x20800, 2);
+    other.finishSmc();
+    try t.expect(other.writeFast(0x20800, 1) != null);
+    // Decoded again (it is still mapped): published again; a flush of
+    // everything gives it back too.
+    _ = try m.cpu.lookupIn(xtier.Blocks, 0x10080);
+    try t.expectEqual(base + 1, kwemu.x64SharedRefs());
+    m.cpu.flushAll();
+    try t.expectEqual(base, kwemu.x64SharedRefs());
+    _ = try m.cpu.lookupIn(xtier.Blocks, 0x10080);
+    m.cpu.resetCache();
+    try t.expectEqual(base, kwemu.x64SharedRefs());
+}
+
+test "a64 jit: a store through a write-TLB entry older than another CPU's x86 decode is published" {
+    // mov eax, imm32; int3
+    const prog = [_]u8{ 0xb8, 1, 0, 0, 0, 0xcc };
+    for (0..3) |how| {
+        var m = try mach.Machine.init(t.allocator);
+        defer m.deinit();
+        m.code(0x10000, &.{0xd503201f});
+        @memcpy(m.at(0x10000)[0..prog.len], &prog);
+        m.map(0x20000, paAt(&m, 0x10000), 2 | 4);
+        // A data page whose write-TLB entry takes the alias's slot (mapped
+        // now: mapping flushes the reader's blocks).
+        const va = 0x20000 + @as(u64, m.cpu.priv.tlb_w.len) * 4096;
+        m.mapData(va, 1);
+        const writer = try m.newCpu();
+        defer m.freeCpu(writer);
+        // The writer maps the page for writing while it holds no code.
+        try writer.store(u8, 0x20800, 0);
+        writer.finishSmc();
+        try t.expect(writer.writeFast(0x20001, 1) != null);
+        // The reader decodes x86 code from it.
+        var xr: XRegs = .{};
+        xr.rip = 0x10000;
+        m.cpu.budget = 100;
+        _ = xrun.run(m.cpu, &xr);
+        try t.expectEqual(@as(u64, 1), xr.gpr[0]);
+        // The writer's old entry stores past every check (as compiled code
+        // or the decoded tier's fast path does) ...
+        const host = writer.writeFast(0x20001, 1) orelse return error.TestUnexpectedResult;
+        kwemu.Cpu.hostWrite(u8, host, 2);
+        // ... and catches up at its next exit from kw_x64_run, before it
+        // drops the entry, or in its run loop's check.
+        switch (how) {
+            0 => writer.x64Leave(),
+            1 => {
+                // A fill into the same write-TLB slot.
+                try writer.store(u8, va, 0);
+                writer.finishSmc();
+            },
+            else => writer.syncX64WriteTlb(),
+        }
+        // From now on its stores into the page are seen at once, and the
+        // reader's block of the old bytes is gone.
+        try t.expect(writer.writeFast(0x20001, 1) == null);
+        xr.rip = 0x10000;
+        m.cpu.budget = 100;
+        _ = xrun.run(m.cpu, &xr);
+        try t.expectEqual(@as(u64, 2), xr.gpr[0]);
+    }
+}
+
+test "a64 jit: A64 and x86 blocks of one pc keep apart in the transfer cache" {
+    if (!jc.enabled) return error.SkipZigTest;
+    var ms: [2]mach.Machine = .{ try mach.Machine.init(t.allocator), try mach.Machine.init(t.allocator) };
+    defer for (&ms) |*m| m.deinit();
+    const p: u64 = 0x10000;
+    for (&ms) |*m| {
+        // At p, valid in both: 90 90 90 90 is ADRP X16 and four NOPs; then
+        // eb 10 00 14 is B p+4+0x43ac and JMP p+0x16, where an INT3 waits.
+        var words: [64]u32 = @splat(0xd503201f);
+        words[0] = 0x90909090;
+        words[1] = 0x140010eb;
+        m.code(p, &words);
+        m.at(p + 0x16)[0] = 0xcc;
+        var svc: [256]u32 = @splat(0xd503201f);
+        svc[0x3b0 / 4] = mach.svc0;
+        m.code(0x14000, &svc);
+        // Callers on pages of their own, whose blocks take other sets of
+        // the transfer cache: A64 B p; x86 JMP p.
+        var a: [128]u32 = @splat(0xd503201f);
+        a[0x100 / 4] = branch(0x11100, p);
+        m.code(0x11000, &a);
+        m.code(0x12000, &.{0xd503201f});
+        @memcpy(m.at(0x12200)[0..5], &[_]u8{ 0xe9, 0xfb, 0xdd, 0xff, 0xff });
+    }
+    var xr: [2]XRegs = .{ .{}, .{} };
+    // Twice each, A64 first and x86 first: the second pass of each caller
+    // finds its target in the transfer cache (with chaining, compiled code
+    // probes it), next to the other ISA's block of the same pc.
+    for (0..2) |round| for ([_]bool{ round == 0, round != 0 }) |a64| {
+        if (a64) {
+            for (&ms) |*m| m.regs.pc = 0x11100;
+            const ae = ms[0].run(100);
+            try t.expectEqual(ms[1].runRef(100), ae);
+            try t.expectEqualDeep(ms[1].regs, ms[0].regs);
+        } else {
+            for (&xr) |*r| r.rip = 0x12200;
+            for (&ms) |*m| m.cpu.budget = 100;
+            const xe = xrun.run(ms[0].cpu, &xr[0]);
+            try t.expectEqual(xrun.runRef(ms[1].cpu, &xr[1]), xe);
+            try t.expectEqualDeep(xr[1], xr[0]);
+        }
+    };
+    // Both blocks of p were entered; their entries differ in `xfer_x86`.
+    try t.expect(jc.xferSet(p) != jc.xferSet(0x11100) and jc.xferSet(p) != jc.xferSet(0x12200));
+    var keys: [2]bool = .{ false, false };
+    for (ms[0].cpu.priv.jit.xfer[jc.xferSet(p)]) |x| {
+        if (x.pc == p) keys[0] = true;
+        if (x.pc == p ^ jc.xfer_x86) keys[1] = true;
+    }
+    try t.expect(keys[0] and keys[1]);
+    try expectRegionIsas(ms[0].cpu);
+}
+
+test "a64 jit: an XCR0 change drops x86 blocks only" {
+    var m = try mach.Machine.init(t.allocator);
+    defer m.deinit();
+    var words: [64]u32 = @splat(0xd503201f);
+    words[0] = 0x91000400;
+    words[1] = mach.svc0;
+    m.code(0x10000, &words);
+    @memcpy(m.at(0x10080)[0..2], &[_]u8{ 0x90, 0xcc });
+    _ = m.run(100);
+    var xr: XRegs = .{};
+    xr.rip = 0x10080;
+    m.cpu.budget = 100;
+    _ = xrun.run(m.cpu, &xr);
+    const a = &m.cpu.priv.blocks[blockAt(m.cpu, false, 0x10000) orelse return error.TestUnexpectedResult];
+    const a_op = a.op;
+    try t.expect(blockAt(m.cpu, true, 0x10080) != null);
+    xr.rip = 0x10080;
+    xr.xcr0 = 1; // AVX off
+    m.cpu.budget = 100;
+    _ = xrun.run(m.cpu, &xr);
+    // The x86 block was decoded again; the A64 one is the same decode.
+    try t.expectEqual(@as(u64, 0x10000), a.pc);
+    try t.expectEqual(a_op, a.op);
+    m.regs.pc = 0x10000;
+    _ = m.run(100);
+    try t.expectEqual(a_op, a.op);
+}
+
+fn blockAt(cpu: *kwemu.Cpu, x86: bool, pc: u64) ?usize {
+    const set = if (x86) kwemu.blockSetFor(true, pc) else kwemu.blockSetFor(false, pc);
+    for (set..set + kwemu.block_ways) |i| if (cpu.priv.blocks[i].pc == pc) return i;
+    return null;
+}

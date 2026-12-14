@@ -8,12 +8,12 @@ import { createHash } from "node:crypto";
 import { cpus, hostname, release } from "node:os";
 import { spawnSync } from "node:child_process";
 import { Session } from "node:inspector/promises";
-import { createKernelOn } from "../js/core/instance.ts";
-import { nodePlatform } from "../js/node/platform.ts";
-import { nodeFs } from "../js/node/nodefs.ts";
+import { createKernelOn } from "../../js/core/instance.ts";
+import { nodePlatform } from "../../js/node/platform.ts";
+import { nodeFs } from "../../js/node/nodefs.ts";
 
 const [specFile, output] = process.argv.slice(2);
-if (!specFile || !output) throw new Error("usage: node test/x86-kernel-bench.mjs SPEC.json OUTPUT.json");
+if (!specFile || !output) throw new Error("usage: node test/x64-tools/x86-kernel-bench.mjs SPEC.json OUTPUT.json");
 const spec = JSON.parse(await readFile(specFile, "utf8"));
 const rounds = spec.rounds ?? 3;
 if (!Number.isInteger(rounds) || rounds < 3 || !spec.kernels?.length || !spec.engines?.length || !spec.workloads?.length)
@@ -56,7 +56,7 @@ for (const w of spec.workloads) {
 	report.references.push({ name: w.name, ...references.get(w.name), stdoutSha256: hash(r.stdout), stderr: r.stderr.toString("utf8"),
 		stdout: r.stdout.length < 16384 ? r.stdout.toString("utf8") : undefined });
 }
-const platform = nodePlatform(new URL("../js/unkernel.wasm", import.meta.url));
+const platform = nodePlatform(new URL("../../js/unkernel.wasm", import.meta.url));
 await mkdir(resolve(output, ".."), { recursive: true });
 let invalid = 0;
 const profiler = spec.profiles ? new Session() : null;

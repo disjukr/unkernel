@@ -106,9 +106,13 @@ fn roundPack80Controlled(s: bool, exp_in: i32, sig_hi_in: u64, sig_lo_in: u64, p
     }
     if (exp <= 0) {
         const sh_amt: u32 = @intCast(1 - exp);
-        if (sh_amt >= 64) {
+        if (sh_amt > 64) {
             const lost = (hi != 0) or (lo != 0);
             lo = @intFromBool(lost);
+            hi = 0;
+        } else if (sh_amt == 64) {
+            // hi's top bit becomes the rounding bit
+            lo = hi | @intFromBool(lo != 0);
             hi = 0;
         } else {
             const sh: u6 = @intCast(sh_amt);
@@ -198,17 +202,18 @@ fn roundPack80Controlled(s: bool, exp_in: i32, sig_hi_in: u64, sig_lo_in: u64, p
     return .{ .sig = hi, .exp = mkExp(s, @intCast(exp)) };
 }
 
+/// Sign, unbiased-plus-bias exponent and normalized significand (integer
+/// bit set). Total: a zero significand (a zero, or a pseudo-zero that the
+/// caller should have rejected with `isUnsupported`) unpacks as zero.
 fn unpack80(x: F80) struct { s: bool, e: i32, sig: u64 } {
     const s = signOf(x);
     var e: i32 = @intCast(x.exp & 0x7fff);
     var sig = x.sig;
-    if (e == 0) {
-        if (sig == 0) return .{ .s = s, .e = 0, .sig = 0 };
-        e = 1;
-    }
+    if (sig == 0) return .{ .s = s, .e = 0, .sig = 0 };
+    if (e == 0) e = 1;
     if ((sig >> 63) == 0) {
-        const lz: i32 = @clz(sig);
-        sig <<= @intCast(lz);
+        const lz: u6 = @intCast(@clz(sig));
+        sig <<= lz;
         e -= lz;
     }
     return .{ .s = s, .e = e, .sig = sig };
@@ -280,8 +285,11 @@ fn add80Controlled(a: F80, b_in: F80, sub: bool, pc: u8, rm: u32, sw: *u16, cont
         b_lo = 1;
     } else if (diff >= 64) {
         const sh: u6 = @intCast(diff - 64);
-        const rsh: u6 = @intCast(64 - @as(u32, sh));
-        const lost = if (sh == 0) false else (ub.sig << rsh) != 0;
+        var lost = false;
+        if (sh != 0) {
+            const rsh: u6 = @intCast(64 - @as(u32, sh));
+            lost = (ub.sig << rsh) != 0;
+        }
         b_lo = (ub.sig >> sh) | @intFromBool(lost);
         b_hi = 0;
     } else if (diff > 0) {
@@ -346,7 +354,8 @@ fn div80Controlled(a: F80, b: F80, pc: u8, rm: u32, sw: *u16, control: u16) F80 
         return qnan80;
     }
     if (isNan(a) or isNan(b)) return propagateNan80(a, b, sw);
-    if (isDenormal(a) or isDenormal(b)) sw.* |= 2;
+    // A denormal divided by zero reports only #Z.
+    if (isDenormal(b) or (isDenormal(a) and !isZero(b))) sw.* |= 2;
     const s = signOf(a) != signOf(b);
     if (isInf(a)) {
         if (isInf(b)) {
@@ -413,59 +422,39 @@ fn sqrt80Controlled(a: F80, pc: u8, rm: u32, sw: *u16, control: u16) F80 {
         if (isSnan(a)) sw.* |= 0x01;
         return .{ .sig = a.sig | 0x4000_0000_0000_0000, .exp = a.exp };
     }
-    if (isDenormal(a)) sw.* |= 2;
     if (isZero(a)) return a;
+    // Invalid (a negative operand) takes precedence over denormal.
     if (signOf(a)) {
         sw.* |= 0x01;
         return qnan80;
     }
+    if (isDenormal(a)) sw.* |= 2;
     if (isInf(a)) return a;
     const ua = unpack80(a);
     const e_unbiased = ua.e - bias80;
     const odd = (e_unbiased & 1) != 0;
     const exp = ((e_unbiased - @as(i32, @intFromBool(odd))) >> 1) + bias80;
-    var rem_hi: u64 = if (odd) ua.sig >> 62 else ua.sig >> 63;
-    var rem_lo: u64 = if (odd) ua.sig << 2 else ua.sig << 1;
-    var q: u64 = 0;
-    var bit: u64 = 0x8000_0000_0000_0000;
+    // Integer square root of the significand scaled to 128 bits (an even
+    // power of two in total), so that the root has its top bit set:
+    // q = floor(sqrt(m)), rem = m - q*q <= 2q, which fits in u128.
+    var m: u128 = @as(u128, ua.sig) << (if (odd) 64 else 63);
+    var rem: u128 = 0;
+    var q: u128 = 0;
     var i: u32 = 0;
     while (i < 64) : (i += 1) {
+        rem = (rem << 2) | (m >> 126);
+        m <<= 2;
+        q <<= 1;
         const trial = (q << 1) | 1;
-        _ = trial;
-        const t_hi = (q >> 63) * 0;
-        _ = t_hi;
-        if (i == 0) {
-            q = 1;
-            rem_hi -= 1;
-        } else {
-            const new_hi = (rem_hi << 2) | (rem_lo >> 62);
-            const new_lo = rem_lo << 2;
-            rem_hi = new_hi;
-            rem_lo = new_lo;
-            const cand = (q << 2) | 1;
-            if (rem_hi >= cand) {
-                rem_hi -= cand;
-                q = (q << 1) | 1;
-            } else {
-                q <<= 1;
-            }
+        if (rem >= trial) {
+            rem -= trial;
+            q |= 1;
         }
-        bit >>= 1;
     }
-    const new_hi = (rem_hi << 2) | (rem_lo >> 62);
-    const new_lo = rem_lo << 2;
-    rem_hi = new_hi;
-    rem_lo = new_lo;
-    var lo: u64 = 0;
-    const cand = (q << 2) | 1;
-    if (rem_hi > cand or (rem_hi == cand and rem_lo != 0)) {
-        lo = 0x8000_0000_0000_0001;
-    } else if (rem_hi == cand) {
-        lo = 0x8000_0000_0000_0000;
-    } else if (rem_hi != 0 or rem_lo != 0) {
-        lo = 1;
-    }
-    return roundPack80Controlled(false, exp, q, lo, pc, rm, sw, control);
+    // (q + 1/2)^2 = q^2 + q + 1/4 is never an integer, so the root is above
+    // the halfway point exactly when rem > q, and exact when rem == 0.
+    const lo: u64 = if (rem > q) 0x8000_0000_0000_0001 else if (rem != 0) 1 else 0;
+    return roundPack80Controlled(false, exp, @intCast(q), lo, pc, rm, sw, control);
 }
 
 fn fromF32(bits: u32) F80 {
@@ -690,7 +679,9 @@ fn toSignedInt(x: F80, bits: u7, rm: u32, sw: *u16) u64 {
     if (isZero(x)) return 0;
     const ux = unpack80(x);
     const e = ux.e - bias80;
-    if (e >= @as(i32, bits) - 1) {
+    // A negative value of magnitude below 2^bits that rounds to
+    // -2^(bits-1) still fits: the range check after rounding decides.
+    if (e > @as(i32, bits) - 1 or (e == @as(i32, bits) - 1 and (!ux.s or bits == 64))) {
         if (e == @as(i32, bits) - 1 and ux.s and ux.sig == (@as(u64, 1) << 63)) {
             return minv;
         }
@@ -798,6 +789,9 @@ fn cmp80(a: F80, b: F80, unordered_ie: bool, sw: *u16) struct { c3: bool, c2: bo
     if (isZero(a) and isZero(b)) return .{ .c3 = true, .c2 = false, .c0 = false };
     const sa = signOf(a);
     const sb = signOf(b);
+    // A zero unpacks with exponent 0, above a denormal's: decide by sign.
+    if (isZero(a)) return .{ .c3 = false, .c2 = false, .c0 = !sb };
+    if (isZero(b)) return .{ .c3 = false, .c2 = false, .c0 = sa };
     if (sa != sb) return .{ .c3 = false, .c2 = false, .c0 = sa };
     const ua = unpack80(a);
     const ub = unpack80(b);
@@ -837,35 +831,45 @@ fn f80FromF64(v: f64) F80 {
     return fromF64(@bitCast(v));
 }
 
-fn prem80(a: F80, b: F80, round_nearest: bool, sw: *u16) F80 {
+fn prem80(a: F80, b: F80, round_nearest: bool, sw: *u16, control: u16) F80 {
+    if (isUnsupported(a) or isUnsupported(b)) {
+        sw.* |= 1;
+        return qnan80;
+    }
     if (isNan(a) or isNan(b)) return propagateNan80(a, b, sw);
     if (isInf(a) or isZero(b)) {
         sw.* |= 0x01;
         return qnan80;
     }
-    if (isZero(a) or isInf(b)) {
-        sw.* &= ~@as(u16, 0x4700);
-        return a;
-    }
+    if (isDenormal(a) or isDenormal(b)) sw.* |= 2;
+    sw.* &= ~@as(u16, 0x4700);
+    if (isZero(a)) return a;
     const ua = unpack80(a);
+    // The results are exact; packing them still reports a tiny one as an
+    // underflow (and rescales it) when #U is unmasked, and returns a
+    // pseudo-denormal dividend in its canonical encoding.
+    // An infinite divisor returns the dividend as it is (no underflow).
+    if (isInf(b)) return if ((a.exp & 0x7fff) == 0 and (a.sig >> 63) != 0) .{ .sig = a.sig, .exp = a.exp | 1 } else a;
     const ub = unpack80(b);
     const diff = ua.e - ub.e;
-    sw.* &= ~@as(u16, 0x4700);
     if (diff < 0) {
-        if (round_nearest and diff == -1) {
-            const half_b: F80 = .{ .sig = ub.sig, .exp = mkExp(false, @intCast(ub.e - 1)) };
-            var dummy: u16 = 0;
-            const cmp = cmp80(.{ .sig = ua.sig, .exp = mkExp(false, @intCast(ua.e)) }, half_b, false, &dummy);
-            if (!cmp.c0 and !cmp.c3) {
-                const r = add80(a, .{ .sig = ub.sig, .exp = mkExp(ua.s, @intCast(ub.e)) }, true, 64, c.fpu.RNE, sw);
-                sw.* |= 0x0200;
-                return r;
-            }
+        // |a| < |b|: the quotient is 0, or 1 for FPREM1 when |a| > |b|/2
+        // (then a - sign(a)|b|, at the scale of a: |b| = 2 * ub.sig).
+        if (round_nearest and diff == -1 and ua.sig > ub.sig) {
+            const mag: u128 = (@as(u128, ub.sig) << 1) - ua.sig;
+            const res = roundPack80Controlled(!ua.s, ua.e, @intCast(mag), 0, 64, c.fpu.RNE, sw, control);
+            sw.* |= 0x0200;
+            return res;
         }
-        return a;
+        const res = roundPack80Controlled(ua.s, ua.e, ua.sig, 0, 64, c.fpu.RNE, sw, control);
+        sw.* &= ~@as(u16, 0x0200);
+        return res;
     }
-    const steps: i32 = if (diff < 64) diff else 63;
+    // An exponent difference of 64 or more gives a partial remainder: the
+    // CPU reduces the exponent by N = 32 + (difference mod 32) per pass.
+    const steps: i32 = if (diff < 64) diff else 32 + (diff & 31);
     // The shifted remainder needs a carry bit before the next subtraction.
+    // ub.sig has its integer bit set, so rem < ub.sig < 2^64 after each step.
     var rem: u128 = ua.sig;
     var q: u64 = 0;
     var k: i32 = 0;
@@ -878,21 +882,27 @@ fn prem80(a: F80, b: F80, round_nearest: bool, sw: *u16) F80 {
         if (k < steps) rem <<= 1;
     }
     if (diff >= 64) {
-        sw.* |= 0x0400;
-        return roundPack80(ua.s, ua.e - steps, @intCast(rem), 0, 64, c.fpu.RNE, sw);
+        const res = if (rem == 0) F80{ .sig = 0, .exp = mkExp(ua.s, 0) } else roundPack80Controlled(ua.s, ua.e - steps, @intCast(rem), 0, 64, c.fpu.RNE, sw, control);
+        sw.* = (sw.* & ~@as(u16, 0x4700)) | 0x0400;
+        return res;
     }
-    var res = if (rem == 0) F80{ .sig = 0, .exp = mkExp(ua.s, 0) } else roundPack80(ua.s, ub.e, @intCast(rem), 0, 64, c.fpu.RNE, sw);
-    if (round_nearest and !isZero(res)) {
-        const half_b: F80 = .{ .sig = ub.sig, .exp = mkExp(false, @intCast(ub.e - 1)) };
-        var dummy: u16 = 0;
-        const cmp = cmp80(.{ .sig = res.sig, .exp = res.exp & 0x7fff }, half_b, false, &dummy);
-        if ((!cmp.c0 and !cmp.c3) or (cmp.c3 and (q & 1) != 0)) {
-            res = add80(res, .{ .sig = ub.sig, .exp = mkExp(ua.s, @intCast(ub.e)) }, true, 64, c.fpu.RNE, sw);
+    var sign = ua.s;
+    var mag: u64 = @intCast(rem);
+    // FPREM1 rounds the quotient to nearest (ties to even): compare the
+    // remainder with |b|/2 on the exact integer significands, and take
+    // r - sign(a)|b| = -sign(a)(|b| - |r|) when it is past.
+    if (round_nearest and rem != 0) {
+        const twice = rem << 1;
+        if (twice > ub.sig or (twice == ub.sig and (q & 1) != 0)) {
+            mag = ub.sig - mag;
+            sign = !sign;
             q +%= 1;
         }
     }
+    const res = if (mag == 0) F80{ .sig = 0, .exp = mkExp(sign, 0) } else roundPack80Controlled(sign, ub.e, mag, 0, 64, c.fpu.RNE, sw, control);
+    sw.* &= ~@as(u16, 0x4700);
+    // Q0 in C1, Q1 in C3, Q2 in C0; C2 clear: the reduction is complete.
     if ((q & 1) != 0) sw.* |= 0x0200;
-    // A completed remainder reports Q1 in C3; C2 denotes an incomplete reduction.
     if ((q & 2) != 0) sw.* |= 0x4000;
     if ((q & 4) != 0) sw.* |= 0x0100;
     return res;
@@ -924,6 +934,9 @@ fn fscale80Controlled(x: F80, s: F80, _: u8, rm: u32, sw: *u16, control: u16) F8
         return .{ .sig = 0x8000_0000_0000_0000, .exp = mkExp(signOf(x), 0x7fff) };
     }
     if (isZero(x) or isInf(x)) return x;
+    // A zero scale leaves the operand as it is (no underflow for a denormal;
+    // a pseudo-denormal comes back in its canonical encoding).
+    if (isZero(s)) return if ((x.exp & 0x7fff) == 0 and (x.sig >> 63) != 0) .{ .sig = x.sig, .exp = x.exp | 1 } else x;
     var dummy: u16 = 0;
     const trunc = roundInt80(s, c.fpu.RTZ, &dummy);
     const scale_i = toSignedInt(trunc, 32, c.fpu.RTZ, &dummy);
@@ -947,11 +960,17 @@ fn exp2Frac80(x: F80) F80 {
 }
 
 fn f2xm180(x: F80, sw: *u16, control: u16) F80 {
+    if (isUnsupported(x)) {
+        sw.* |= 1;
+        return qnan80;
+    }
     if (isNan(x)) {
         if (isSnan(x)) sw.* |= 0x01;
         return .{ .sig = x.sig | 0x4000_0000_0000_0000, .exp = x.exp };
     }
     if (isZero(x)) return x;
+    // 2^-inf - 1 = -1 and 2^+inf - 1 = +inf, both exact.
+    if (isInf(x)) return if (signOf(x)) F80{ .sig = const_one.sig, .exp = const_one.exp | 0x8000 } else x;
     if ((x.exp & 0x7fff) < bias80 or ((x.exp & 0x7fff) == bias80 and x.sig == 0x8000_0000_0000_0000)) {
         @setFloatMode(.strict);
         if (isDenormal(x)) sw.* |= 2;
@@ -1072,6 +1091,10 @@ fn log2Wide80(x: F80) f128 {
 }
 
 fn fyl2x80(y: F80, x: F80, plus1: bool, sw: *u16, control: u16) F80 {
+    if (isUnsupported(y) or isUnsupported(x)) {
+        sw.* |= 1;
+        return qnan80;
+    }
     if (isNan(y) or isNan(x)) return propagateNan80(y, x, sw);
     if (plus1 and !isZero(x) and (x.exp & 0x7fff) < bias80 - 1) return log1pProduct80(y, x, sw, control);
     const xp = if (plus1) add80(x, const_one, false, 64, c.fpu.RNE, sw) else x;
@@ -1084,7 +1107,8 @@ fn fyl2x80(y: F80, x: F80, plus1: bool, sw: *u16, control: u16) F80 {
             sw.* |= 0x01;
             return qnan80;
         }
-        sw.* |= 0x04;
+        // y * -inf: a division by zero (reported alone) unless y is infinite
+        if (!isInf(y)) sw.* |= 0x04;
         return .{ .sig = 0x8000_0000_0000_0000, .exp = mkExp(!signOf(y), 0x7fff) };
     }
     if (isInf(xp)) {
@@ -1092,6 +1116,7 @@ fn fyl2x80(y: F80, x: F80, plus1: bool, sw: *u16, control: u16) F80 {
             sw.* |= 0x01;
             return qnan80;
         }
+        if (isDenormal(y)) sw.* |= 2;
         return .{ .sig = 0x8000_0000_0000_0000, .exp = mkExp(signOf(y), 0x7fff) };
     }
     if (plus1 and isZero(x)) return mul80(y, x, 64, c.fpu.RNE, sw);
@@ -1105,7 +1130,10 @@ fn fyl2x80(y: F80, x: F80, plus1: bool, sw: *u16, control: u16) F80 {
         const normalized = wide80(.{ .sig = uy.sig, .exp = mkExp(uy.s, bias80) });
         return roundWide80(normalized * logarithm, uy.e - bias80, control, sw);
     }
-    return mul80(y, log2Pos80(xp, sw), 64, c.fpu.RNE, sw);
+    // y is infinite: only its product with the logarithm's sign (or zero)
+    // matters, so the logarithm's own rounding flags are not reported.
+    var log_sw: u16 = 0;
+    return mul80(y, log2Pos80(xp, &log_sw), 64, c.fpu.RNE, sw);
 }
 
 fn atanUnit80(z: F80, sw: *u16) F80 {
@@ -1132,11 +1160,26 @@ fn atanUnit80(z: F80, sw: *u16) F80 {
     return sum;
 }
 
-fn atanWide(z: f128) f128 {
+fn atanWide(z_in: f128) f128 {
     @setFloatMode(.strict);
-    if (z < 0) return -atanWide(-z);
-    if (z > 1) return wide_pi / 2 - atanWide(1 / z);
-    if (z > 0.4) return wide_pi / 4 + atanWide((z - 1) / (z + 1));
+    // atan(-z) = -atan(z); atan(z) = pi/2 - atan(1/z); atan(z) = pi/4 +
+    // atan((z-1)/(z+1)), whose argument is in (-0.43, 0] for z in (0.4, 1]:
+    // one pass of each reduction, then the odd series (no recursion: the
+    // last map is an involution around tan(pi/8)).
+    const negative = z_in < 0;
+    var z = if (negative) -z_in else z_in;
+    const inverted = z > 1;
+    if (inverted) z = 1 / z;
+    const shifted = z > 0.4;
+    if (shifted) z = (z - 1) / (z + 1);
+    var sum = atanSeries(z);
+    if (shifted) sum = wide_pi / 4 + sum;
+    if (inverted) sum = wide_pi / 2 - sum;
+    return if (negative) -sum else sum;
+}
+
+fn atanSeries(z: f128) f128 {
+    @setFloatMode(.strict);
     var term = z;
     var sum = z;
     var n: u32 = 3;
@@ -1150,7 +1193,12 @@ fn atanWide(z: f128) f128 {
 }
 
 fn fpatan80(y: F80, x: F80, sw: *u16, control: u16) F80 {
+    if (isUnsupported(y) or isUnsupported(x)) {
+        sw.* |= 1;
+        return qnan80;
+    }
     if (isNan(y) or isNan(x)) return propagateNan80(y, x, sw);
+    if (isDenormal(y) or isDenormal(x)) sw.* |= 2;
     const sy = signOf(y);
     const sx = signOf(x);
     if (isZero(y)) {
@@ -1171,7 +1219,6 @@ fn fpatan80(y: F80, x: F80, sw: *u16, control: u16) F80 {
     const ax: F80 = .{ .sig = x.sig, .exp = x.exp & 0x7fff };
     const ay: F80 = .{ .sig = y.sig, .exp = y.exp & 0x7fff };
     @setFloatMode(.strict);
-    if (isDenormal(y) or isDenormal(x)) sw.* |= 2;
     sw.* |= 0x20;
     const uy = unpack80(y);
     const ux = unpack80(x);
@@ -1185,8 +1232,19 @@ fn fpatan80(y: F80, x: F80, sw: *u16, control: u16) F80 {
     return roundWide80(if (sy) -result else result, 0, control, sw);
 }
 
+/// Sine and tangent are always inexact (sincos80 sets #P), so a denormal
+/// result also underflows.
+fn tinyResult(v: F80, sw: *u16) F80 {
+    if ((v.exp & 0x7fff) == 0 and v.sig != 0) sw.* |= 0x10;
+    return v;
+}
+
 fn sincos80(x_in: F80, sw: *u16) ?struct { s: f128, c: f128 } {
     @setFloatMode(.strict);
+    if (isUnsupported(x_in)) {
+        sw.* |= 1;
+        return .{ .s = wide80(qnan80), .c = wide80(qnan80) };
+    }
     if (isNan(x_in)) {
         if (isSnan(x_in)) sw.* |= 1;
         const n = wide80(.{ .sig = x_in.sig | 0x4000_0000_0000_0000, .exp = x_in.exp });
@@ -1315,6 +1373,23 @@ fn controlInstruction(insn: d.Insn) bool {
     return (insn.op == 0xd9 and group >= 4) or (insn.op == 0xdd and group >= 4);
 }
 
+/// FCOM, FCOMP, FCOMPP, FUCOM*, FICOM*, FTST, FCOMI and FUCOMI (and their
+/// register-only aliases).
+fn compareInstruction(insn: d.Insn) bool {
+    const group = (insn.modrm >> 3) & 7;
+    if (!insn.isReg()) return (insn.op == 0xd8 or insn.op == 0xda or insn.op == 0xdc or insn.op == 0xde) and (group == 2 or group == 3);
+    return switch (insn.op) {
+        0xd8 => group == 2 or group == 3,
+        0xdc => group == 2 or group == 3,
+        0xde => group == 2 or insn.modrm == 0xd9,
+        0xda => insn.modrm == 0xe9,
+        0xdd => group == 4 or group == 5,
+        0xd9 => insn.modrm == 0xe4,
+        0xdb, 0xdf => group == 5 or group == 6,
+        else => false,
+    };
+}
+
 fn noWait(insn: d.Insn) bool {
     if (insn.isReg()) return (insn.op == 0xdb and (insn.modrm == 0xe2 or insn.modrm == 0xe3)) or (insn.op == 0xdf and insn.modrm == 0xe0);
     const group = (insn.modrm >> 3) & 7;
@@ -1337,6 +1412,28 @@ fn dataStoreInstruction(insn: d.Insn) bool {
     };
 }
 
+const x87_first = @offsetOf(c.Regs, "fpu_cw");
+const x87_end = @offsetOf(c.Regs, "st") + @sizeOf(@FieldType(c.Regs, "st"));
+comptime {
+    // fpu_cw .. st: the x87 state and nothing else
+    std.debug.assert(@offsetOf(c.Regs, "fpu_rdp") < @offsetOf(c.Regs, "st") and x87_end <= @offsetOf(c.Regs, "ymm"));
+}
+
+const X87State = struct {
+    rflags: u64,
+    fpu_sw: u16,
+    bytes: [x87_end - x87_first]u8,
+
+    fn save(r: *const c.Regs) X87State {
+        return .{ .rflags = r.rflags, .fpu_sw = r.fpu_sw, .bytes = std.mem.asBytes(r)[x87_first..x87_end].* };
+    }
+
+    fn restore(self: *const X87State, r: *c.Regs) void {
+        r.rflags = self.rflags;
+        std.mem.asBytes(r)[x87_first..x87_end].* = self.bytes;
+    }
+};
+
 pub fn exec(s: c.St, encoded: d.Insn, next_rip: u64) c.Error!c.Exit {
     if (!encoded.isReg() and (encoded.op == 0xdb or encoded.op == 0xdd or encoded.op == 0xdf) and ((encoded.modrm >> 3) & 7) == 1 and !c.has(s, .sse3)) return c.ill(s, encoded.rawWord());
     if (encoded.isReg()) {
@@ -1356,8 +1453,10 @@ pub fn exec(s: c.St, encoded: d.Insn, next_rip: u64) c.Error!c.Exit {
     if (!noWait(encoded) and pending(s.r) != 0) return execWait(s);
     const control = controlInstruction(encoded);
     const precise = (s.r.fpu_cw & 0x3f) != 0x3f and !control;
-    var before: c.Regs = undefined;
-    if (precise) before = s.r.*;
+    // An unmasked exception leaves the state as it was: the x87 fields and
+    // RFLAGS are all a non-control x87 instruction changes.
+    var before: X87State = undefined;
+    if (precise) before = .save(s.r);
     const result = try execOperation(s, encoded, next_rip);
     if (result == .trap) return result;
     if (!control) {
@@ -1367,11 +1466,17 @@ pub fn exec(s: c.St, encoded: d.Insn, next_rip: u64) c.Error!c.Exit {
         const suppress = precise and (pending_bits & suppress_mask) != 0;
         if (suppress) {
             var status = s.r.fpu_sw;
+            // A comparison reports its result (unordered) in C3/C2/C0 or
+            // ZF/PF/CF also when the exception is unmasked.
+            const compare = compareInstruction(encoded);
             if ((pending_bits & 7) != 0) {
-                status = (status & ~@as(u16, 0x4538)) | (before.fpu_sw & 0x4538);
+                const restore: u16 = if (compare) 0x0038 else 0x4538;
+                status = (status & ~restore) | (before.fpu_sw & restore);
                 if ((status & 0x40) == 0) status &= ~@as(u16, 0x200);
             }
-            s.r.* = before;
+            const rflags = s.r.rflags;
+            before.restore(s.r);
+            if (compare) s.r.rflags = rflags;
             s.r.fpu_sw = (status & ~@as(u16, 0x3800)) | (before.fpu_sw & 0x3800);
         }
         s.r.fpu_rip = c.maskVa(s.r, next_rip -% encoded.len);
@@ -1385,6 +1490,18 @@ pub fn exec(s: c.St, encoded: d.Insn, next_rip: u64) c.Error!c.Exit {
 }
 
 fn execOperation(s: c.St, encoded: d.Insn, next_rip: u64) c.Error!c.Exit {
+    // One copy per opcode and form keeps each frame small: the whole
+    // switch in one function needs several KiB of kernel stack.
+    inline for (0xd8..0xe0) |op| {
+        if (encoded.op == op) {
+            return if (encoded.isReg()) execOperationOf(false, op, s, encoded, next_rip) else execOperationOf(true, op, s, encoded, next_rip);
+        }
+    }
+    unreachable;
+}
+
+noinline fn execOperationOf(comptime memory: bool, comptime op: u8, s: c.St, encoded: d.Insn, next_rip: u64) c.Error!c.Exit {
+    if (encoded.op != op or encoded.isReg() == memory) unreachable;
     var insn = encoded;
     // Register-only historical aliases retained by current Intel CPUs and
     // described by the independent XED tables. Share the canonical operation.
@@ -1459,7 +1576,9 @@ fn execOperation(s: c.St, encoded: d.Insn, next_rip: u64) c.Error!c.Exit {
                 const mem_v = if (insn.op == 0xd8) fromF32(try c.readMemNoAlign(s, u32, va)) else fromF64(try c.readMemNoAlign(s, u64, va));
                 const st0 = getSt(r, 0);
                 const threshold: u16 = if (insn.op == 0xd8) bias80 - 126 else bias80 - 1022;
-                if (!isNan(st0) and !isUnsupported(st0) and !isNan(mem_v) and mem_v.sig != 0 and (mem_v.exp & 0x7fff) < threshold) r.fpu_sw |= 2;
+                // (a denormal dividend over zero reports only #Z)
+                const denormal_over_zero = reg == 7 and isZero(st0);
+                if (!isNan(st0) and !isUnsupported(st0) and !isNan(mem_v) and !denormal_over_zero and mem_v.sig != 0 and (mem_v.exp & 0x7fff) < threshold) r.fpu_sw |= 2;
                 switch (reg) {
                     0 => setSt(r, 0, add80Controlled(st0, mem_v, false, pc, rm, &r.fpu_sw, r.fpu_cw)),
                     1 => setSt(r, 0, mul80Controlled(st0, mem_v, pc, rm, &r.fpu_sw, r.fpu_cw)),
@@ -1575,7 +1694,7 @@ fn execOperation(s: c.St, encoded: d.Insn, next_rip: u64) c.Error!c.Exit {
                 5 => pushSt(r, fromSignedInt(@as(i64, @bitCast(try c.readMemNoAlign(s, u64, va))))),
                 6 => try fbstp(s, va, rm),
                 7 => {
-                    try c.writeMemNoAlign(s, u64, va, toSignedInt(getSt(r, 0), 64, rm, &r.fpu_sw));
+                    try writeData(s, u64, va, toSignedInt(getSt(r, 0), 64, rm, &r.fpu_sw));
                     popSt(r);
                 },
             },
@@ -1642,8 +1761,10 @@ fn execOperation(s: c.St, encoded: d.Insn, next_rip: u64) c.Error!c.Exit {
             },
             0xf2 => {
                 if (sincos80(getSt(r, 0), &r.fpu_sw)) |sc| {
-                    setSt(r, 0, roundWide80(sc.s / sc.c, 0, r.fpu_cw, &r.fpu_sw));
-                    pushSt(r, const_one);
+                    const t = tinyResult(roundWide80(sc.s / sc.c, 0, r.fpu_cw, &r.fpu_sw), &r.fpu_sw);
+                    setSt(r, 0, t);
+                    // A NaN operand or an invalid one pushes the NaN result, not 1.0.
+                    pushSt(r, if (isNan(t)) t else const_one);
                 }
             },
             0xf3 => {
@@ -1653,27 +1774,34 @@ fn execOperation(s: c.St, encoded: d.Insn, next_rip: u64) c.Error!c.Exit {
             },
             0xf4 => {
                 const st0 = getSt(r, 0);
-                if (isNan(st0)) {
+                if (isUnsupported(st0)) {
+                    r.fpu_sw |= 0x01;
+                    setSt(r, 0, qnan80);
+                    pushSt(r, qnan80);
+                } else if (isNan(st0)) {
                     if (isSnan(st0)) r.fpu_sw |= 0x01;
                     setSt(r, 0, .{ .sig = st0.sig | 0x4000_0000_0000_0000, .exp = st0.exp });
                     pushSt(r, .{ .sig = st0.sig | 0x4000_0000_0000_0000, .exp = st0.exp });
                 } else if (isInf(st0)) {
-                    setSt(r, 0, st0);
+                    // exponent +inf, significand the signed infinity
+                    setSt(r, 0, inf80_pos);
                     pushSt(r, st0);
                 } else if (isZero(st0)) {
+                    // exponent -inf (#Z), significand the signed zero
                     r.fpu_sw |= 0x04;
-                    setSt(r, 0, .{ .sig = 0x8000_0000_0000_0000, .exp = mkExp(!signOf(st0), 0x7fff) });
+                    setSt(r, 0, .{ .sig = 0x8000_0000_0000_0000, .exp = 0xffff });
                     pushSt(r, st0);
                 } else {
+                    if (isDenormal(st0)) r.fpu_sw |= 2;
                     const u = unpack80(st0);
                     setSt(r, 0, fromSignedInt(u.e - bias80));
                     pushSt(r, .{ .sig = u.sig, .exp = mkExp(u.s, bias80) });
                 }
             },
-            0xf5 => setSt(r, 0, prem80(getSt(r, 0), getSt(r, 1), true, &r.fpu_sw)),
+            0xf5 => setSt(r, 0, prem80(getSt(r, 0), getSt(r, 1), true, &r.fpu_sw, r.fpu_cw)),
             0xf6 => c.x87SetTop(r, c.x87Top(r) -% 1),
             0xf7 => c.x87SetTop(r, c.x87Top(r) +% 1),
-            0xf8 => setSt(r, 0, prem80(getSt(r, 0), getSt(r, 1), false, &r.fpu_sw)),
+            0xf8 => setSt(r, 0, prem80(getSt(r, 0), getSt(r, 1), false, &r.fpu_sw, r.fpu_cw)),
             0xf9 => {
                 const res = fyl2x80(getSt(r, 1), getSt(r, 0), true, &r.fpu_sw, r.fpu_cw);
                 popSt(r);
@@ -1682,14 +1810,14 @@ fn execOperation(s: c.St, encoded: d.Insn, next_rip: u64) c.Error!c.Exit {
             0xfa => setSt(r, 0, sqrt80Controlled(getSt(r, 0), pc, rm, &r.fpu_sw, r.fpu_cw)),
             0xfb => {
                 if (sincos80(getSt(r, 0), &r.fpu_sw)) |sc| {
-                    setSt(r, 0, roundWide80(sc.s, 0, r.fpu_cw, &r.fpu_sw));
+                    setSt(r, 0, tinyResult(roundWide80(sc.s, 0, r.fpu_cw, &r.fpu_sw), &r.fpu_sw));
                     pushSt(r, roundWide80(sc.c, 0, r.fpu_cw, &r.fpu_sw));
                 }
             },
             0xfc => setSt(r, 0, roundInt80(getSt(r, 0), rm, &r.fpu_sw)),
             0xfd => setSt(r, 0, fscale80Controlled(getSt(r, 0), getSt(r, 1), pc, rm, &r.fpu_sw, r.fpu_cw)),
             0xfe => {
-                if (sincos80(getSt(r, 0), &r.fpu_sw)) |sc| setSt(r, 0, roundWide80(sc.s, 0, r.fpu_cw, &r.fpu_sw));
+                if (sincos80(getSt(r, 0), &r.fpu_sw)) |sc| setSt(r, 0, tinyResult(roundWide80(sc.s, 0, r.fpu_cw, &r.fpu_sw), &r.fpu_sw));
             },
             0xff => {
                 if (sincos80(getSt(r, 0), &r.fpu_sw)) |sc| setSt(r, 0, roundWide80(sc.c, 0, r.fpu_cw, &r.fpu_sw));
@@ -1821,7 +1949,9 @@ fn fxam(r: *c.Regs) void {
     }
     const st0 = getSt(r, 0);
     const s = signOf(st0);
-    if (isNan(st0)) {
+    if (isUnsupported(st0)) {
+        setCFlags(r, false, false, s, false);
+    } else if (isNan(st0)) {
         setCFlags(r, false, false, s, true);
     } else if (isInf(st0)) {
         setCFlags(r, false, true, s, true);

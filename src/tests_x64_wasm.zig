@@ -7,6 +7,7 @@ export fn kwemu_test_compile_hook() void {
 }
 
 test {
+    _ = @import("tests_x64_interp.zig");
     _ = @import("x64/jit/emit.zig");
     _ = jit_tests;
     _ = @import("emu/kwemu.zig");

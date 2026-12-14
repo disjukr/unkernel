@@ -2,9 +2,9 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (C) 2026 Jeremy Su
 # Prepare disposable benchmark inputs, never a persistent guest disk.
-# Usage: test/x86-perf-prepare.sh AARCH64_DEBIAN_ROOT [OUTPUT_DIRECTORY]
+# Usage: test/x64-tools/x86-perf-prepare.sh AARCH64_DEBIAN_ROOT [OUTPUT_DIRECTORY]
 set -euo pipefail
-. "$(dirname "$0")/../kernel/tools/env.sh"
+. "$(dirname "$0")/../../kernel/tools/env.sh"
 debroot="$(realpath "${1:?an extracted aarch64 Debian root is required}")"
 out="$(realpath -m "${2:-$build/x86-perf}")"
 need_zig
@@ -53,5 +53,5 @@ done
 	cd "$out"
 	find assets -type f -print0 | sort -z | xargs -0 sha256sum > inputs.sha256
 )
-cp "$root/test/x86-kernel-bench.example.json" "$out/kernel.json"
+cp "$root/test/x64-tools/x86-kernel-bench.example.json" "$out/kernel.json"
 echo "Inputs prepared in $out; adjust the paths in $out/kernel.json if using a custom output directory."

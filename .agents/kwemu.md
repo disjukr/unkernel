@@ -151,6 +151,27 @@ block is shaped is the ISA's (a64/tier.md).
   than clear `priv.smc` directly: it publishes the shared x86 code epoch
   again after the write, before a later guest instruction can expose
   completion. This applies to both ISAs and to raw-pointer atomics.
+- **x86 code and several CPUs** (kwemu.zig, at `x64_code_epoch`). x86
+  has no IC IVAU, so a CPU's store must itself find out whether another
+  CPU trusts x86 code in its page. Each CPU holds one reference per host
+  page with a valid x86 block of its own in a shared table (1024 bins of
+  7 exact page words and an overflow count; the reference sits in the
+  page's code mark, `mark_pub`) and gives it back when no such block can
+  be trusted any more: its exec mapping flushed (`flushAll`, `flushRange`),
+  its mark dropped, evicted or emptied by a store, a nursery reset that
+  does not keep it, a cache reset. Write-TLB fills of a published page
+  set `code_flag`; a store through it moves `x64_code_epoch`, and x86
+  CPUs retire everything when they see it move. An entry filled before
+  the page was published is caught up with (`x64Sync`: the page's first
+  reference names it in a ring and moves `x64_mark_epoch`): before any
+  write-TLB entry is replaced or flushed, at kw_x64_run's exit and at
+  the x86 run loop's checks; an entry of a newly published page is
+  flagged and the code epoch moves, since a store may have gone through
+  it. arm64 pays one plain load per write-TLB fill while no x86 block
+  is valid anywhere, and nothing in UP builds. Not covered: an arm64
+  task's stores into x86 code through shared memory are seen only through
+  flagged entries, and a compiled x86 loop catches up only when it leaves
+  for `run`.
 - **FP** (`fpu.zig`). All five rounding modes and flags exact. RNE uses
   host-float fast paths with exact inexact detection. f64 FMA uses Boldo
   & Melquiond's emulated FMA (Dekker product, TwoSum, round to odd),
@@ -355,8 +376,11 @@ region left from.
   only in modules that can still grow), and the
   exit that reaches the threshold returns to `run`, whose `noteExit`
   (with `cur_slot`) grows the region. Both front ends use the same
-  chaining path: the transfer cache is keyed by the ISA's full block key
-  and cleared by every `kw_set_pgd`, and an address space runs one ISA. Checked-entry stops return
+  chaining path: the transfer cache is keyed by the ISA's full block key,
+  an x86 block's with bit 62 flipped (`xfer_x86`, a key no A64 branch
+  target and no A64 block pc can equal), so both ISAs' blocks of one pc
+  never take each other's entry, though the kernel runs one ISA per
+  address space and every `kw_set_pgd` clears the cache. Checked-entry stops return
   to the dispatcher; x86 also returns when a generic instruction changes
   debug state or leaves an interrupt shadow.
 - **Module format v2** (caps bit 8, `emitRegionV2`, off by default). A

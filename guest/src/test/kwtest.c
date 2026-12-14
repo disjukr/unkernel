@@ -2129,6 +2129,45 @@ static void isa_result_checks(char *self)
 }
 #endif
 
+#if defined(__aarch64__) || defined(__x86_64__)
+/*
+ * exec across ISAs: a child execs the other ISA's kwtest, which execs
+ * abitest-x86_64 (among its checks the registers exec leaves). From arm64
+ * the x86 register file is new to the task; from x86 it is the task's own
+ * again, after an arm64 image in between.
+ */
+static void isa_hop_check(void)
+{
+#ifdef __aarch64__
+	const char *other = "/usr/bin/kwtest-x86_64";
+#else
+	const char *other = "/usr/bin/kwtest";
+#endif
+	int status = -1, null;
+	pid_t pid;
+
+	if (access(other, X_OK) || access("/usr/bin/abitest-x86_64", X_OK)) {
+		printf("ok   exec across ISAs: no %s or abitest-x86_64 (skipped)\n", other);
+		return;
+	}
+	pid = fork();
+	if (pid == 0) {
+		null = open("/dev/null", O_WRONLY);
+		if (null >= 0)
+			dup2(null, 1), dup2(null, 2);
+		execl(other, "kwtest", "isa-hop", (char *)NULL);
+		_exit(errno == ENOEXEC ? 126 : 127);
+	}
+	waitpid(pid, &status, 0);
+	if (WIFEXITED(status) && WEXITSTATUS(status) == 126) {
+		printf("ok   exec across ISAs: a kernel without x86 tasks (skipped)\n");
+		return;
+	}
+	CHECK(WIFEXITED(status) && !WEXITSTATUS(status),
+	      "exec across ISAs: %s, then abitest-x86_64: status %#x", other, status);
+}
+#endif
+
 static volatile int alarms;
 
 static void on_alarm(int sig)
@@ -2282,6 +2321,312 @@ static void seccomp_checks(void)
 	      WIFSIGNALED(st_kill) && WTERMSIG(st_kill) == SIGSYS ? "ok" : "BAD",
 	      c == 'w' && WIFSIGNALED(st_strict) && WTERMSIG(st_strict) == SIGKILL ? "ok" : "BAD");
 }
+
+/*
+ * Tasks of the other ISAs (CONFIG_WASM_X86). A program whose interpreter
+ * is of another machine fails exec with ELIBBAD: a minimal ELF of this
+ * machine whose PT_INTERP names `interp`, exec'd in a child.
+ */
+static int exec_foreign_interp(const char *interp)
+{
+	struct {
+		Elf64_Ehdr eh;
+		Elf64_Phdr ph[2];
+		char path[64];
+	} f;
+	const char *file = "/tmp/kwtest-interp";
+	int fd, status = -1;
+	pid_t pid;
+
+	memset(&f, 0, sizeof(f));
+	memcpy(f.eh.e_ident, ELFMAG, SELFMAG);
+	f.eh.e_ident[EI_CLASS] = ELFCLASS64;
+	f.eh.e_ident[EI_DATA] = ELFDATA2LSB;
+	f.eh.e_ident[EI_VERSION] = EV_CURRENT;
+	f.eh.e_type = ET_EXEC;
+#ifdef __aarch64__
+	f.eh.e_machine = EM_AARCH64;
+#else
+	f.eh.e_machine = EM_X86_64;
+#endif
+	f.eh.e_version = EV_CURRENT;
+	f.eh.e_entry = 0x400000 + sizeof(f);
+	f.eh.e_phoff = offsetof(typeof(f), ph);
+	f.eh.e_ehsize = sizeof(f.eh);
+	f.eh.e_phentsize = sizeof(f.ph[0]);
+	f.eh.e_phnum = 2;
+	snprintf(f.path, sizeof(f.path), "%s", interp);
+	f.ph[0].p_type = PT_INTERP;
+	f.ph[0].p_flags = PF_R;
+	f.ph[0].p_offset = offsetof(typeof(f), path);
+	f.ph[0].p_vaddr = 0x400000 + f.ph[0].p_offset;
+	f.ph[0].p_filesz = f.ph[0].p_memsz = strlen(f.path) + 1;
+	f.ph[0].p_align = 1;
+	f.ph[1].p_type = PT_LOAD;
+	f.ph[1].p_flags = PF_R | PF_X;
+	f.ph[1].p_vaddr = 0x400000;
+	f.ph[1].p_filesz = f.ph[1].p_memsz = sizeof(f);
+	f.ph[1].p_align = 4096;
+	fd = open(file, O_WRONLY | O_CREAT | O_TRUNC, 0755);
+	if (fd < 0 || write(fd, &f, sizeof(f)) != sizeof(f))
+		return -1;
+	close(fd);
+	pid = fork();
+	if (pid == 0) {
+		char *av[] = { (char *)file, NULL };
+
+		execv(file, av);
+		_exit(errno);
+	}
+	waitpid(pid, &status, 0);
+	unlink(file);
+	return WIFEXITED(status) ? WEXITSTATUS(status) : 0x100 | WTERMSIG(status);
+}
+
+#ifdef __aarch64__
+/*
+ * An arm64-only seccomp allowlist (KILL for any other arch) kills an x86
+ * program exec'd under it at its first syscall.
+ */
+static int exec_under_a64_filter(const char *path)
+{
+	struct sock_filter f[] = {
+		BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, arch)),
+		BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AUDIT_ARCH_AARCH64, 0, 1),
+		BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+		BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS),
+	};
+	struct sock_fprog prog = { sizeof(f) / sizeof(f[0]), f };
+	int status = -1;
+	pid_t pid = fork();
+
+	if (pid == 0) {
+		char *av[] = { (char *)path, NULL };
+
+		if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) || syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, 0, &prog))
+			_exit(1);
+		execv(path, av);
+		_exit(errno == ENOEXEC ? 126 : 2);
+	}
+	waitpid(pid, &status, 0);
+	return WIFEXITED(status) ? WEXITSTATUS(status) : 0x100 | WTERMSIG(status);
+}
+
+static void isa_mix_checks(void)
+{
+	const char *x64 = "/usr/bin/abitest-x86_64", *i386 = "/usr/bin/abitest32";
+	int interp, k64 = 0x100 | SIGSYS, k32 = 0x100 | SIGSYS;
+
+	if (access(x64, X_OK))
+		return;	/* no x86 programs (a release bundle) */
+	k64 = exec_under_a64_filter(x64);
+	if (k64 == 126) {
+		printf("ok   other ISAs: a kernel without x86 tasks (skipped)\n");
+		return;
+	}
+	if (!access(i386, X_OK))
+		k32 = exec_under_a64_filter(i386);
+	interp = exec_foreign_interp(x64);
+	CHECK(k64 == (0x100 | SIGSYS) && k32 == (0x100 | SIGSYS) && interp == ELIBBAD,
+	      "other ISAs: x86-64 %s and i386 %s under an arm64-only seccomp filter, x86-64 interpreter %s (%#x %#x %d)",
+	      k64 == (0x100 | SIGSYS) ? "killed" : "BAD", k32 == (0x100 | SIGSYS) ? "killed" : "BAD",
+	      interp == ELIBBAD ? "ELIBBAD" : "BAD", k64, k32, interp);
+}
+#elif defined(__x86_64__)
+static volatile void *sys_addr;
+
+static void on_sigsys_addr(int sig, siginfo_t *si, void *uc)
+{
+	on_sigsys(sig, si, uc);
+	sys_addr = si->si_call_addr;
+}
+
+static int seccomp_child(int (*fn)(void), struct sock_filter *f, unsigned short n)
+{
+	struct sock_fprog prog = { n, f };
+	int status = -1;
+	pid_t pid = fork();
+
+	if (pid == 0) {
+		struct sigaction sa = { 0 };
+
+		sa.sa_sigaction = on_sigsys_addr;
+		sa.sa_flags = SA_SIGINFO;
+		sigaction(SIGSYS, &sa, NULL);
+		if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) || syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, 0, &prog))
+			_exit(100);
+		_exit(fn());
+	}
+	waitpid(pid, &status, 0);
+	return WIFEXITED(status) ? WEXITSTATUS(status) : 0x100 | WTERMSIG(status);
+}
+
+/* A filter for x86-64 alone (others allowed): its getpid rule must apply. */
+static int sc_foreign_allow(void)
+{
+	return syscall(SYS_getpid) == -1 && errno == EPERM ? 0 : 1;
+}
+
+/* int 0x80 from 64-bit code is an i386 syscall (seccomp's arch I386). */
+static int sc_int80(void)
+{
+	long ret;
+
+	__asm__ volatile("int $0x80" : "=a"(ret) : "a"(20) : "memory");
+	return sys_arch == AUDIT_ARCH_I386 && sys_nr == 20 && sys_code == SYS_SECCOMP ? 0 : 1;
+}
+
+/* The vsyscall page's gettimeofday (TRAP) and time (ERRNO) under seccomp. */
+static int sc_vsyscall(void)
+{
+	long (*vgtod)(struct timeval *, void *) = (void *)0xffffffffff600000UL;
+	long (*vtime)(long *) = (void *)0xffffffffff600400UL;
+	struct timeval tv = { 0, 0 };
+	int bad = 0;
+
+	vgtod(&tv, NULL);
+	bad |= !(sys_nr == SYS_gettimeofday && sys_arch == AUDIT_ARCH_X86_64 && sys_errno == 5 &&
+		 sys_addr == (void *)0xffffffffff600000UL);
+	bad |= (vtime(NULL) != -EPERM) << 1;
+	return bad;
+}
+
+/*
+ * A signal while running 32-bit code (CS 0x23) of an x86-64 task: its
+ * 64-bit handler gets a 64-bit frame (the handler's ABI), and sigreturn
+ * goes back to the 32-bit code. The code is this (non-PIE) program's,
+ * below 4 GiB; it does not touch the stack.
+ */
+static volatile unsigned sig32_cs;
+
+static void on_usr2_cs(int sig, siginfo_t *si, void *ucv)
+{
+	ucontext_t *uc = ucv;
+
+	sig32_cs = uc->uc_mcontext.gregs[18] & 0xffff;	/* REG_CSGSFS */
+}
+
+static __attribute__((noinline)) long kill_from_32bit(pid_t pid, int sig)
+{
+	struct {
+		uint32_t off;
+		uint16_t sel;
+	} __attribute__((packed)) far = { 0, 0x23 };
+	long ret;
+
+	__asm__ volatile(
+		"movl $1f, (%%rdi)\n\t"
+		"ljmpl *(%%rdi)\n\t"
+		".code32\n"
+		"1:\n\t"
+		"movl $37, %%eax\n\t"	/* i386 kill */
+		"int $0x80\n\t"
+		"ljmp $0x33, $2f\n\t"
+		".code64\n"
+		"2:\n\t"
+		: "=a"(ret)
+		: "D"(&far), "b"(pid), "c"(sig)
+		: "memory");
+	return ret;
+}
+
+/* A sled of `n` copies of a 2-byte instruction, then ret, run with eax 0x2b. */
+static long sled_alarms;
+
+static void on_sled_alarm(int sig)
+{
+	sled_alarms++;
+}
+
+static double run_sled(uint8_t b0, uint8_t b1, size_t n, long *alarms)
+{
+	struct itimerval it = { { 0, 2000 }, { 0, 2000 } }, off = { 0 };
+	uint8_t *code = mmap(NULL, 2 * n + 1, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	struct timespec t0, t1;
+
+	if (code == MAP_FAILED)
+		return -1;
+	for (size_t i = 0; i < n; i++) {
+		code[2 * i] = b0;
+		code[2 * i + 1] = b1;
+	}
+	code[2 * n] = 0xc3;
+	signal(SIGALRM, on_sled_alarm);
+	sled_alarms = 0;
+	clock_gettime(CLOCK_MONOTONIC, &t0);
+	setitimer(ITIMER_REAL, &it, NULL);
+	__asm__ volatile("movl $0x2b, %%eax\n\tcall *%0" : : "r"(code) : "rax", "memory");
+	setitimer(ITIMER_REAL, &off, NULL);
+	clock_gettime(CLOCK_MONOTONIC, &t1);
+	signal(SIGALRM, SIG_DFL);
+	*alarms = sled_alarms;
+	munmap(code, 2 * n + 1);
+	return (t1.tv_sec - t0.tv_sec) + (t1.tv_nsec - t0.tv_nsec) / 1e9;
+}
+
+static void isa_mix_checks(void)
+{
+	struct sock_filter foreign[] = {
+		BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, arch)),
+		BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AUDIT_ARCH_X86_64, 1, 0),
+		BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+		BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
+		BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_getpid, 0, 1),
+		BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM),
+		BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+	};
+	struct sock_filter x64only[] = {
+		BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, arch)),
+		BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AUDIT_ARCH_X86_64, 0, 1),
+		BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+		BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP | 9),
+	};
+	struct sock_filter vsys[] = {
+		BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, arch)),
+		BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AUDIT_ARCH_X86_64, 1, 0),
+		BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS),
+		BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
+		BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_gettimeofday, 0, 1),
+		BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP | 5),
+		BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_time, 0, 1),
+		BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM),
+		BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+	};
+	struct sigaction sa = { 0 }, old;
+	int a, b, c, interp;
+	long k, ss_alarms = 0, nop_alarms = 0;
+	double ss_t, nop_t;
+
+	a = seccomp_child(sc_foreign_allow, foreign, sizeof(foreign) / sizeof(foreign[0]));
+	b = seccomp_child(sc_int80, x64only, sizeof(x64only) / sizeof(x64only[0]));
+	c = seccomp_child(sc_vsyscall, vsys, sizeof(vsys) / sizeof(vsys[0]));
+	CHECK(!a && !b && !c, "seccomp x86: x86-64-only rules under a foreign-arch ALLOW %s, int 0x80 as I386 %s, vsyscall page %s (%#x %#x %#x)",
+	      !a ? "ok" : "BAD", !b ? "ok" : "BAD", !c ? "ok" : "BAD", a, b, c);
+
+	sa.sa_sigaction = on_usr2_cs;
+	sa.sa_flags = SA_SIGINFO;
+	sigaction(SIGUSR2, &sa, &old);
+	sig32_cs = 0;
+	k = kill_from_32bit(getpid(), SIGUSR2);
+	sigaction(SIGUSR2, &old, NULL);
+	CHECK(k == 0 && sig32_cs == 0x23, "signal in 32-bit code: 64-bit handler saw CS %#x, back in 32-bit code: kill %ld",
+	      sig32_cs, k);
+
+	/*
+	 * A run of SS loads must not hold off the 2 ms timer: only the first
+	 * of consecutive SS loads inhibits interrupts. At least one SIGALRM
+	 * per 250 ms of the run (each SS load ends a block, so it is slow).
+	 */
+	nop_t = run_sled(0x66, 0x90, 256u << 10, &nop_alarms);
+	ss_t = run_sled(0x8e, 0xd0, 256u << 10, &ss_alarms);
+	CHECK(nop_t >= 0 && ss_t >= 0 && ss_alarms >= 2 && ss_alarms * 0.25 >= ss_t,
+	      "MOV SS sled: %.3f s, %ld SIGALRMs (2-byte NOPs: %.3f s, %ld)", ss_t, ss_alarms, nop_t, nop_alarms);
+
+	interp = access("/usr/bin/abitest", X_OK) ? ELIBBAD : exec_foreign_interp("/usr/bin/abitest");
+	CHECK(interp == ELIBBAD, "an arm64 interpreter for an x86-64 program: %s (%d)", interp == ELIBBAD ? "ELIBBAD" : "BAD",
+	      interp);
+}
+#endif
 
 /*
  * Landlock, in a child: the ABI is 3 or later (it handles truncate), and a
@@ -2910,8 +3255,9 @@ static void pt_regs_checks(void)
 	struct pt_gpr_x64 g, g2;
 	struct pt_fpr_x64 f;
 	uint8_t xstate[832];
-	long lg = 0, lf = 0, lx = 0;
-	int sig = 0, set = 0, rc = -1;
+	uint64_t xcr0_sw = 0, xcr0_hdr = 0;
+	long lg = 0, lf = 0, lx = 0, dr7 = -1;
+	int sig = 0, set = 0, keep = 0, dr = 0, rc = -1;
 	pid_t pid = fork();
 	if (pid == 0) {
 		ptrace(PTRACE_TRACEME, 0, 0, 0);
@@ -2934,18 +3280,36 @@ static void pt_regs_checks(void)
 			set = pt_regset_x64(PTRACE_SETREGSET, pid, NT_PRSTATUS, &g, sizeof(g)) == sizeof(g) &&
 			      pt_regset_x64(PTRACE_GETREGSET, pid, NT_PRSTATUS, &g2, sizeof(g2)) == sizeof(g2) &&
 			      g2.r12 == PT_B;
+			/* An invalid selector fails the write and changes nothing. */
+			g.r12 = PT_A;
+			g.ds = 0x1234;
+			keep = pt_regset_x64(PTRACE_SETREGSET, pid, NT_PRSTATUS, &g, sizeof(g)) < 0 &&
+			       pt_regset_x64(PTRACE_GETREGSET, pid, NT_PRSTATUS, &g2, sizeof(g2)) == sizeof(g2) &&
+			       g2.r12 == PT_B && g2.ds != 0x1234;
 		}
+		if (lx == sizeof(xstate)) {
+			memcpy(&xcr0_sw, xstate + 464, 8);
+			memcpy(&xcr0_hdr, xstate + 512, 8);
+		}
+		/* struct user's u_debugreg (848): DR7 reads 0, takes 0, refuses an enable. */
+		errno = 0;
+		dr7 = ptrace(PTRACE_PEEKUSER, pid, (void *)(848 + 7 * 8), 0);
+		dr = dr7 == 0 && !errno && !ptrace(PTRACE_POKEUSER, pid, (void *)(848 + 7 * 8), 0) &&
+		     ptrace(PTRACE_POKEUSER, pid, (void *)(848 + 7 * 8), (void *)1) == -1 && errno == EIO &&
+		     ptrace(PTRACE_PEEKUSER, pid, (void *)912, 0) == -1 && errno == EIO;
 	}
 	rc = pt_reap_x64(pid, ptrace(PTRACE_CONT, pid, 0, 0) != 0);
-	CHECK(sig == SIGTRAP && lg == sizeof(g) && g.bx == PT_A && lf == sizeof(f) && lx >= 512 && set && rc == 0,
-	      "ptrace regs x64: PRSTATUS=%ld/%zu PRFPREG=%ld/%zu XSTATE=%ld set=%d rc=%#x",
-	      lg, sizeof(g), lf, sizeof(f), lx, set, rc);
+	CHECK(sig == SIGTRAP && lg == sizeof(g) && g.bx == PT_A && lf == sizeof(f) && lx == sizeof(xstate) && set &&
+	      keep && xcr0_sw && xcr0_sw == xcr0_hdr && dr && rc == 0,
+	      "ptrace regs x64: PRSTATUS=%ld/%zu PRFPREG=%ld/%zu XSTATE=%ld (XCR0 %#llx/%#llx) set=%d bad selector %s debug regs %s rc=%#x",
+	      lg, sizeof(g), lf, sizeof(f), lx, (unsigned long long)xcr0_sw, (unsigned long long)xcr0_hdr, set,
+	      keep ? "kept" : "BAD", dr ? "ok" : "BAD", rc);
 }
 
 static void pt_syscall_checks(void)
 {
 	struct pt_gpr_x64 g;
-	long r1 = -1, r2 = -1, r3 = -1;
+	long r1 = -1, r2 = -1, r3 = -1, r4 = -1, entry_ax = 0;
 	int entry = 0, rc = -1;
 	pid_t pid = fork();
 	if (pid == 0) {
@@ -2957,6 +3321,7 @@ static void pt_syscall_checks(void)
 		bad |= (syscall(SYS_close, 4242) != mypid) << 0;
 		bad |= (syscall(SYS_close, 4243) != 77) << 1;
 		bad |= (syscall(SYS_getpgid, 999999) != mypgid) << 2;
+		bad |= (syscall(SYS_close, 4244) != -1 || errno != ENOSYS) << 3;
 		_exit(bad);
 	}
 	if (pt_wait_x64(pid) != SIGSTOP || ptrace(PTRACE_SETOPTIONS, pid, 0, (void *)PTRACE_O_TRACESYSGOOD))
@@ -2965,6 +3330,7 @@ static void pt_syscall_checks(void)
 		pt_regset_x64(PTRACE_GETREGSET, pid, NT_PRSTATUS, &g, sizeof(g));
 		if (g.orig_ax == SYS_close && g.di == 4242) {
 			entry = 1;
+			entry_ax = (long)g.ax;	/* -ENOSYS, as x86 */
 			g.orig_ax = SYS_getpid;
 			pt_regset_x64(PTRACE_SETREGSET, pid, NT_PRSTATUS, &g, sizeof(g));
 			if (pt_cont_x64(PTRACE_SYSCALL, pid, 0) == (SIGTRAP | 0x80)) {
@@ -3000,9 +3366,22 @@ static void pt_syscall_checks(void)
 			r3 = (long)g.ax;
 		}
 	}
+	/* A skip that leaves rax returns the entry's -ENOSYS. */
+	if (pt_cont_x64(PTRACE_SYSCALL, pid, 0) != (SIGTRAP | 0x80))
+		goto out;
+	pt_regset_x64(PTRACE_GETREGSET, pid, NT_PRSTATUS, &g, sizeof(g));
+	if (g.orig_ax == SYS_close && g.di == 4244) {
+		g.orig_ax = -1;
+		pt_regset_x64(PTRACE_SETREGSET, pid, NT_PRSTATUS, &g, sizeof(g));
+		if (pt_cont_x64(PTRACE_SYSCALL, pid, 0) == (SIGTRAP | 0x80)) {
+			pt_regset_x64(PTRACE_GETREGSET, pid, NT_PRSTATUS, &g, sizeof(g));
+			r4 = (long)g.ax;
+		}
+	}
 	rc = pt_reap_x64(pid, ptrace(PTRACE_CONT, pid, 0, 0) != 0);
-	CHECK(entry && r1 == pid && r2 == 77 && r3 == getpgid(0) && rc == 0,
-	      "ptrace syscall x64: entry=%d getpid=%ld skip=%ld pgid=%ld rc=%#x", entry, r1, r2, r3, rc);
+	CHECK(entry && entry_ax == -ENOSYS && r1 == pid && r2 == 77 && r3 == getpgid(0) && r4 == -ENOSYS && rc == 0,
+	      "ptrace syscall x64: entry=%d rax at entry %ld, getpid=%ld skip=%ld pgid=%ld skip without rax %ld rc=%#x",
+	      entry, entry_ax, r1, r2, r3, r4, rc);
 	return;
 out:
 	CHECK(0, "ptrace syscall x64: stop broken (%#x)", pt_reap_x64(pid, 1));
@@ -3094,7 +3473,8 @@ static void core_checks(void)
 {
 	static unsigned char buf[1 << 16];
 	Elf64_Ehdr *eh = (Elf64_Ehdr *)buf;
-	int status, fd, bx = 0, fp = 0, notes = 0;
+	int status, fd, bx = 0, fp = 0, notes = 0, fpvalid = 0;
+	unsigned prsz = 0;
 	ssize_t n = 0;
 	unlink("/tmp/core");
 	pid_t pid = fork();
@@ -3124,9 +3504,12 @@ static void core_checks(void)
 				if (d + nh->n_descsz > end)
 					break;
 				notes++;
-				if (nh->n_type == NT_PRSTATUS && nh->n_descsz >= 112 + sizeof(struct pt_gpr_x64)) {
+				/* x86-64's elf_prstatus: 112, the registers, pr_fpvalid, 336 in all. */
+				if (nh->n_type == NT_PRSTATUS && nh->n_descsz >= 112 + sizeof(struct pt_gpr_x64) + 4) {
 					const struct pt_gpr_x64 *pr = (const struct pt_gpr_x64 *)(buf + d + 112);
 					bx = pr->bx == PT_A;
+					prsz = nh->n_descsz;
+					memcpy(&fpvalid, buf + d + 112 + sizeof(*pr), 4);
 				}
 				fp |= nh->n_type == NT_PRFPREG && nh->n_descsz == sizeof(struct pt_fpr_x64);
 				off = d + ((nh->n_descsz + 3) & ~3u);
@@ -3134,8 +3517,9 @@ static void core_checks(void)
 		}
 	}
 	unlink("/tmp/core");
-	CHECK(WIFSIGNALED(status) && WTERMSIG(status) == SIGTRAP && WCOREDUMP(status) && bx && fp,
-	      "core dump x64: notes=%d PRSTATUS.bx=%d PRFPREG=%d", notes, bx, fp);
+	CHECK(WIFSIGNALED(status) && WTERMSIG(status) == SIGTRAP && WCOREDUMP(status) && bx && fp && prsz == 336 &&
+	      fpvalid == 1,
+	      "core dump x64: notes=%d PRSTATUS %u bytes (bx=%d, pr_fpvalid %d) PRFPREG=%d", notes, prsz, bx, fpvalid, fp);
 }
 #endif
 
@@ -4669,8 +5053,7 @@ static void park_vfork_check(void)
  * without LSE) and a pthread mutex (exclusives plus futex wait and wake
  * across CPUs); every
  * increment must count, and the threads must have run on more than one
- * CPU. Pin them as in the LSE/exclusive checks: short atomic loops must
- * not finish on one CPU while waiting for the scheduler's next pull.
+ * CPU (tasks stay on the CPU they first ran on).
  */
 #define SMP_THREADS 3
 #define SMP_ITERS 300000
@@ -4680,13 +5063,9 @@ static struct {
 	volatile int go;
 } smp_shared = { .lock = PTHREAD_MUTEX_INITIALIZER };
 
-static unsigned long smp_pin_self(uint64_t id);
-static void smp_unpin_self(unsigned long old);
-
 static void *smp_worker(void *arg)
 {
 	unsigned long cpus = 0;
-	unsigned long old_mask = smp_pin_self((uintptr_t)arg);
 	unsigned cpu;
 	int i;
 
@@ -4707,7 +5086,6 @@ static void *smp_worker(void *arg)
 		if (!(i & 4095) && !syscall(SYS_getcpu, &cpu, NULL, NULL) && cpu < 64)
 			cpus |= 1UL << cpu;
 	}
-	smp_unpin_self(old_mask);
 	return (void *)cpus;
 }
 
@@ -4723,9 +5101,9 @@ static void smp_checks(void)
 		printf("ok   smp: one CPU online (skipped)\n");
 		return;
 	}
-	/* This thread works too, pinned to CPU 0; the others use distinct CPUs. */
+	/* This thread works too: new threads go to the least busy CPU. */
 	for (i = 1; i < SMP_THREADS; i++)
-		made += !pthread_create(&th[i], NULL, smp_worker, (void *)(uintptr_t)i);
+		made += !pthread_create(&th[i], NULL, smp_worker, NULL);
 	smp_shared.go = 1;
 	cpus = (unsigned long)smp_worker(NULL);
 	made++;
@@ -5703,133 +6081,6 @@ static void mv_wake_check(void)
 	      left + 1, MV_WAKES, away, mv_w.bad, err, b.hinted - a.hinted, b.followed - a.followed);
 }
 
-/* Keep the synchronous waker running until the reader has returned from
- * read() and getcpu(). The destination cannot be idle at the first hint.
- * A synchronous hint must still hand off, either before the waker sleeps
- * or at a later return, without another wakeup of the reader. Ordinary
- * balancing may also move a reader; require an actual hinted handoff. */
-static struct {
-	int p1[2], p2[2], stop, returned, done, first, last, bad;
-	pid_t tid;
-} mv_defer;
-
-static void *mv_defer_hog(void *arg)
-{
-	(void)arg;
-	if (mv_setaff(0, 1))
-		__atomic_add_fetch(&mv_defer.bad, 1, __ATOMIC_RELAXED);
-	while (!__atomic_load_n(&mv_defer.stop, __ATOMIC_ACQUIRE)) {
-		volatile unsigned long x = 0;
-
-		for (int i = 0; i < 20000; i++)
-			x += i;
-	}
-	return NULL;
-}
-
-static void *mv_defer_reader(void *arg)
-{
-	int v = -1;
-	long until;
-
-	(void)arg;
-	__atomic_store_n(&mv_defer.tid, syscall(SYS_gettid), __ATOMIC_RELEASE);
-	if (read(mv_defer.p1[0], &v, sizeof(v)) != sizeof(v) || v != 42)
-		__atomic_add_fetch(&mv_defer.bad, 1, __ATOMIC_RELAXED);
-	mv_defer.first = mv_cpu();
-	__atomic_store_n(&mv_defer.returned, 1, __ATOMIC_RELEASE);
-	until = mv_now_ms() + 1000;
-	do {
-		mv_defer.last = mv_cpu();
-	} while (mv_defer.last == 0 && mv_now_ms() < until &&
-		 !__atomic_load_n(&mv_defer.stop, __ATOMIC_ACQUIRE));
-	__atomic_store_n(&mv_defer.done, 1, __ATOMIC_RELEASE);
-	if (write(mv_defer.p2[1], &v, sizeof(v)) != sizeof(v))
-		__atomic_add_fetch(&mv_defer.bad, 1, __ATOMIC_RELAXED);
-	return NULL;
-}
-
-static void mv_sync_wake_check(void)
-{
-	int exercised = 0, early = 0, away = 0, bad = 0, err = 0, trials;
-
-	for (trials = 0; trials < 8; trials++) {
-		struct mv_stats a, b;
-		pthread_t hog, reader;
-		int have_hog = 0, have_reader = 0, v = 42;
-		pid_t tid;
-		struct pollfd ready;
-		long until;
-
-		memset(&mv_defer, 0, sizeof(mv_defer));
-		mv_defer.p1[0] = mv_defer.p1[1] = -1;
-		mv_defer.p2[0] = mv_defer.p2[1] = -1;
-		if (pipe(mv_defer.p1) || pipe(mv_defer.p2) || mv_setaff(0, 1)) {
-			err++;
-			goto cleanup;
-		}
-		if (pthread_create(&hog, NULL, mv_defer_hog, NULL)) {
-			err++;
-			goto cleanup;
-		}
-		have_hog = 1;
-		if (pthread_create(&reader, NULL, mv_defer_reader, NULL)) {
-			err++;
-			goto cleanup;
-		}
-		have_reader = 1;
-		until = mv_now_ms() + 2000;
-		while (!__atomic_load_n(&mv_defer.tid, __ATOMIC_ACQUIRE) && mv_now_ms() < until)
-			usleep(1000);
-		usleep(50000);
-		tid = __atomic_load_n(&mv_defer.tid, __ATOMIC_ACQUIRE);
-		if (!tid || mv_setaff(tid, 3) || mv_setaff(0, 2) || mv_stats_read(&a)) {
-			err++;
-			goto cleanup;
-		}
-		if (write(mv_defer.p1[1], &v, sizeof(v)) != sizeof(v)) {
-			err++;
-			goto cleanup;
-		}
-		until = mv_now_ms() + 2000;
-		while (!__atomic_load_n(&mv_defer.returned, __ATOMIC_ACQUIRE) && mv_now_ms() < until)
-			;
-		ready = (struct pollfd){ .fd = mv_defer.p2[0], .events = POLLIN };
-		if (!__atomic_load_n(&mv_defer.returned, __ATOMIC_ACQUIRE) ||
-		    poll(&ready, 1, 1500) != 1 || read(mv_defer.p2[0], &v, sizeof(v)) != sizeof(v) ||
-		    v != 42 || !__atomic_load_n(&mv_defer.done, __ATOMIC_ACQUIRE) || mv_stats_read(&b)) {
-			err++;
-			goto cleanup;
-		}
-		away += mv_defer.last == 1;
-		exercised += mv_defer.last == 1 && b.followed > a.followed;
-		early += mv_defer.first == 1 && b.followed > a.followed;
-cleanup:
-		__atomic_store_n(&mv_defer.stop, 1, __ATOMIC_RELEASE);
-		if (mv_defer.p1[1] >= 0) {
-			close(mv_defer.p1[1]);
-			mv_defer.p1[1] = -1;
-		}
-		if (have_reader)
-			pthread_join(reader, NULL);
-		if (have_hog)
-			pthread_join(hog, NULL);
-		bad += mv_defer.bad;
-		mv_setaff(0, mv.all);
-		for (int i = 0; i < 2; i++) {
-			if (mv_defer.p1[i] >= 0)
-				close(mv_defer.p1[i]);
-			if (mv_defer.p2[i] >= 0)
-				close(mv_defer.p2[i]);
-		}
-		if (err)
-			break;
-	}
-	CHECK(!err && !bad && trials == 8 && away == 8 && exercised > 0,
-	      "move: a synchronous hint while the waker runs: %d/8 readers left, %d hinted handoffs (%d before sleep), %d bad, err %d",
-	      away, exercised, early, bad, err);
-}
-
 /*
  * A child execs beside a busy thread pinned to CPU 0 while other CPUs idle:
  * the new image must start elsewhere (the move happens on execve()'s way
@@ -5900,7 +6151,6 @@ static void move_checks(void)
 	mv_signal_check();
 	mv_pingpong_check();
 	mv_wake_check();
-	mv_sync_wake_check();
 	mv_exec_check();
 	mv_setaff(0, mv.all);
 	if (mv_stats_read(&b)) {
@@ -6372,6 +6622,11 @@ int main(int argc, char **argv)
 		syscall(SYS_getcpu, &cpu, NULL, NULL);
 		return cpu;	/* exec'd by the move: exec check */
 	}
+	if (argc > 1 && !strcmp(argv[1], "isa-hop")) {
+		/* exec'd by isa_hop_check(): on to the x86-64 ABI test */
+		execl("/usr/bin/abitest-x86_64", "abitest-x86_64", (char *)NULL);
+		return 127;
+	}
 	if (argc > 1 && !strcmp(argv[1], "hot")) {
 		printf("%#lx\n", hot(HOT_SEED));	/* HOT_EXPECT, see hot() */
 		return 0;
@@ -6495,6 +6750,9 @@ int main(int argc, char **argv)
 	}
 	waitpid(pid, &status, 0);
 	CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 7, "execve child exited %d", WEXITSTATUS(status));
+#if defined(__aarch64__) || defined(__x86_64__)
+	isa_hop_check();
+#endif
 
 	/*
 	 * JIT tier: hot() in this process, in a thread and in a forked child
@@ -6531,6 +6789,7 @@ int main(int argc, char **argv)
 #if defined(__aarch64__) || defined(__x86_64__)
 	config_checks();
 	seccomp_checks();
+	isa_mix_checks();
 	landlock_checks();
 	ptrace_checks();
 	net_config_checks();

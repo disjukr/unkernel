@@ -170,21 +170,18 @@ inline fn calcEa(s: c.St, op: Op) u64 {
     const base_code: u8 = op.e & 0x1f;
     const scale: u6 = @truncate((op.e >> 5) & 3);
     const addr32 = (op.e & 0x80) != 0;
-    const idx_code: u8 = op.aux & 0x1f;
-    const fs_seg = (op.aux & 0x20) != 0;
 
     var addr: u64 = 0;
     if (base_code < 16) {
         addr = if (addr32) (r.gpr[base_code] & 0xffff_ffff) else r.gpr[base_code];
     }
-    if (idx_code < 16) {
+    if (ops.memIndex(op)) |idx_code| {
         const iv = if (addr32) (r.gpr[idx_code] & 0xffff_ffff) else r.gpr[idx_code];
         addr +%= iv << scale;
     }
     addr +%= op.imm;
     if (addr32) addr &= 0xffff_ffff;
-    const segment: u8 = if (op.h == .lea_m) 0 else if (fs_seg) 5 else if (base_code == 4 or base_code == 5 or base_code == 12 or base_code == 13) 3 else 4;
-    return c.segmentAddress(s, segment, addr);
+    return c.segmentAddress(s, ops.memSegment(op), addr);
 }
 
 inline fn readScalar(s: c.St, va: u64, size: u8) c.Error!u64 {
@@ -339,6 +336,35 @@ inline fn mulSigned64(a: u64, b: u64) struct { hi: u64, lo: u64 } {
     if (@as(i64, @bitCast(a)) < 0) hi -%= b;
     if (@as(i64, @bitCast(b)) < 0) hi -%= a;
     return .{ .hi = hi, .lo = p.lo };
+}
+
+/// One-operand MUL or IMUL of 32 or 64 bits: RDX:RAX = RAX * b.
+fn execMulAcc(r: *Regs, signed: bool, b: u64, size: u8) void {
+    var truncated: bool = undefined;
+    if (size == 32) {
+        const a32 = r.gpr[c.RAX] & 0xffff_ffff;
+        const b32 = b & 0xffff_ffff;
+        const p: u64 = if (signed) @bitCast(@as(i64, @as(i32, @bitCast(@as(u32, @truncate(a32))))) * @as(i64, @as(i32, @bitCast(@as(u32, @truncate(b32)))))) else a32 * b32;
+        r.gpr[c.RAX] = p & 0xffff_ffff;
+        r.gpr[c.RDX] = p >> 32;
+        truncated = if (signed) p != sextVal(p, 32) else (p >> 32) != 0;
+    } else {
+        var hi: u64 = undefined;
+        var lo: u64 = undefined;
+        if (signed) {
+            const p = mulSigned64(r.gpr[c.RAX], b);
+            hi = p.hi;
+            lo = p.lo;
+        } else {
+            const p = c.fpu.mul64(r.gpr[c.RAX], b);
+            hi = p.hi;
+            lo = p.lo;
+        }
+        r.gpr[c.RAX] = lo;
+        r.gpr[c.RDX] = hi;
+        truncated = if (signed) hi != (if (@as(i64, @bitCast(lo)) < 0) @as(u64, std.math.maxInt(u64)) else 0) else hi != 0;
+    }
+    r.rflags = (r.rflags & ~(c.CF | c.OF)) | (if (truncated) @as(u64, c.CF | c.OF) else 0);
 }
 
 inline fn execImul(r: *Regs, dst: u8, a_in: u64, b_in: u64, size: u8) void {
@@ -866,12 +892,15 @@ fn genericOp(s: c.St, o: [*]const Op, first_op: [*]const Op, raw_base: [*]const 
     const cur_va = vpage + o[0].off;
     const next_va = c.maskVa(r, cur_va +% o[0].len);
     // (an op that falls back here keeps other data in imm; its bytes follow the block's previous ones)
-    const raw_at: usize = if (o[0].h == .generic) @intCast(o[0].imm) else o[0].off - first_op[0].off;
-    var rr: RawReader = .{ .ptr = raw_base + raw_at, .len = o[0].len };
-    const insn = d.decode(&rr, is_compat) catch {
-        _ = c.ill(s, 0);
-        return .{ .next = .trap, .op = o, .left = cap };
-    };
+    const raw_at: usize = if (o[0].h == .generic) @intCast(o[0].imm & 0xfff) else o[0].off - first_op[0].off;
+    var insn: d.Insn = undefined;
+    if (!(o[0].h == .generic and ops.unpackInto(o[0], raw_base + raw_at, &insn))) {
+        var rr: RawReader = .{ .ptr = raw_base + raw_at, .len = o[0].len };
+        insn = d.decode(&rr, is_compat) catch {
+            _ = c.ill(s, 0);
+            return .{ .next = .trap, .op = o, .left = cap };
+        };
+    }
     countGeneric(cpu, insn, false);
     const ex = d.execInsn(s, insn, next_va) catch |err| return accessError(s, err, o, cap);
     switch (ex) {
@@ -889,6 +918,46 @@ fn genericOp(s: c.St, o: [*]const Op, first_op: [*]const Op, raw_base: [*]const 
         .trap => return .{ .next = .trap, .op = o, .left = cap },
     }
     return null;
+}
+
+/// An instruction crossing the page end (tier.zig crossOp): its bytes on
+/// the next page are fetched through that page's exec mapping (a fault
+/// there is the instruction's fetch fault). The same bytes run as decoded;
+/// other bytes are another instruction, which runs from a fresh decode and
+/// ends the block.
+fn crossOp(s: c.St, o: [*]const Op, first_op: [*]const Op, raw_base: [*]const u8, vpage: u64, cap: u64) ?Result {
+    const r = s.r;
+    const op = o[0];
+    const cur_va = vpage + op.off;
+    const va2 = c.maskVa(r, cur_va +% op.sz);
+    const host2 = s.m.execHostOf(va2) catch |err| return accessError(s, err, o, cap);
+    const raw_at: usize = op.off - first_op[0].off;
+    var same = true;
+    for (op.sz..op.len) |k| {
+        if (Cpu.hostRead(u8, host2 + k - op.sz) != raw_base[raw_at + k]) same = false;
+    }
+    if (same) return genericOp(s, o, first_op, raw_base, vpage, cap);
+    var reader: d.CpuReader = .{ .cpu = s.m, .pc = cur_va, .is_compat = r.is_compat != 0 };
+    const insn = d.decode(&reader, r.is_compat != 0) catch |err| switch (err) {
+        error.TooLong => {
+            _ = c.gpf(s);
+            return .{ .next = .trap, .op = o, .left = cap };
+        },
+        error.InvalidVex => {
+            _ = c.ill(s, 0);
+            return .{ .next = .trap, .op = o, .left = cap };
+        },
+        error.CrossPage => unreachable,
+        else => |e| return accessError(s, e, o, cap),
+    };
+    const next_va = c.maskVa(r, cur_va +% insn.len);
+    const ex = d.execInsn(s, insn, next_va) catch |err| return accessError(s, err, o, cap);
+    switch (ex) {
+        .next => r.rip = next_va,
+        .jump => {},
+        .trap => return .{ .next = .trap, .op = o, .left = cap },
+    }
+    return .{ .next = .side, .op = o, .left = cap };
 }
 
 pub fn runOps(
@@ -969,6 +1038,41 @@ pub fn runOps(
                         return .{ .next = .side, .op = o, .left = cap };
                     }
                 }
+            },
+            .unary_m => {
+                const op = o[0];
+                const va = calcEa(s, op);
+                // A read fault reports a read, as alu.zig's executors do.
+                const lhs = readScalar(s, va, op.sz) catch |err| return accessError(s, err, o, cap);
+                const old_flags = r.rflags;
+                const res = switch (op.d) {
+                    0 => alu.addWithCarry(r, lhs, 1, 0, op.sz),
+                    1 => alu.subWithBorrow(r, lhs, 1, 0, op.sz),
+                    2 => ~lhs & widthMask(op.sz),
+                    else => alu.subWithBorrow(r, 0, lhs, 0, op.sz),
+                };
+                if (op.d <= 1) r.rflags = (r.rflags & ~c.CF) | (old_flags & c.CF);
+                writeScalar(s, va, op.sz, res) catch |err| {
+                    r.rflags = old_flags;
+                    return accessError(s, err, o, cap);
+                };
+                if (cpu.priv.smc != 0) {
+                    r.rip = c.maskVa(r, vpage + op.off + op.len);
+                    return .{ .next = .side, .op = o, .left = cap };
+                }
+            },
+            .mul_r => execMulAcc(r, o[0].d != 0, r.gpr[o[0].e], o[0].sz),
+            .mul_m => {
+                const op = o[0];
+                const va = calcEa(s, op);
+                const v = readScalar(s, va, op.sz) catch |err| return accessError(s, err, o, cap);
+                execMulAcc(r, op.d != 0, v, op.sz);
+            },
+            .imul_m => {
+                const op = o[0];
+                const va = calcEa(s, op);
+                const v = readScalar(s, va, op.sz) catch |err| return accessError(s, err, o, cap);
+                execImul(r, op.d, r.gpr[op.d], v, op.sz);
             },
             .test_rr => {
                 alu.setLogicFlags(r, readGprCode(r, o[0].d) & readGprCode(r, o[0].e), o[0].sz);
@@ -1089,6 +1193,19 @@ pub fn runOps(
                     return .{ .next = .side, .op = o, .left = cap };
                 }
             },
+            .push_m => {
+                // The reference's order: read the operand, then push it.
+                const va = c.checkAccessVa(s, calcEa(s, o[0])) catch |err| return accessError(s, err, o, cap);
+                const v = readScalar(s, va, o[0].sz) catch |err| return accessError(s, err, o, cap);
+                const step: u64 = o[0].sz >> 3;
+                const new_sp = c.maskVa(r, r.gpr[c.RSP] -% step);
+                writeScalar(s, c.segmentAddress(s, 3, new_sp), o[0].sz, v) catch |err| return accessError(s, err, o, cap);
+                r.gpr[c.RSP] = if (o[0].sz == 32) new_sp & 0xffff_ffff else new_sp;
+                if (cpu.priv.smc != 0) {
+                    r.rip = c.maskVa(r, vpage + o[0].off + o[0].len);
+                    return .{ .next = .side, .op = o, .left = cap };
+                }
+            },
             .pop_r => {
                 const step: u64 = o[0].sz >> 3;
                 const sp = c.maskVa(r, r.gpr[c.RSP]);
@@ -1152,10 +1269,12 @@ pub fn runOps(
                     _ = c.gpf(s);
                     return .{ .next = .trap, .op = o, .left = cap };
                 }
+                // (aligned 16-byte loads are atomic against aligned stores and
+                // CMPXCHG16B on SMP, as on AVX hardware: c.readMem128Atomic)
                 const v = if (is_256)
                     (c.readMem256(s, va) catch |err| return accessError(s, err, o, cap))
                 else blk: {
-                    const x = c.readMem128(s, va) catch |err| return accessError(s, err, o, cap);
+                    const x = (if (aligned) c.readMem128Atomic(s, va) else c.readMem128(s, va)) catch |err| return accessError(s, err, o, cap);
                     break :blk [4]u64{ x[0], x[1], 0, 0 };
                 };
                 writeVecOut(r, @truncate(o[0].d), is_vex, is_256, v);
@@ -1177,6 +1296,8 @@ pub fn runOps(
                     c.writeMem(s, u64, va, v[0]) catch |err| return accessError(s, err, o, cap);
                 } else if (is_256) {
                     c.writeMem256(s, va, v) catch |err| return accessError(s, err, o, cap);
+                } else if (aligned) {
+                    c.writeMem128Atomic(s, va, .{ v[0], v[1] }) catch |err| return accessError(s, err, o, cap);
                 } else {
                     c.writeMem128(s, va, .{ v[0], v[1] }) catch |err| return accessError(s, err, o, cap);
                 }
@@ -1315,6 +1436,8 @@ pub fn runOps(
                 return .{ .next = .done, .op = o, .left = cap };
             },
             .generic => if (genericOp(s, o, first_op, raw_base, vpage, cap)) |res| return res,
+            .cross => if (crossOp(s, o, first_op, raw_base, vpage, cap)) |res| return res,
+            .atomic => if (genericOp(s, o, first_op, raw_base, vpage, cap)) |res| return res,
             .step_cross => {
                 return .{ .next = .cross, .op = o, .left = cap };
             },
@@ -1348,11 +1471,15 @@ pub fn jitGeneric(regs_ptr: u64, cpu_ptr: u64, meta: u64, pc_va: u64) callconv(.
     const b_idx: usize = @intCast(meta & 0x7fff);
     const raw_off: usize = @intCast((meta >> 15) & 0xfff);
     const len: usize = @intCast((meta >> 27) & 0x1f);
+    const k: usize = @intCast((meta >> 32) & 0xff);
     const b = &cpu.priv.blocks[b_idx];
     const first_op = cpu.opArena(Op) + cpu.opIndex(b.op);
     const raw_base: [*]const u8 = @ptrCast(first_op + b.n);
-    var rr: RawReader = .{ .ptr = raw_base + raw_off, .len = len };
-    const insn = d.decode(&rr, r.is_compat != 0) catch return 1;
+    var insn: d.Insn = undefined;
+    if (!(first_op[k].h == .generic and ops.unpackInto(first_op[k], raw_base + raw_off, &insn))) {
+        var rr: RawReader = .{ .ptr = raw_base + raw_off, .len = len };
+        insn = d.decode(&rr, r.is_compat != 0) catch return 1;
+    }
     countGeneric(cpu, insn, true);
     // CS changes select a different block key and register interpretation.
     // Execute far transfers at the dispatcher boundary, which reloads the

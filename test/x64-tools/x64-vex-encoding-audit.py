@@ -29,10 +29,10 @@ def main():
     flags = Path('/proc/cpuinfo').read_text().split('flags', 1)[1].split('\n', 1)[0].split()
     if not {'avx2', 'f16c', 'aes'}.issubset(flags):
         raise RuntimeError('The physical CPU must support AVX2, F16C, and AES')
-    root = Path(__file__).resolve().parent.parent
+    root = Path(__file__).resolve().parents[2]
     out = args.out.resolve()
     out.mkdir(parents=True, exist_ok=True)
-    source = root / 'test/x64-vex-encoding-probe.c'
+    source = root / 'test/x64-tools/x64-vex-encoding-probe.c'
     forms = OrderedDict()
     records = []
     for mode, target in [(64, 'x86_64-linux-musl'), (32, 'x86-linux-musl')]:
@@ -64,7 +64,7 @@ def main():
     native_tsv = out / 'native.tsv'
     native_tsv.write_text(''.join(records))
     lines = ['// SPDX-License-Identifier: GPL-2.0-or-later', '// Copyright (C) 2026 Jeremy Su',
-             '// Physical Intel CPU oracle: test/x64-vex-encoding-probe.c, x86-64 and i386.',
+             '// Physical Intel CPU oracle: test/x64-tools/x64-vex-encoding-probe.c, x86-64 and i386.',
              '// Bits enumerate vvvv=0..15, L/W=0..1, register/memory, VEX.B=0..1.',
              'pub const cases = [_]struct { name: []const u8, bytes: [6]u8, len: u8, ud32: u256, ud64: u256 }{']
     for name, entry in forms.items():

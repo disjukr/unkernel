@@ -34,6 +34,30 @@
 #define NR_get_thread_area 244
 #define NR_exit_group 252
 #define NR_openat 295
+#define NR_olduname 109
+#define NR_personality 136
+#define NR_prctl 172
+#define NR_symlink 83
+#define NR_unlink 10
+#define NR_seccomp 354
+#define NR_arch_prctl 384
+#define NR_openat2 437
+
+#define ELOOP 40
+#define ENOTDIR 20
+#define EINVAL 22
+#define PER_LINUX32 0x0008
+#define SIGSYS 31
+
+/* x86's open flags (arm64 numbers bits 14..17 otherwise). */
+#define X86_O_DIRECTORY 0200000
+#define X86_O_NOFOLLOW 0400000
+
+#define PR_SET_NO_NEW_PRIVS 38
+#define SECCOMP_SET_MODE_FILTER 1
+#define AUDIT_ARCH_I386 0x40000003U
+#define SECCOMP_RET_KILL_PROCESS 0x80000000U
+#define SECCOMP_RET_ALLOW 0x7fff0000U
 
 #define AT_FDCWD (-100)
 #define O_RDONLY 0
@@ -421,8 +445,20 @@ __attribute__((used)) void abitest32_main(uint32_t *sp, uint32_t init_flags, uin
 	check(at_vdso != 0 && at_vdso < 0xffffe000U, "AT_SYSINFO_EHDR < 4GiB");
 	check(at_platform != 0 && streq((const char *)(uintptr_t)at_platform, "i686"), "AT_PLATFORM == i686");
 
+	/* As on x86-64 Linux: x86_64, and i686 only under PER_LINUX32 (linux32). */
 	struct utsname32 uts;
-	check(sc80_1(NR_uname, (uint32_t)(uintptr_t)&uts) == 0 && streq(uts.machine, "x86_64"), "32-bit uname returns machine");
+	check(sc80_1(NR_uname, (uint32_t)(uintptr_t)&uts) == 0 && streq(uts.machine, "x86_64"), "32-bit uname -m == x86_64");
+	char olduts[5][65];
+	check(sc80_1(NR_olduname, (uint32_t)(uintptr_t)olduts) == 0 && streq(olduts[4], "x86_64"), "32-bit olduname machine == x86_64");
+	long pers = sc80_1(NR_personality, 0xffffffffU);
+	check(pers >= 0 && sc80_1(NR_personality, PER_LINUX32) >= 0 &&
+	      sc80_1(NR_uname, (uint32_t)(uintptr_t)&uts) == 0 && streq(uts.machine, "i686") &&
+	      sc80_1(NR_olduname, (uint32_t)(uintptr_t)olduts) == 0 && streq(olduts[4], "i686") &&
+	      sc80_1(NR_personality, (uint32_t)pers) >= 0,
+	      "32-bit uname and olduname machine == i686 under PER_LINUX32");
+	uint32_t fsbase = 0;
+	check(sc80_2(NR_arch_prctl, 0x1003 /* ARCH_GET_FS */, (uint32_t)(uintptr_t)&fsbase) == -EINVAL,
+	      "32-bit arch_prctl(ARCH_GET_FS) == -EINVAL");
 
 	uint32_t cur_brk = (uint32_t)sc80_1(NR_brk, 0);
 	uint32_t sp_val = (uint32_t)(uintptr_t)sp;
@@ -471,7 +507,8 @@ __attribute__((used)) void abitest32_main(uint32_t *sp, uint32_t init_flags, uin
 
 	uint32_t st_map = (uint32_t)sc_vsys_6(NR_mmap2, 0, 65536, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, (uint32_t)-1, 0);
 	static uint32_t child_tls32_val = 0x88776655U;
-	struct user_desc32 child_ud = { (uint32_t)-1, (uint32_t)(uintptr_t)&child_tls32_val, 0xfffffU, 0x51U };
+	/* clone's user_desc names a TLS slot (-1 is EINVAL, as on x86). */
+	struct user_desc32 child_ud = { ud.entry_number, (uint32_t)(uintptr_t)&child_tls32_val, 0xfffffU, 0x51U };
 	th32_ctid = 1;
 	th32_gs0 = 0;
 	int32_t tid = clone32_tls(st_map + 65536, &child_ud, (uint32_t *)&th32_ctid);
@@ -611,19 +648,69 @@ __attribute__((used)) void abitest32_main(uint32_t *sp, uint32_t init_flags, uin
 	__asm__ volatile("int3" ::: "memory");
 	check(trap32_sig == SIGTRAP, "32-bit #BP int3 SIGTRAP");
 
+	/* openat2 with x86's open flags (struct open_how). */
+	uint64_t how[3] = { X86_O_NOFOLLOW, 0, 0 };
+	const char *self = argc > 0 ? argv[0] : "/usr/bin/abitest32";
+	sc80_1(NR_unlink, (uint32_t)(uintptr_t)"/abitest32-lnk");
+	int32_t lnk = sc80_2(NR_symlink, (uint32_t)(uintptr_t)self, (uint32_t)(uintptr_t)"/abitest32-lnk");
+	int32_t o2 = sc80_4(NR_openat2, (uint32_t)AT_FDCWD, (uint32_t)(uintptr_t)"/abitest32-lnk", (uint32_t)(uintptr_t)how, sizeof(how));
+	check(lnk == 0 && o2 == -ELOOP, "32-bit openat2(O_NOFOLLOW) on a symlink: ELOOP");
+	if (o2 >= 0)
+		sc80_1(NR_close, (uint32_t)o2);
+	sc80_1(NR_unlink, (uint32_t)(uintptr_t)"/abitest32-lnk");
+	how[0] = X86_O_DIRECTORY;
+	o2 = sc80_4(NR_openat2, (uint32_t)AT_FDCWD, (uint32_t)(uintptr_t)self, (uint32_t)(uintptr_t)how, sizeof(how));
+	check(o2 == -ENOTDIR, "32-bit openat2(O_DIRECTORY) on a file: ENOTDIR");
+	if (o2 >= 0)
+		sc80_1(NR_close, (uint32_t)o2);
+
+	/*
+	 * SYSCALL from the 64-bit code segment is an x86-64 syscall: a filter
+	 * that allows only i386 kills it (exit 77 would mean it passed).
+	 */
+	int32_t fj = sc80_0(NR_fork);
+	if (fj == 0) {
+		struct { uint16_t code; uint8_t jt, jf; uint32_t k; } f[4] = {
+			{ 0x20, 0, 0, 4 },	/* ld [arch] */
+			{ 0x15, 0, 1, AUDIT_ARCH_I386 },	/* jeq */
+			{ 0x06, 0, 0, SECCOMP_RET_ALLOW },
+			{ 0x06, 0, 0, SECCOMP_RET_KILL_PROCESS },
+		};
+		struct { uint16_t len; uint32_t filter; } prog = { 4, (uint32_t)(uintptr_t)f };
+		int32_t nnp;
+		__asm__ volatile("int $0x80" : "=a"(nnp)
+				 : "a"(NR_prctl), "b"(PR_SET_NO_NEW_PRIVS), "c"(1), "d"(0), "S"(0), "D"(0) : "memory");
+		if (nnp || sc80_3(NR_seccomp, SECCOMP_SET_MODE_FILTER, 0, (uint32_t)(uintptr_t)&prog))
+			sc80_1(NR_exit_group, 2);
+		__asm__ volatile(
+			"ljmp $0x33, $1f\n"
+			".code64\n"
+			"1: movl $39, %%eax\n\t"	/* x86-64 getpid */
+			"syscall\n\t"
+			"movl $77, %%edi\n\t"
+			"movl $231, %%eax\n\t"	/* x86-64 exit_group(77) */
+			"syscall\n\t"
+			"hlt\n"
+			".code32\n" ::: "eax", "ecx", "edx", "edi", "memory");
+		sc80_1(NR_exit_group, 3);
+	}
+	int fjst = -1;
+	sc80_4(NR_wait4, (uint32_t)fj, (uint32_t)(uintptr_t)&fjst, 0, 0);
+	check(fj > 0 && (fjst & 0x7f) == SIGSYS, "32-bit task's SYSCALL in 64-bit code is seccomp's x86-64");
+
 	long p64 = sc80_0(NR_fork);
 	int rc64 = -1;
 	if (p64 == 0) {
-		const char *argv64[3] = { "/usr/bin/abitest", "--check-clean-regs", NULL };
+		const char *argv64[3] = { "/usr/bin/abitest-x86_64", "--check-clean-regs", NULL };
 		const char *envp64[2] = { "PATH=/usr/bin:/bin", NULL };
-		sc80_3(NR_execve, (uint32_t)(uintptr_t)"/usr/bin/abitest",
+		sc80_3(NR_execve, (uint32_t)(uintptr_t)"/usr/bin/abitest-x86_64",
 		       (uint32_t)(uintptr_t)argv64, (uint32_t)(uintptr_t)envp64);
 		sc80_1(NR_exit_group, 127);
 	}
 	int st64 = -1;
 	if (sc80_4(NR_wait4, (uint32_t)p64, (uint32_t)(uintptr_t)&st64, 0, 0) == p64 && (st64 & 0x7f) == 0)
 		rc64 = (st64 >> 8) & 0xff;
-	check(rc64 == 0, "32-bit -> 64-bit cross-mode execve (/usr/bin/abitest)");
+	check(rc64 == 0, "32-bit -> 64-bit cross-mode execve (/usr/bin/abitest-x86_64)");
 
 	writes("abitest32 i386: ");
 	write_hex32((uint32_t)failures);

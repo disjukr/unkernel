@@ -126,10 +126,6 @@ What it covers beyond syscalls:
   within 40 wakeups; of 5 children that exec beside the busy thread at
   least 4 start their new image elsewhere; `/proc/kwmove` shows moves and
   no lost drops.
-  Eight handshakes keep the synchronous waker runnable until the reader
-  has returned from `read()` and `getcpu()`, then let it sleep. All readers
-  must leave the busy CPU with intact messages, and at least one must use
-  a placement hint: ordinary later balancing cannot satisfy that check.
 - `jit:` (more than one CPU; kwemu.md, JIT on several CPUs): `hot()` and
   `fphot()` on every CPU at once while signal handlers change FPCR and FPSR
   (sigreturn must undo both); four threads increment their own byte and
@@ -165,11 +161,16 @@ x86's regsets and core notes) and `guest/src/test/abitest_x64.c`, a
 freestanding x86-64 ABI test (stat and epoll_event layouts, uname, auxv
 and the vDSO, arch_prctl and %fs, MAP_32BIT, the vsyscall page, signal
 frames with and without SA_RESTORER, restarts, clone with CLONE_SETTLS,
-traps, the registers exec leaves). Boot them with
-`rdinit=/usr/bin/kwtest-x86_64` (`kwtest: 0 failure(s)`, exit 0) and
-`rdinit=/usr/bin/abitest-x86_64` (`abitest x86_64: 0x0000000000000000
-failure(s)`; it exits as PID 1, so the kernel panics with exit code 0 and
-the CLI returns 253).
+traps, the registers exec leaves), and `guest/src/test/abitest32.c`, its
+i386 counterpart (int 0x80 and the vDSO's sysenter, TLS descriptors,
+legacy and RT signal frames, traps, the address ceiling), which
+abitest-x86_64 execs; each execs the other to check the registers a
+cross-mode exec leaves. Boot them with `rdinit=/usr/bin/kwtest-x86_64`
+(`kwtest: 0 failure(s)`, exit 0) and `rdinit=/usr/bin/abitest-x86_64`
+(`abitest32 i386: 0x00000000 failure(s)`, then `abitest x86_64:
+0x0000000000000000 failure(s)`, exit 0: as PID 1 it powers off, or halts
+with exit 1 after a failure). The release workflow runs kwtest-x86_64 like
+kwtest, and abitest-x86_64 on 1 and 2 CPUs.
 
 ## Others
 

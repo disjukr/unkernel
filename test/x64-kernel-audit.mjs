@@ -49,13 +49,13 @@ const references = {};
 const extraFiles = [];
 for (const [isa, target, cpu] of [["a64", "aarch64-linux-musl", "generic"], ["x86_64", "x86_64-linux-musl", "x86_64_v3"]]) {
   const elf = join(output, `mixed-${isa}`);
-  const compile = spawnSync(process.env.ZIG ?? join(root, "vendor/toolchain/zig/zig"),
+  const compile = spawnSync(process.env.ZIG || "zig",
     ["cc", "-target", target, `-mcpu=${cpu}`, "-static", "-O2", join(root, "test/x86-mixed.c"), "-o", elf], { encoding: "utf8" });
   if (compile.status !== 0) throw new Error(`mixed-${isa} build failed: ${compile.stderr}`);
   extraFiles.push(newcFile(`usr/bin/mixed-${isa}`, await readFile(elf), 0o100755, extraFiles.length + 1));
 }
 const atomicElf = join(output, "atomic-audit");
-const atomicBuild = spawnSync(process.env.ZIG ?? join(root, "vendor/toolchain/zig/zig"),
+const atomicBuild = spawnSync(process.env.ZIG || "zig",
   ["cc", "-target", "x86_64-linux-musl", "-static", "-O2", "-pthread", join(root, "test/x86-atomic.c"), "-o", atomicElf], { encoding: "utf8" });
 if (atomicBuild.status !== 0) throw new Error(`atomic-audit build failed: ${atomicBuild.stderr}`);
 for (const program of ["fault-audit", "rng-audit", "atomic-audit"]) {

@@ -3,6 +3,7 @@
 const std = @import("std");
 const O = @import("../ops.zig");
 const state = @import("../state.zig");
+const d = @import("../decode.zig");
 const kwemu = @import("../../emu/kwemu.zig");
 const jc = @import("../../emu/jitcore.zig");
 const tier = @import("../tier.zig");
@@ -73,7 +74,14 @@ pub const At = struct {
 
 pub const EmitExt = struct {
     locals_at: usize = 0,
-    stale: bool = false,
+    /// After a `generic` call: what the interpreter may have written, so
+    /// that the locals are stale and memory holds the value (reloaded before
+    /// the next op of a family or on any exit).
+    stale: Stale = .{},
+    /// mem.zig: the flat segments this member has tested (l_seg bits).
+    seg_known: u8 = 0,
+    /// mem.zig: this member has tested EFLAGS.AC clear.
+    ac_known: bool = false,
     is_compat: bool = false,
     raw_off: u16 = 0,
     alu: alu.Ext = .{},
@@ -81,6 +89,30 @@ pub const EmitExt = struct {
     mem: mem.Ext = .{},
     branch: branch.Ext = .{},
     vec: vec.Ext = .{},
+};
+
+pub const Stale = struct {
+    gpr: u16 = 0,
+    v: u16 = 0,
+    flags: bool = false,
+    /// FS base, MXCSR and anything else a family caches.
+    other: bool = false,
+
+    pub fn any(s: Stale) bool {
+        return s.gpr != 0 or s.v != 0 or s.flags or s.other;
+    }
+};
+
+/// What a `generic` call may read or write of what compiled code keeps in
+/// locals: GPRs, vector registers, flags, the rest (`other`).
+pub const Effects = struct {
+    gr: u16 = 0xffff,
+    gw: u16 = 0xffff,
+    vr: u16 = 0xffff,
+    vw: u16 = 0xffff,
+    fr: bool = true,
+    fw: bool = true,
+    other: bool = true,
 };
 
 pub const Family = enum { alu, mem, branch, vec, none };
@@ -101,7 +133,7 @@ const owner: [@typeInfo(H).@"enum".fields.len]Family = blk: {
         }
     }
     for (@typeInfo(H).@"enum".fields, 0..) |f, i| {
-        if (!seen[i] and !std.mem.eql(u8, f.name, "generic") and !std.mem.eql(u8, f.name, "step_cross") and !std.mem.eql(u8, f.name, "trap_ill")) {
+        if (!seen[i] and !std.mem.eql(u8, f.name, "generic") and !std.mem.eql(u8, f.name, "step_cross") and !std.mem.eql(u8, f.name, "trap_ill") and !std.mem.eql(u8, f.name, "cross")) {
             @compileError("op kind without a JIT family: " ++ f.name);
         }
     }
@@ -114,7 +146,7 @@ pub fn supported(o: Op) bool {
         .mem => mem.supported(o),
         .branch => branch.supported(o),
         .vec => vec.supported(o),
-        .none => o.h == .generic and jc.table_ok,
+        .none => (o.h == .generic and jc.table_ok) or o.h == .cross,
     };
 }
 
@@ -124,8 +156,99 @@ pub fn usage(o: Op) Use {
         .mem => mem.usage(o),
         .branch => branch.usage(o),
         .vec => vec.usage(o),
-        .none => .{},
+        .none => if (o.h == .cross) crossUse(o) else .{},
     };
+}
+
+/// The usage of a cross op's decoded op, which it carries (tier.zig crossOp).
+fn crossUse(o: Op) Use {
+    return .{
+        .read = @truncate(o.imm),
+        .write = @truncate(o.imm >> 16),
+        .vread = @truncate(o.imm >> 32),
+        .vwrite = @truncate(o.imm >> 48),
+        .fs_read = o.d & 1 != 0,
+        .flags_read = o.d & 2 != 0,
+        .flags_write = o.d & 4 != 0,
+    };
+}
+
+const XTlb = @typeInfo(@FieldType(@FieldType(Cpu, "priv"), "tlb_x")).array.child;
+const xtlb_off = jc.priv_off + @offsetOf(@FieldType(Cpu, "priv"), "tlb_x");
+const xtlb_sets = @typeInfo(@FieldType(@FieldType(Cpu, "priv"), "tlb_x")).array.len / 2;
+
+/// A cross op: its bytes on the next page, read through that page's
+/// exec-TLB entry, must still be the decoded ones (else op k goes back to
+/// the decoded executor, which fetches them as the CPU would); then its
+/// decoded op runs as any other.
+fn crossOp(e: *Emit, o: Op, at: At, raw_off: u16) void {
+    const first = e.cpu().opArena(Op) + e.cpu().opIndex(at.b.op);
+    const inner = first[o.e];
+    const raw: [*]const u8 = @ptrCast(first + at.b.n);
+    const tail: [*]const u8 = raw + raw_off + o.sz;
+    const n_tail: usize = o.len - o.sz;
+    var va2 = (branch.stripKey(at.pc) & ~@as(u64, 0xfff)) +% 4096;
+    if (e.x.is_compat) va2 &= 0xffff_ffff;
+    const vpn = va2 >> 12;
+    const set: u64 = xtlb_off + 2 * (vpn % xtlb_sets) * @sizeOf(XTlb);
+    // l_t: whether way 1 holds the page.
+    e.get(jc.l_cpu);
+    e.addr();
+    e.mem(W.i64_load, 3, set + @sizeOf(XTlb) + @offsetOf(XTlb, "tag"));
+    e.k64(vpn);
+    e.op(W.i64_eq);
+    e.op(W.i64_ext_u);
+    e.set(cm.l_t);
+    e.get(jc.l_cpu);
+    e.addr();
+    e.mem(W.i64_load, 3, set + @offsetOf(XTlb, "tag"));
+    e.k64(vpn);
+    e.op(W.i64_eq);
+    e.get(cm.l_t);
+    e.op(W.i32_wrap);
+    e.op(W.i32_or);
+    e.op(W.i32_eqz);
+    e.open(W.@"if", W.void_t);
+    e.handBack(at.k, at.pc);
+    e.close();
+    // The host address of the next page: va2 + the matching way's add.
+    e.get(jc.l_cpu);
+    e.addr();
+    e.mem(W.i64_load, 3, set + @sizeOf(XTlb) + @offsetOf(XTlb, "add"));
+    e.get(jc.l_cpu);
+    e.addr();
+    e.mem(W.i64_load, 3, set + @offsetOf(XTlb, "add"));
+    e.get(cm.l_t);
+    e.op(W.i32_wrap);
+    e.op(W.select);
+    e.k64(va2);
+    e.op(W.i64_add);
+    e.set(cm.l_t);
+    var i: usize = 0;
+    while (i < n_tail) : (i += 8) {
+        const m: usize = @min(n_tail - i, 8);
+        var want: u64 = 0;
+        for (0..m) |j| want |= @as(u64, tail[i + j]) << @intCast(8 * j);
+        const mask: u64 = if (m == 8) std.math.maxInt(u64) else (@as(u64, 1) << @intCast(8 * m)) - 1;
+        e.get(cm.l_t);
+        e.addr();
+        e.mem(W.i64_load, 0, i);
+        if (m != 8) {
+            e.k64(mask);
+            e.op(W.i64_and);
+        }
+        e.k64(want);
+        e.op(W.i64_ne);
+        e.open(W.@"if", W.void_t);
+        e.handBack(at.k, at.pc);
+        e.close();
+    }
+    switch (family(inner.h)) {
+        .alu => alu.emit(e, inner, at),
+        .mem => if (!e.simd and (inner.h == .load_v or inner.h == .store_v)) e.handBack(at.k, at.pc) else mem.emit(e, inner, at),
+        .vec => if (!e.simd) e.handBack(at.k, at.pc) else vec.emit(e, inner, at),
+        .branch, .none => e.handBack(at.k, at.pc),
+    }
 }
 
 pub fn emitOp(e: *Emit, o: Op, k: usize, pc: u64, b: *const Block, self_loop: bool) void {
@@ -133,11 +256,12 @@ pub fn emitOp(e: *Emit, o: Op, k: usize, pc: u64, b: *const Block, self_loop: bo
     const cur_raw_off = e.x.raw_off;
     e.x.raw_off +%= o.len;
 
+    if (k == 0) mem.planMember(e, ops(e.cpu(), b), b);
     const at: At = .{ .k = k, .pc = pc, .b = b, .self_loop = self_loop };
     if (k == 0 and self_loop and e.x.flags.enabled) e.x.alu.kind = .dynamic;
     const is_simd_op = o.h == .load_v or o.h == .store_v or o.h == .vec_op;
     const fam = family(o.h);
-    if (fam == .none or (is_simd_op and !e.simd)) {
+    if ((fam == .none and o.h != .cross) or (is_simd_op and !e.simd)) {
         if (e.table) {
             generic(e, o, at, cur_raw_off);
         } else {
@@ -146,25 +270,69 @@ pub fn emitOp(e: *Emit, o: Op, k: usize, pc: u64, b: *const Block, self_loop: bo
         return;
     }
 
-    if (e.x.stale) {
+    if (e.x.stale.any()) {
         reload(e);
-        e.x.stale = false;
+        e.x.stale = .{};
     }
     switch (fam) {
         .alu => alu.emit(e, o, at),
         .mem => mem.emit(e, o, at),
         .branch => branch.emit(e, o, at),
         .vec => vec.emit(e, o, at),
-        .none => unreachable,
+        .none => crossOp(e, o, at, cur_raw_off),
     }
+}
+
+/// The address registers of a memory operand (all GPRs for 16-bit
+/// addressing), none for a register operand.
+fn addressRegs(insn: d.Insn) u16 {
+    if (!insn.has_modrm or insn.isReg()) return 0;
+    if (insn.addr_size == 16) return 0xffff;
+    var r: u16 = 0;
+    if (insn.has_sib) {
+        const idx: u8 = (@as(u8, insn.rexX()) << 3) | ((insn.sib >> 3) & 7);
+        if (idx != 4) r |= cm.xbit(idx);
+        if (!(insn.mod() == 0 and insn.sib & 7 == 5)) r |= cm.xbit((@as(u8, insn.rexB()) << 3) | (insn.sib & 7));
+    } else if (!(insn.mod() == 0 and insn.modrm & 7 == 5)) {
+        r |= cm.xbit(insn.rmField());
+    }
+    return r;
+}
+
+/// What the reference executor may touch for generic op `o` (decoded from
+/// its packing): x87 instructions read their address registers and write
+/// no GPR but AX (FNSTSW AX), no vector register, and flags only in FCOMI,
+/// FUCOMI(P) (written) and FCMOVcc (read). Anything else: everything.
+pub fn genericEffects(insn: d.Insn) Effects {
+    if (insn.is_vex or insn.map != .one or insn.op < 0xd8 or insn.op > 0xdf) return .{};
+    const reg = insn.isReg();
+    const sub = (insn.modrm >> 3) & 7;
+    return .{
+        .gr = addressRegs(insn),
+        .gw = if (insn.op == 0xdf and insn.modrm == 0xe0) cm.xbit(state.RAX) else 0,
+        .vr = 0,
+        .vw = 0,
+        .fr = reg and (insn.op == 0xda or insn.op == 0xdb) and sub < 4,
+        .fw = reg and (insn.op == 0xdb or insn.op == 0xdf) and (sub == 5 or sub == 6),
+        .other = false,
+    };
+}
+
+fn effectsOf(e: *Emit, o: Op, at: At, raw_off: u16) Effects {
+    if (o.h != .generic) return .{};
+    const first = ops(e.cpu(), at.b).ptr;
+    const raw: [*]const u8 = @ptrCast(first + at.b.n);
+    const insn = O.unpackGeneric(o, raw + raw_off) orelse return .{};
+    return genericEffects(insn);
 }
 
 fn generic(e: *Emit, o: Op, at: At, raw_off: u16) void {
     const u = e.use.?.*;
-    if (!e.x.stale) spill(e, u);
+    const eff = effectsOf(e, o, at, raw_off);
+    spill(e, u, eff);
     const c_cpu = e.cpu();
     const b_idx: u64 = (@intFromPtr(at.b) - @intFromPtr(&c_cpu.priv.blocks)) / @sizeOf(Block);
-    const meta: u64 = (b_idx & 0x7fff) | (@as(u64, raw_off) << 15) | (@as(u64, o.len & 0x1f) << 27);
+    const meta: u64 = (b_idx & 0x7fff) | (@as(u64, raw_off) << 15) | (@as(u64, o.len & 0x1f) << 27) | (@as(u64, at.k) << 32);
     const pc_va = branch.stripKey(at.pc);
 
     e.get(jc.l_x);
@@ -173,8 +341,17 @@ fn generic(e: *Emit, o: Op, at: At, raw_off: u16) void {
     e.k64(pc_va);
     e.callTable(@intFromPtr(&opexec.jitGeneric));
     e.set(cm.l_t);
-    e.x.stale = true;
-    alu.exactNow(e);
+    if (eff.other) mem.segmentsChanged(e);
+    if (eff.other or eff.fw) mem.flagsChanged(e);
+    e.x.stale.gpr |= eff.gw;
+    e.x.stale.v |= eff.vw;
+    e.x.stale.other = e.x.stale.other or eff.other;
+    if (eff.fw) {
+        // The interpreter wrote the flags in memory: l_rflags is stale.
+        e.x.stale.flags = true;
+        e.x.alu.kind = .exact;
+        e.x.alu.cf_kept = false;
+    }
 
     e.get(cm.l_t);
     e.op(W.i64_eqz);
@@ -238,23 +415,40 @@ fn generic(e: *Emit, o: Op, at: At, raw_off: u16) void {
     }
 }
 
-fn spill(e: *Emit, u: Use) void {
+/// Before a generic call: store what the module wrote and the call may read
+/// or write (a partial write keeps the rest), unless memory already holds
+/// it (stale after an earlier call). Flags become exact only for a call that
+/// reads or writes them; otherwise their lazy state stays in locals.
+fn spill(e: *Emit, u: Use, eff: Effects) void {
     e.site = 4;
-    alu.exactNow(e);
+    const st = e.x.stale;
+    if (eff.fr or eff.fw or eff.other) alu.exactNow(e);
+    const g = u.write & (eff.gr | eff.gw) & ~st.gpr;
     for (0..16) |s| {
-        if (u.write & (@as(u16, 1) << @intCast(s)) != 0) store(e, W.i64_store, 3, cm.gprOff(@intCast(s)), cm.localGpr(@intCast(s)));
+        if (g & (@as(u16, 1) << @intCast(s)) != 0) store(e, W.i64_store, 3, cm.gprOff(@intCast(s)), cm.localGpr(@intCast(s)));
     }
     if (e.simd) {
+        const v = u.vwrite & (eff.vr | eff.vw) & ~st.v;
         for (0..16) |n| {
-            if (u.vwrite & (@as(u16, 1) << @intCast(n)) != 0) cm.storeV(e, @intCast(n));
+            if (v & (@as(u16, 1) << @intCast(n)) != 0) cm.storeV(e, @intCast(n));
         }
     }
-    if (u.flags_write) store(e, W.i64_store, 3, cm.rflags_off, cm.l_rflags);
+    if (u.flags_write and !st.flags and (eff.fr or eff.fw or eff.other)) store(e, W.i64_store, 3, cm.rflags_off, cm.l_rflags);
 }
 
+/// Load what a generic call may have written (see `spill`).
 fn reload(e: *Emit) void {
-    loadRegs(e, e.use.?.*);
-    e.x.vec.mxcsr_cached = false;
+    const use = e.use.?.*;
+    const st = e.x.stale;
+    var part: Use = .{
+        .read = (use.read | use.write) & st.gpr,
+        .vread = (use.vread | use.vwrite) & st.v,
+        .fs_read = use.fs_read and st.other,
+        .flags_read = (use.flags_read or use.flags_write) and st.flags,
+    };
+    if (!e.simd) part.vread = 0;
+    loadRegs(e, part);
+    if (st.other) e.x.vec.mxcsr_cached = false;
 }
 
 pub const l_npc = cm.l_npc;
@@ -269,9 +463,12 @@ pub fn ops(cpu: *Cpu, b: *const Block) []const Op {
 
 pub fn slots(b: *const Block) u32 {
     const pc = branch.stripKey(b.pc);
-    const span: u32 = @intCast((b.end_pc -% pc) & 0xfff);
+    const span: u32 = @intCast((b.end_pc -% pc) & 0x1fff);
     const raw_slots: u32 = if (span == 0) 1 else (span + 15) / 16;
-    return @as(u32, b.n) + raw_slots;
+    // A block whose last instruction crosses the page end keeps its cross
+    // op's decoded op after the raw bytes (tier.zig).
+    const crosses = span != 0 and ((b.end_pc -% 1) ^ pc) & ~@as(u64, 0xfff) != 0;
+    return @as(u32, b.n) + raw_slots + @intFromBool(crosses);
 }
 
 pub inline fn nextPc(o: Op, pc: u64) u64 {
@@ -286,7 +483,7 @@ pub fn blockUse(o: []const Op) Use {
 }
 
 pub fn beginMember(e: *Emit, o: []const Op) void {
-    e.x.stale = false;
+    e.x.stale = .{};
     e.x.raw_off = 0;
     alu.beginMember(e, o);
     mem.beginMember(e, o);
@@ -295,8 +492,17 @@ pub fn beginMember(e: *Emit, o: []const Op) void {
     if (e.rg != null and e.x.flags.enabled) e.x.alu.kind = .dynamic;
 }
 
+/// A member's checked entry (jitcore `checkedEntry`) follows the code of
+/// the previous member: its stop path must not see that member's emit-time
+/// state (lazy flags, stale locals). Nothing is known there but the
+/// architectural state and the deferred flag locals.
+pub fn beginCheckedEntry(e: *Emit, m: usize) void {
+    _ = m;
+    beginMember(e, &.{});
+}
+
 pub fn sync(e: *Emit) void {
-    if (e.x.stale) reload(e);
+    if (e.x.stale.any()) reload(e);
     alu.sync(e);
     mem.sync(e);
     branch.sync(e);
@@ -307,9 +513,9 @@ pub fn sync(e: *Emit) void {
 /// Conditional fault/exit arms must keep using sync: their fallthrough
 /// still needs the preceding lazy state when the arm is not taken.
 pub fn syncExact(e: *Emit) void {
-    if (e.x.stale) {
+    if (e.x.stale.any()) {
         reload(e);
-        e.x.stale = false;
+        e.x.stale = .{};
     }
     alu.exactNow(e);
     mem.sync(e);
@@ -318,7 +524,7 @@ pub fn syncExact(e: *Emit) void {
 }
 
 pub fn syncHead(e: *Emit) void {
-    if (e.x.stale) reload(e);
+    if (e.x.stale.any()) reload(e);
     if (e.x.flags.enabled) {
         if (!e.x.alu.head_dead) flags.deferState(e);
     } else alu.syncHead(e);
@@ -328,7 +534,7 @@ pub fn syncHead(e: *Emit) void {
 }
 
 pub fn syncTransfer(e: *Emit) void {
-    if (e.x.stale) reload(e);
+    if (e.x.stale.any()) reload(e);
     flags.deferState(e);
     mem.sync(e);
     branch.sync(e);
@@ -424,6 +630,25 @@ fn loadRegs(e: *Emit, use: Use) void {
 }
 
 pub fn prologue(e: *Emit, use: Use) void {
+    // The entered block's first instruction begins in the shadow of an SS
+    // load: note its pc (rip here) for ctrl.ssLoadChained, as
+    // state.beginInstruction does in the interpreter.
+    e.get(jc.l_x);
+    e.addr();
+    e.mem(W.i64_load, 3, @offsetOf(state.Regs, "interrupt_shadow"));
+    e.op(W.i64_eqz);
+    e.op(W.i32_eqz);
+    e.open(W.@"if", W.void_t);
+    e.get(jc.l_cpu);
+    e.addr();
+    e.get(jc.l_x);
+    e.addr();
+    e.mem(W.i64_load, 3, cm.rip_off);
+    e.k64(1);
+    e.op(W.i64_add);
+    e.op(W.i32_wrap);
+    e.mem(W.i32_store, 2, x64_off + @offsetOf(state.Priv, "shadow_pc"));
+    e.close();
     e.get(jc.l_x);
     e.addr();
     e.k64(0);
@@ -504,12 +729,23 @@ pub fn poll(e: *Emit) void {
     e.mem(W.i64_load, 3, x64_off + @offsetOf(state.Priv, "seen_epoch"));
     e.op(W.i64_ne);
     e.op(W.i32_or);
+    // Another CPU published a page of x86 code: leave, so that the run loop
+    // (tier.zig epochCheck) flags this CPU's write-TLB entries of it before
+    // a store of this loop goes through one.
+    e.k64(@intFromPtr(&kwemu.x64_mark_epoch.v));
+    e.addr();
+    e.mem(W.i64_load, 3, 0);
+    e.get(jc.l_cpu);
+    e.addr();
+    e.mem(W.i64_load, 3, x64_off + @offsetOf(state.Priv, "seen_mark_epoch"));
+    e.op(W.i64_ne);
+    e.op(W.i32_or);
 }
 
 test "x64 jit: every op kind has one family" {
     inline for (@typeInfo(H).@"enum".fields) |f| {
         const h: H = @enumFromInt(f.value);
-        const is_none = std.mem.eql(u8, f.name, "generic") or std.mem.eql(u8, f.name, "step_cross") or std.mem.eql(u8, f.name, "trap_ill");
+        const is_none = std.mem.eql(u8, f.name, "generic") or std.mem.eql(u8, f.name, "step_cross") or std.mem.eql(u8, f.name, "trap_ill") or std.mem.eql(u8, f.name, "cross");
         try std.testing.expect((family(h) == .none) == is_none);
     }
 }

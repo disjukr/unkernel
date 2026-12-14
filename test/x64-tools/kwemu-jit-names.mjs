@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Jeremy Su
 // Diagnostic preload: attach names to generated modules without changing code.
 // KWEMU_PROFILE_MODULES=vendor/build/jit-modules node --import \
-//   ./test/kwemu-jit-names.mjs test/x64-bench.mjs SPEC OUTPUT
+//   ./test/x64-tools/kwemu-jit-names.mjs test/x64-tools/x64-bench.mjs SPEC OUTPUT
 // Set SPEC.diagnostic to a reason; all timings must be excluded.
 import { createHash } from "node:crypto";
 import { mkdirSync, readdirSync, writeFileSync } from "node:fs";

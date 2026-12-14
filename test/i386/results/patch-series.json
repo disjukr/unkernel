@@ -1,9 +1,0 @@
-{
-  "_license": "SPDX-License-Identifier: GPL-2.0-or-later",
-  "_copyright": "Copyright (C) 2026 Jeremy Su",
-  "base": "5c986616994475d0e5f56f22dfddd2fadcd2c07b",
-  "patches": 48,
-  "applied_tree": "f9a76324cbc3f542055aeb34aeab079602fe6f15",
-  "export_matches": true,
-  "application_matches": true
-}

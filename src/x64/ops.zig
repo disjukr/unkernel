@@ -29,6 +29,9 @@ pub const H = enum(u8) {
     load_s,
     store_r,
     push_r,
+    /// PUSH of a memory operand (FF /6; e, aux, imm as alu_m's), sz the
+    /// stack width (32 or 64).
+    push_m,
     pop_r,
     load_v,
     store_v,
@@ -49,6 +52,23 @@ pub const H = enum(u8) {
     call_m,
     alu_mem,
     store_i,
+    /// INC (d 0), DEC (1), NOT (2) or NEG (3) of a memory operand of sz bits.
+    unary_m,
+    /// IMUL r(d), r/m: a 32- or 64-bit memory operand.
+    imul_m,
+    /// MUL (d 0) or IMUL (d 1) RDX:RAX = RAX * r(e), 32 or 64 bits.
+    mul_r,
+    /// MUL (d 0) or IMUL (d 1) RDX:RAX = RAX * a memory operand.
+    mul_m,
+    /// A locked read-modify-write, XCHG with memory, XADD or CMPXCHG with
+    /// a memory destination (atomicOp). The decoded tier runs it through
+    /// the reference executor; compiled code inline (jit/mem.zig).
+    atomic,
+    /// An instruction that crosses the page end (tier.zig crossOp): the
+    /// first sz bytes on the block's page, the rest on the next one, checked
+    /// on every execution. Its decoded op is slot e of the block; imm and d
+    /// hold that op's usage (crossUse).
+    cross,
 };
 
 pub const BitKind = enum(u8) {
@@ -182,20 +202,36 @@ const MemEnc = struct {
     disp: u64,
 };
 
+// A memory operand's aux bits 0-5 (`idx_seg`): bits 0-3 the index register
+// (`mem_no_index`, RSP's code, for none: RSP is never an index), bit 4 a GS
+// and bit 5 an FS override. Other segment prefixes are encoded only where they
+// select the default segment anyway: always in 64-bit mode (ignored there),
+// in compatibility mode DS for a base other than ESP/EBP and SS for those.
+pub const mem_no_index: u8 = 4;
+pub const mem_gs: u8 = 0x10;
+pub const mem_fs: u8 = 0x20;
+
+pub inline fn memIndex(o: Op) ?u4 {
+    const idx: u4 = @truncate(o.aux);
+    return if (idx == mem_no_index) null else idx;
+}
+
+/// The segment of memory op `o` (state.segBase numbering): 0 for LEA, FS 5,
+/// GS 6, else SS for an RSP/RBP/R12/R13 base and DS otherwise.
+pub fn memSegment(o: Op) u8 {
+    if (o.h == .lea_m) return 0;
+    if ((o.aux & mem_fs) != 0) return 5;
+    if ((o.aux & mem_gs) != 0) return 6;
+    const base = o.e & 0x1f;
+    return if (base == 4 or base == 5 or base == 12 or base == 13) 3 else 4;
+}
+
 fn encodeMem(insn: d.Insn, next_raw: u64, is_lea: bool) ?MemEnc {
     if (!insn.has_modrm or insn.isReg() or insn.addr_size == 16 or insn.p_lock) return null;
-    var fs_seg = false;
-    if (!is_lea and insn.seg != 0) {
-        if (!insn.is_compat and insn.seg == 5) {
-            fs_seg = true;
-        } else {
-            return null;
-        }
-    }
     const m = insn.mod();
     const rm = insn.modrm & 7;
     var base: u8 = 16;
-    var idx: u8 = 16;
+    var idx: u8 = mem_no_index;
     var scale: u8 = 0;
     var disp: u64 = @bitCast(insn.disp);
     if (insn.has_sib) {
@@ -203,17 +239,24 @@ fn encodeMem(insn: d.Insn, next_raw: u64, is_lea: bool) ?MemEnc {
         const idx_raw: u4 = (@as(u4, insn.rexX()) << 3) | @as(u4, @truncate((insn.sib >> 3) & 7));
         const base_raw: u4 = (@as(u4, insn.rexB()) << 3) | @as(u4, @truncate(insn.sib & 7));
         base = if ((insn.sib & 7) == 5 and m == 0) 16 else base_raw;
-        idx = if (idx_raw == 4) 16 else idx_raw;
+        idx = idx_raw;
     } else if (m == 0 and rm == 5) {
         base = 17;
         disp = if (insn.is_compat) @as(u32, @truncate(disp)) else (next_raw +% disp);
     } else {
         base = insn.rmField();
     }
+    var seg: u8 = 0;
+    if (!is_lea) switch (insn.seg) {
+        0 => {},
+        5 => seg = mem_fs,
+        6 => seg = mem_gs,
+        else => if (insn.is_compat and insn.seg != @as(u8, if (base == 4 or base == 5) 3 else 4)) return null,
+    };
     const addr32: u8 = @intFromBool(insn.addr_size == 32);
     return .{
         .e = (addr32 << 7) | (scale << 5) | base,
-        .idx_seg = (@as(u8, @intFromBool(fs_seg)) << 5) | idx,
+        .idx_seg = seg | idx,
         .disp = disp,
     };
 }
@@ -248,11 +291,104 @@ pub fn aluMemAddress(o: Op, next_pc: u64, compat: bool) Op {
 
 /// Memory forms with an immediate pack raw disp32 below imm32. Preserve
 /// absolute i386 addressing and resolve RIP/EIP-relative addresses at use.
+fn unaryMem(insn: d.Insn, me: MemEnc, size: u8, kind: u8, off: u16) Dec {
+    return .{
+        .op = .{ .h = .unary_m, .d = kind, .e = me.e, .sz = size, .len = insn.len, .aux = me.idx_seg, .off = off, .imm = me.disp },
+        .ends = false,
+    };
+}
+
 pub fn immediateMemAddress(o: Op, next_pc: u64, compat: bool) Op {
     var address = o;
     address.imm = sextVal(@as(u32, @truncate(o.imm)), 32);
     if (o.e & 0x1f == 17 and !compat) address.imm +%= next_pc;
     return address;
+}
+
+// ---- atomic ops ----------------------------------------------------------
+//
+// LOCK-prefixed read-modify-writes and the exchanges with a memory operand.
+// On one CPU (no -Dkwemu-atomics) a locked ALU op or INC/DEC/NOT/NEG is the
+// unlocked one (the reference executor's own path: one write check, then
+// the read and the write), so it decodes to alu_mem or unary_m. Everything
+// else is an atomic op, which the decoded tier runs through the reference
+// executor and compiled code inline (jit/mem.zig emitAtomic):
+//   e, imm, aux bits 0-5   the memory operand, as alu_m's (form 1: imm as
+//                          alu_mem's immediate forms)
+//   aux bits 6-7           the form: 0 ALU op with register d bits 0-4, 1 ALU
+//                          op with an immediate, 2 unary, 3 exchange
+//   d bits 5-7             forms 0, 1: the ALU kind (ADD, OR, AND, SUB, XOR;
+//                          ADC and SBB under LOCK stay generic on SMP);
+//                          2: 0 INC, 1 DEC, 2 NOT, 3 NEG; 3: bits 5-6 0 XCHG,
+//                          1 XADD, 2 CMPXCHG, bit 7 locked (XCHG always)
+// 16-byte CMPXCHG16B, the bit tests and ADC/SBB on SMP stay generic.
+
+pub const AtomicForm = enum(u2) { alu_reg, alu_imm, unary, exchange };
+
+/// Whether atomic ops are made: only where compiled code runs them inline
+/// (JIT builds; SMP ones when ctrl.zig's pair lock is public, jit/mem.zig).
+/// Elsewhere they stay generic ops, which keep their packed decode.
+pub const atomic_ops = @import("../emu/jitcore.zig").enabled and (!c.smp or @hasDecl(@import("ctrl.zig"), "pair_lock"));
+
+pub inline fn atomicForm(o: Op) AtomicForm {
+    return @enumFromInt(o.aux >> 6);
+}
+
+fn atomicOp(insn: d.Insn, next_raw: u64, off: u16) ?Dec {
+    if (insn.is_vex or !insn.has_modrm or insn.isReg()) return null;
+    const exchange: ?u8 = switch (insn.map) {
+        .one => if (insn.op == 0x86 or insn.op == 0x87) 0 else null,
+        .of => switch (insn.op) {
+            0xc0, 0xc1 => 1,
+            0xb0, 0xb1 => 2,
+            else => null,
+        },
+        else => null,
+    };
+    if (exchange == null and !insn.p_lock) return null;
+    var plain = insn;
+    plain.p_lock = false;
+    const me = encodeMem(plain, next_raw, false) orelse return null;
+    const sub: u8 = (insn.modrm >> 3) & 7;
+    const byte_op = insn.op & 1 == 0;
+    const size: u8 = if (byte_op) 8 else insn.op_size;
+    const reg: u8 = if (size == 8) gpr8Code(insn.regField(), insn.has_rex) else insn.regField();
+    if (exchange) |x| {
+        if (!atomic_ops) return null;
+        const locked: u8 = @intFromBool(x == 0 or insn.p_lock);
+        return atomicDec(insn, me, size, .exchange, reg | x << 5 | locked << 7, me.disp, off);
+    }
+    if (insn.map != .one) return null;
+    switch (insn.op) {
+        0x00, 0x01, 0x08, 0x09, 0x10, 0x11, 0x18, 0x19, 0x20, 0x21, 0x28, 0x29, 0x30, 0x31 => {
+            const kind: u8 = (insn.op >> 3) & 7;
+            if (!c.smp) return aluMemEnc(plain, me, size, kind, reg, null, false, off);
+            if (kind == 2 or kind == 3 or !atomic_ops) return null;
+            return atomicDec(insn, me, size, .alu_reg, reg | kind << 5, me.disp, off);
+        },
+        0x80, 0x81, 0x83 => {
+            const sz: u8 = if (insn.op == 0x80) 8 else insn.op_size;
+            const iv: u64 = if (insn.op == 0x83) sextVal(insn.imm, 8) else sextVal(insn.imm, 32);
+            if (!c.smp) return aluMemEnc(plain, me, sz, sub, 0, iv, false, off);
+            if (sub == 2 or sub == 3 or !atomic_ops) return null;
+            const payload = @as(u64, @as(u32, @truncate(@as(u64, @bitCast(insn.disp))))) | (@as(u64, @as(u32, @truncate(iv))) << 32);
+            return atomicDec(insn, me, sz, .alu_imm, sub << 5, payload, off);
+        },
+        0xfe, 0xff, 0xf6, 0xf7 => {
+            // validEncoding: FE/FF /0 /1, F6/F7 /2 /3.
+            if (!c.smp) return unaryMem(plain, me, size, sub, off);
+            if (!atomic_ops) return null;
+            return atomicDec(insn, me, size, .unary, sub << 5, me.disp, off);
+        },
+        else => return null,
+    }
+}
+
+fn atomicDec(insn: d.Insn, me: MemEnc, size: u8, form: AtomicForm, dd: u8, imm: u64, off: u16) Dec {
+    return .{
+        .op = .{ .h = .atomic, .d = dd, .e = me.e, .sz = size, .len = insn.len, .aux = me.idx_seg | @as(u8, @intFromEnum(form)) << 6, .off = off, .imm = imm },
+        .ends = false,
+    };
 }
 
 pub fn memoryImmediate(o: Op) u64 {
@@ -331,12 +467,176 @@ pub fn unpackMask(control: u8) [16]u8 {
     return mask;
 }
 
+// ---- generic ops: the decoded instruction, packed ----------------------------
+//
+// A generic op runs the reference executor. Its decode (d.Insn) is packed into
+// fields the op does not otherwise use, so that the decoded tier and compiled
+// code (opexec.jitGeneric) rebuild it from the op and the block's raw bytes
+// instead of decoding the bytes again at every execution:
+//   imm bits 0-11   the instruction's offset in the block's raw bytes
+//   imm bits 12-63  lo: bit 0 valid, map, opcode, ModR/M, SIB, prefixes, sizes
+//   d, e, aux       hi: immediate size, VEX fields
+// The displacement and immediate are read back from the raw bytes (they end
+// the instruction). `packGeneric` keeps a packing only if unpacking it gives
+// the decoder's result field for field; anything else stays unpacked (decoded
+// at every execution, as before).
+
+const raw_off_bits = 12;
+
+fn sizeCode(n: u64) ?u3 {
+    return switch (n) {
+        0 => 0,
+        1 => 1,
+        2 => 2,
+        4 => 3,
+        8 => 4,
+        else => null,
+    };
+}
+
+fn codeSize(c3: u64) usize {
+    return switch (c3 & 7) {
+        0 => 0,
+        1 => 1,
+        2 => 2,
+        3 => 4,
+        else => 8,
+    };
+}
+
+fn widthCode(w: u8) ?u2 {
+    return switch (w) {
+        8 => 0,
+        16 => 1,
+        32 => 2,
+        64 => 3,
+        else => null,
+    };
+}
+
+inline fn readLe(raw: [*]const u8, n: usize) u64 {
+    return switch (n) {
+        1 => raw[0],
+        2 => std.mem.readInt(u16, raw[0..2], .little),
+        4 => std.mem.readInt(u32, raw[0..4], .little),
+        else => std.mem.readInt(u64, raw[0..8], .little),
+    };
+}
+
+/// The instruction packed into generic op `o` (from the raw bytes `raw`, the
+/// instruction's own), or null when the op holds no packing.
+pub fn unpackGeneric(o: Op, raw: [*]const u8) ?d.Insn {
+    var insn: d.Insn = undefined;
+    return if (unpackInto(o, raw, &insn)) insn else null;
+}
+
+/// `unpackGeneric` into `insn`; false (and `insn` undefined) without a packing.
+pub fn unpackInto(o: Op, raw: [*]const u8, insn: *d.Insn) bool {
+    const lo = o.imm >> raw_off_bits;
+    if (lo & 1 == 0) return false;
+    const hi: u64 = @as(u64, o.d) | @as(u64, o.e) << 8 | @as(u64, o.aux) << 16;
+    const len: usize = @min(o.len, 15);
+    const dsz = codeSize(lo >> 47);
+    const isz = codeSize(hi);
+    if (isz + dsz > len) return false;
+    insn.* = .{
+        .len = o.len,
+        .map = @enumFromInt(@as(u2, @truncate(lo >> 1))),
+        .op = @truncate(lo >> 3),
+        .modrm = @truncate(lo >> 11),
+        .sib = @truncate(lo >> 19),
+        .has_modrm = lo >> 27 & 1 != 0,
+        .has_sib = lo >> 28 & 1 != 0,
+        .has_rex = lo >> 29 & 1 != 0,
+        .rex = if (lo >> 29 & 1 != 0) 0x40 | @as(u8, @truncate(lo >> 30 & 0xf)) else 0,
+        .p_66 = lo >> 34 & 1 != 0,
+        .p_67 = lo >> 35 & 1 != 0,
+        .p_f2 = lo >> 36 & 1 != 0,
+        .p_f3 = lo >> 37 & 1 != 0,
+        .p_lock = lo >> 38 & 1 != 0,
+        .seg = @truncate(lo >> 39 & 7),
+        .op_size = @as(u8, 8) << @as(u3, @truncate(lo >> 42 & 3)),
+        .addr_size = @as(u8, 8) << @as(u3, @truncate(lo >> 44 & 3)),
+        .is_compat = lo >> 46 & 1 != 0,
+        .is_vex = hi >> 3 & 1 != 0,
+        .vex_l = @truncate(hi >> 4),
+        .vex_w = @truncate(hi >> 5),
+        .vex_pp = @truncate(hi >> 6),
+        .vex_vvvv = @truncate(hi >> 8),
+        .vex_vvvv_all_ones = hi >> 12 & 1 != 0,
+        .vex_r = @truncate(hi >> 13),
+        .vex_x = @truncate(hi >> 14),
+        .vex_b = @truncate(hi >> 15),
+        .imm = if (isz != 0) readLe(raw + len - isz, isz) else 0,
+        .disp = if (dsz != 0) blk: {
+            const v = readLe(raw + len - isz - dsz, dsz);
+            const sh: u6 = @intCast(64 - 8 * dsz);
+            break :blk @as(i64, @bitCast(v << sh)) >> sh;
+        } else 0,
+        .raw = @splat(0),
+    };
+    @memcpy(insn.raw[0..len], raw[0..len]);
+    return true;
+}
+
+fn eqlInsn(a: d.Insn, b: d.Insn) bool {
+    inline for (@typeInfo(d.Insn).@"struct".fields) |f| {
+        if (!std.meta.eql(@field(a, f.name), @field(b, f.name))) return false;
+    }
+    return true;
+}
+
+/// The displacement bytes the decoder reads after ModR/M and SIB.
+fn dispBytes(insn: d.Insn) u64 {
+    if (!insn.has_modrm or insn.isReg()) return 0;
+    if (insn.map == .of and insn.op >= 0x20 and insn.op <= 0x23) return 0;
+    const m = insn.mod();
+    const rm = insn.modrm & 7;
+    if (insn.addr_size == 16) return if (m == 0 and rm == 6) 2 else if (m == 1) 1 else if (m == 2) 2 else 0;
+    const base5 = if (rm == 4) (insn.sib & 7) == 5 else rm == 5;
+    return if (m == 0 and base5) 4 else if (m == 1) 1 else if (m == 2) 4 else 0;
+}
+
+fn packedGeneric(insn: d.Insn, off: u16, raw_off: u16) Op {
+    const o: Op = .{ .h = .generic, .sz = if (insn.is_compat) 1 else 0, .len = insn.len, .off = off, .imm = raw_off };
+    if (raw_off >> raw_off_bits != 0 or insn.imm2 != 0) return o;
+    const op_c = widthCode(insn.op_size) orelse return o;
+    const ad_c = widthCode(insn.addr_size) orelse return o;
+    const ds = dispBytes(insn);
+    const lo: u64 = 1 | @as(u64, @intFromEnum(insn.map)) << 1 | @as(u64, insn.op) << 3 | @as(u64, insn.modrm) << 11 |
+        @as(u64, insn.sib) << 19 | @as(u64, @intFromBool(insn.has_modrm)) << 27 | @as(u64, @intFromBool(insn.has_sib)) << 28 |
+        @as(u64, @intFromBool(insn.has_rex)) << 29 | @as(u64, insn.rex & 0xf) << 30 | @as(u64, @intFromBool(insn.p_66)) << 34 |
+        @as(u64, @intFromBool(insn.p_67)) << 35 | @as(u64, @intFromBool(insn.p_f2)) << 36 | @as(u64, @intFromBool(insn.p_f3)) << 37 |
+        @as(u64, @intFromBool(insn.p_lock)) << 38 | @as(u64, insn.seg & 7) << 39 | @as(u64, op_c) << 42 | @as(u64, ad_c) << 44 |
+        @as(u64, @intFromBool(insn.is_compat)) << 46 | @as(u64, sizeCode(ds) orelse return o) << 47;
+    const vex: u64 = @as(u64, @intFromBool(insn.is_vex)) << 3 | @as(u64, insn.vex_l) << 4 |
+        @as(u64, insn.vex_w) << 5 | @as(u64, insn.vex_pp) << 6 | @as(u64, insn.vex_vvvv) << 8 |
+        @as(u64, @intFromBool(insn.vex_vvvv_all_ones)) << 12 | @as(u64, insn.vex_r) << 13 | @as(u64, insn.vex_x) << 14 |
+        @as(u64, insn.vex_b) << 15;
+    // The immediate is zero-extended: the smallest width that holds it
+    // first, then wider ones (an immediate of 0 or 1 still has its bytes).
+    const least: u64 = if (insn.imm == 0) 0 else if (insn.imm >> 8 == 0) 1 else if (insn.imm >> 16 == 0) 2 else if (insn.imm >> 32 == 0) 4 else 8;
+    for ([_]u64{ 0, 1, 2, 4, 8 }) |is| {
+        if (is < least) continue;
+        if (is + ds >= insn.len) break;
+        const hi = vex | sizeCode(is).?;
+        var p = o;
+        p.imm = raw_off | lo << raw_off_bits;
+        p.d = @truncate(hi);
+        p.e = @truncate(hi >> 8);
+        p.aux = @truncate(hi >> 16);
+        if (unpackGeneric(p, &insn.raw)) |u| if (eqlInsn(u, insn)) return p;
+    }
+    return o;
+}
+
 pub fn decode(insn: d.Insn, pc: u64, off: u16, raw_off: u16, isa: u64) Dec {
     if (!d.validEncoding(insn)) return .{
-        .op = .{ .h = .generic, .sz = if (insn.is_compat) 1 else 0, .len = insn.len, .off = off, .imm = raw_off },
+        .op = packedGeneric(insn, off, raw_off),
         .ends = true,
     };
     const next_raw = if (insn.is_compat) (pc +% insn.len) & 0xffff_ffff else (pc +% insn.len);
+    if (atomicOp(insn, next_raw, off)) |dec| return dec;
 
     if (!insn.is_vex and insn.map == .one) {
         switch (insn.op) {
@@ -558,6 +858,20 @@ pub fn decode(insn: d.Insn, pc: u64, off: u16, raw_off: u16, isa: u64) Dec {
             0xf6, 0xf7 => {
                 const sub: u3 = @truncate((insn.modrm >> 3) & 7);
                 const size: u8 = if (insn.op == 0xf6) 8 else insn.op_size;
+                if ((sub == 2 or sub == 3) and !insn.isReg()) {
+                    if (encodeMem(insn, next_raw, false)) |me| return unaryMem(insn, me, size, sub, off);
+                }
+                if ((sub == 4 or sub == 5) and (size == 32 or size == 64)) {
+                    const signed: u8 = @intFromBool(sub == 5);
+                    if (insn.isReg()) return .{
+                        .op = .{ .h = .mul_r, .d = signed, .e = insn.rmField(), .sz = size, .len = insn.len, .off = off },
+                        .ends = false,
+                    };
+                    if (encodeMem(insn, next_raw, false)) |me| return .{
+                        .op = .{ .h = .mul_m, .d = signed, .e = me.e, .sz = size, .len = insn.len, .aux = me.idx_seg, .off = off, .imm = me.disp },
+                        .ends = false,
+                    };
+                }
                 if (sub <= 1) {
                     if (insn.isReg()) return .{
                         .op = .{ .h = .test_ri, .d = if (size == 8) gpr8Code(insn.rmField(), insn.has_rex) else insn.rmField(), .sz = size, .len = insn.len, .off = off, .imm = if (size == 64) sextVal(insn.imm, 32) else insn.imm },
@@ -571,6 +885,9 @@ pub fn decode(insn: d.Insn, pc: u64, off: u16, raw_off: u16, isa: u64) Dec {
                         .ends = false,
                     };
                 }
+            },
+            0xfe => if (!insn.isReg() and (insn.modrm >> 3) & 7 <= 1) {
+                if (encodeMem(insn, next_raw, false)) |me| return unaryMem(insn, me, 8, (insn.modrm >> 3) & 7, off);
             },
             0xff => if (insn.isReg()) {
                 const sub: u3 = @truncate((insn.modrm >> 3) & 7);
@@ -590,12 +907,20 @@ pub fn decode(insn: d.Insn, pc: u64, off: u16, raw_off: u16, isa: u64) Dec {
                         .ends = true,
                     };
                 }
+            } else if ((insn.modrm >> 3) & 7 <= 1) {
+                if (encodeMem(insn, next_raw, false)) |me| return unaryMem(insn, me, insn.op_size, (insn.modrm >> 3) & 7, off);
             } else if (!insn.p_66 or !insn.is_compat) {
                 const sub: u3 = @truncate((insn.modrm >> 3) & 7);
                 if (sub == 2 or sub == 4) {
                     if (encodeMem(insn, next_raw, false)) |me| return .{
                         .op = .{ .h = if (sub == 2) .call_m else .jmp_m, .e = me.e, .sz = if (insn.is_compat) 32 else 64, .len = insn.len, .aux = me.idx_seg, .off = off, .imm = me.disp },
                         .ends = true,
+                    };
+                }
+                if (sub == 6 and !insn.p_66) {
+                    if (encodeMem(insn, next_raw, false)) |me| return .{
+                        .op = .{ .h = .push_m, .e = me.e, .sz = if (insn.is_compat) 32 else 64, .len = insn.len, .aux = me.idx_seg, .off = off, .imm = me.disp },
+                        .ends = false,
                     };
                 }
             },
@@ -699,9 +1024,13 @@ pub fn decode(insn: d.Insn, pc: u64, off: u16, raw_off: u16, isa: u64) Dec {
                     .ends = false,
                 };
             },
-            0xaf => if (insn.isReg() and (insn.op_size == 32 or insn.op_size == 64)) {
-                return .{
+            0xaf => if (insn.op_size == 32 or insn.op_size == 64) {
+                if (insn.isReg()) return .{
                     .op = .{ .h = .imul_rr, .d = insn.regField(), .e = insn.rmField(), .sz = insn.op_size, .len = insn.len, .off = off },
+                    .ends = false,
+                };
+                if (encodeMem(insn, next_raw, false)) |me| return .{
+                    .op = .{ .h = .imul_m, .d = insn.regField(), .e = me.e, .sz = insn.op_size, .len = insn.len, .aux = me.idx_seg, .off = off, .imm = me.disp },
                     .ends = false,
                 };
             },
@@ -1164,13 +1493,7 @@ pub fn decode(insn: d.Insn, pc: u64, off: u16, raw_off: u16, isa: u64) Dec {
 
     const ends = isEndingInsn(insn);
     return .{
-        .op = .{
-            .h = .generic,
-            .sz = if (insn.is_compat) 1 else 0,
-            .len = insn.len,
-            .off = off,
-            .imm = raw_off,
-        },
+        .op = packedGeneric(insn, off, raw_off),
         .ends = ends,
     };
 }

@@ -50,16 +50,19 @@ pub fn run(cpu: *Cpu, regs: *Regs) u32 {
     // without changing the hardware features reported by CPUID.
     const avx_disabled = regs.xcr0 & 6 != 6;
     if (cpu.priv.x64.avx_disabled != avx_disabled) {
-        cpu.resetCache();
+        cpu.dropX86Blocks(); // A64 blocks do not depend on it
         cpu.priv.x64.avx_disabled = avx_disabled;
     }
-    return tier.run(cpu, regs);
+    const ev = tier.run(cpu, regs);
+    cpu.x64Leave(); // several CPUs: before the kernel acts on the event
+    return ev;
 }
 
 pub fn runRef(cpu: *Cpu, regs: *Regs) u32 {
     const start = cpu.budget;
     var left = start;
     defer {
+        left -|= takeRepCharge(cpu);
         cpu.budget = left;
         cpu.icount +%= start - left;
     }
@@ -70,6 +73,7 @@ pub fn runRef(cpu: *Cpu, regs: *Regs) u32 {
     const s: c.St = .{ .r = regs, .h = h, .m = cpu };
     var since_poll: u32 = 0;
     while (true) {
+        left -|= takeRepCharge(cpu);
         if (left == 0) return tier.stopEvent(cpu, .budget, .budget, 0);
         const e = d.step(s) catch |err| {
             cpu.finishSmc();
@@ -102,6 +106,14 @@ pub fn runRef(cpu: *Cpu, regs: *Regs) u32 {
     }
 }
 
+/// The work of REP string instructions beyond one instruction each
+/// (ctrl.execString), taken from the budget.
+inline fn takeRepCharge(cpu: *Cpu) u64 {
+    const charge = cpu.priv.x64.rep_charge;
+    if (charge != 0) cpu.priv.x64.rep_charge = 0;
+    return charge;
+}
+
 pub fn cpuInit(cpu: *Cpu) void {
     kwemu.cpuInit(cpu);
     stateInit(cpu);
@@ -121,7 +133,7 @@ pub fn hostResetState(cpu: *Cpu) void {
 
 pub fn setIsa(cpu: *Cpu, isa: u64) u64 {
     cpu.priv.x64.isa = c.consistentIsa(isa & c.implemented);
-    cpu.resetCache();
+    cpu.dropX86Blocks();
     return cpu.priv.x64.isa;
 }
 

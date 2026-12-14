@@ -177,14 +177,109 @@ const no_tgen = std.math.maxInt(u64);
 const a64_state = @import("../a64/state.zig");
 const x64_state = @import("../x64/state.zig");
 const a64_tier = @import("../a64/tier.zig");
-/// x86 has no instruction that announces new code (A64: IC IVAU), so with
-/// several CPUs the pages holding x86 code are tracked in shared memory and
-/// a store into one of them moves an epoch every CPU checks (src/x64/tier.zig).
-/// Only x86 decodes mark pages there.
+// ---- x86 code shared between CPUs -------------------------------------------------
+//
+// x86 has no instruction that announces new code (A64: IC IVAU), so with
+// several CPUs (SMP builds, and the unit tests: several struct kw_cpu on one
+// memory) a store must find out by itself whether another CPU decoded x86
+// code from its page. Each CPU publishes the host pages of its valid x86
+// blocks in a shared table (`xs_table`): one reference per CPU and page, held
+// by the CPU's code mark of the page (key bit `mark_pub`) and dropped when no
+// x86 block of that CPU on the page can be trusted any more (a flush of its
+// exec mapping, a mark dropped or evicted, a store into its chunks, a nursery
+// reset that does not keep it, a cache reset). Write-TLB fills look a page
+// up there and flag the entry (`code_flag`); a store through a flagged
+// entry into a published page moves `x64_code_epoch` before and after the
+// store (`codeStore`, `finishSmc`), and every x86 CPU retires its blocks
+// when it sees the epoch move (src/x64/tier.zig).
+//
+// Write-TLB entries filled before a page was published are not flagged, so
+// a store through one is not seen. A page's first reference moves
+// `x64_mark_epoch` and names the page in `xs_ring`; every CPU catches up
+// (`x64Sync`) before it drops a write-TLB entry (a fill that replaces one, a
+// flush) and at the run-loop checks and kw_x64_run's exit: an entry of a
+// newly published page is flagged, and the code epoch moves, since a store
+// may have gone through it. A store by an unflagged entry is so published
+// at the latest when the writer next leaves kw_x64_run (a system call, an
+// interrupt) or ends a decoded block, instead of at once.
+//
+// What arm64 pays: with no x86 block valid on any CPU (`xs_refs` == 0) a
+// write-TLB fill reads that one word (a plain load) and nothing else runs;
+// UP builds have none of this. Stores into x86 code by an arm64 task on
+// another CPU (shared memory between ISAs) are published only through
+// flagged entries.
 const x64_multi_cpu = core.smp or builtin.is_test;
-var x64_code_pages: if (x64_multi_cpu) [4096]u64 else [0]u64 = @splat(0);
-pub var x64_code_epoch: if (x64_multi_cpu) extern struct { v: u64 align(128) = 0, pad: [120]u8 = @splat(0) } else extern struct {} = .{};
-pub var x64_mark_epoch: if (x64_multi_cpu) extern struct { v: u64 align(128) = 0, pad: [120]u8 = @splat(0) } else extern struct {} = .{};
+/// A u64 with two cache lines to itself (polled by every CPU).
+const SharedWord = extern struct { v: u64 align(128) = 0, pad: [120]u8 = @splat(0) };
+const NoWord = extern struct {};
+/// Moved by stores into published x86 code (src/x64/tier.zig epochCheck,
+/// compiled `poll`).
+pub var x64_code_epoch: if (x64_multi_cpu) SharedWord else NoWord = .{};
+/// Moved by every page's first reference in `xs_table` (`xs_ring` names it).
+pub var x64_mark_epoch: if (x64_multi_cpu) SharedWord else NoWord = .{};
+/// References in `xs_table` (all CPUs, all pages): 0 = no x86 code to track.
+var xs_refs: if (x64_multi_cpu) SharedWord else NoWord = .{};
+/// Published host pages: `xs_bins` bins (bin = page number mod xs_bins) of
+/// one cache line. Word 0 counts the references that found the bin's other
+/// words in use (while it is not 0, every page of the bin counts as
+/// published); words 1-7 hold page number << xs_count_bits | references.
+/// A page may sit in two words (two CPUs took a free word at once): the
+/// page is published while any of them counts, and a release takes one
+/// count from any of them, else from word 0.
+const xs_bins = 1024;
+const xs_ways = 8;
+const xs_count_bits = 24;
+const xs_count_mask: u64 = (1 << xs_count_bits) - 1;
+var xs_table: [if (x64_multi_cpu) xs_bins else 0][xs_ways]u64 align(64) = @splat(@splat(0));
+/// Ring of newly published pages: entry `e % xs_ring_n` for mark epoch `e`
+/// holds `(e / xs_ring_n) % 4096` << 52 | the publishing CPU's tag << 36 |
+/// page number (`xs_pn_all`: every page of a bin, or a page number past 36
+/// bits).
+const xs_ring_n = 1024;
+const xs_pn_bits = 36;
+const xs_pn_all: u64 = (1 << xs_pn_bits) - 1;
+var xs_ring: [if (x64_multi_cpu) xs_ring_n else 0]u64 = @splat(0);
+/// The next CPU's ring tag (`XShared.tag`).
+var xs_next_tag: if (x64_multi_cpu) u32 else void = if (x64_multi_cpu) 0 else {};
+comptime {
+    std.debug.assert(xs_count_bits + xs_pn_bits <= 64 and xs_ring_n == 1024);
+}
+
+/// Per CPU: its part of the shared x86 page table.
+pub const XShared = extern struct {
+    /// The mark epoch this CPU's write TLB has caught up with (`x64Sync`).
+    synced: u64 = 0,
+    /// Code marks of this CPU that hold a reference (`mark_pub`).
+    pubs: u32 = 0,
+    /// This CPU's ring entries carry it (its own need no catch-up).
+    tag: u32 = 0,
+};
+
+/// References in the shared x86 page table (tests).
+pub fn x64SharedRefs() u64 {
+    return if (x64_multi_cpu) @atomicLoad(u64, &xs_refs.v, .seq_cst) else 0;
+}
+
+/// Plain loads of words other CPUs change (as the A64 code epoch, a64/tier.zig
+/// epochNow: JavaScriptCore runs a wasm atomic load as a read-modify-write).
+inline fn xsLive() bool {
+    if (!x64_multi_cpu) return false;
+    return @as(*const volatile u64, &xs_refs.v).* != 0;
+}
+inline fn xsMarkEpoch() u64 {
+    return @as(*const volatile u64, &x64_mark_epoch.v).*;
+}
+
+/// Whether host page number `pn` is published (some CPU may trust x86 code in it).
+fn xsMarked(pn: u64) bool {
+    const bin: *const volatile [xs_ways]u64 = &xs_table[@intCast(pn & (xs_bins - 1))];
+    if (bin[0] != 0) return true;
+    inline for (1..xs_ways) |w| {
+        const v = bin[w];
+        if (v >> xs_count_bits == pn and v & xs_count_mask != 0) return true;
+    }
+    return false;
+}
 /// One slot of the op arena; the ISA views the arena as its own 16-byte
 /// op type (`opArena`).
 pub const Slot = extern struct { lo: u64, hi: u64 };
@@ -211,8 +306,10 @@ pub const Block = extern struct {
 };
 
 /// A page's code mark: `key` is the host page | 1, with the count of stores
-/// that missed its marked chunks in `miss_bits` (`codeStore`); `mask` has a
-/// bit per 64-byte chunk that holds decoded code (0: the way is free).
+/// that missed its marked chunks in `miss_bits` (`codeStore`) and, with
+/// several CPUs, `mark_pub` if it holds this CPU's reference in the shared
+/// x86 page table; `mask` has a bit per 64-byte chunk that holds decoded
+/// code (0: the way is free).
 const Mark = extern struct { key: u64, mask: u64 };
 /// After this many stores into a page that hit none of its marked chunks,
 /// `codeStore` checks whether any block of the page can still run
@@ -220,8 +317,11 @@ const Mark = extern struct { key: u64, mask: u64 };
 pub const mark_misses = 255;
 const miss_one: u64 = 1 << 4;
 const miss_bits: u64 = mark_misses * miss_one;
+const mark_pub: u64 = 1 << 1;
+/// Key bits that are not the page's identity.
+const key_flags: u64 = miss_bits | mark_pub;
 comptime {
-    std.debug.assert(miss_bits & 1 == 0 and miss_bits >> page_shift == 0);
+    std.debug.assert(miss_bits & (1 | mark_pub) == 0 and key_flags >> page_shift == 0);
 }
 
 pub const stats_on = @import("kwemu_options").stats;
@@ -383,6 +483,8 @@ const Priv = extern struct {
     jit: jc.State,
     a64: a64_state.Priv,
     x64: x64_state.Priv,
+    /// Several CPUs: this CPU's part of the shared x86 page table.
+    xs: XShared,
     /// The JIT's emission state while it emits a module (-Dkwemu-jit; empty
     /// otherwise): off the kernel stack. Stays the last field.
     emit: jc.EmitArea,
@@ -457,6 +559,7 @@ pub const Cpu = extern struct {
     // ---- TLB ------------------------------------------------------------------
 
     pub fn flushAll(self: *Cpu) void {
+        if (x64_multi_cpu) self.xsFlushAll();
         const d = &self.priv.dlog;
         if (d.n <= dlog_len) {
             // Every valid data-TLB entry was logged at its fill, so clearing
@@ -494,6 +597,9 @@ pub const Cpu = extern struct {
         const first = start >> page_shift;
         const last = (end - 1) >> page_shift;
         if (last - first >= tlb_n) return self.flushAll();
+        if (x64_multi_cpu) {
+            if (xsLive()) self.x64Sync();
+        }
         var vpn = first;
         var xhit = false;
         while (true) : (vpn += 1) {
@@ -509,6 +615,9 @@ pub const Cpu = extern struct {
                     x.tag = invalid_tag;
                     x.gen = 0;
                     xhit = true;
+                    if (x64_multi_cpu) {
+                        if (self.priv.xs.pubs != 0) self.xsUnmapped((vpn << page_shift) +% x.add);
+                    }
                 }
             }
             if (jc.enabled and !xhit and jc.xferHasPage(self, vpn)) xhit = true;
@@ -660,15 +769,9 @@ pub const Cpu = extern struct {
             },
             .write => {
                 const d: u16 = @intCast(vpn & (dtlb_n - 1));
+                // No x86 code valid anywhere: one plain load (none in UP builds).
+                const shared_marked = if (x64_multi_cpu) xsLive() and self.xsFill(host) else false;
                 if (self.priv.tlb_w[d].tag != invalid_tag) self.rmapUnlink(d);
-                const shared_marked = if (x64_multi_cpu) blk: {
-                    // Nothing marked yet (no x86 code ran): A64 pays one load.
-                    if (@atomicLoad(u64, &x64_mark_epoch.v, .monotonic) == 0) break :blk false;
-                    const pn = host >> page_shift;
-                    const idx: usize = @intCast((pn >> 6) & 4095);
-                    const bit: u64 = @as(u64, 1) << @intCast(pn & 63);
-                    break :blk (@atomicLoad(u64, &x64_code_pages[idx], .acquire) & bit) != 0;
-                } else false;
                 self.priv.tlb_w[d] = .{ .tag = if (shared_marked or self.isMarked(host)) vpn | code_flag else vpn, .add = add };
                 self.rmapLink(d, host);
                 if (rmap_check) self.rmapCheck();
@@ -816,7 +919,7 @@ pub const Cpu = extern struct {
 
     /// The mark of `page` (its key: `page | 1`, miss count aside), or null.
     inline fn markOf(self: *Cpu, page: u64) ?*Mark {
-        for (self.markSet(page)) |*m| if (m.key & ~miss_bits == page | 1) return m;
+        for (self.markSet(page)) |*m| if (m.key & ~key_flags == page | 1) return m;
         return null;
     }
 
@@ -827,35 +930,213 @@ pub const Cpu = extern struct {
         return m.mask != 0;
     }
 
-    /// Record that `mask` chunks of `page` hold decoded code (x86: and in
-    /// the shared page set, with several CPUs); stores to a page that gets
-    /// its first marked chunk take the slow path from now on (its write-TLB
-    /// entries are found through the reverse map, `WRmap`).
+    /// Record that `mask` chunks of `page` hold decoded code; stores to a
+    /// page that gets its first marked chunk take the slow path from now on
+    /// (its write-TLB entries are found through the reverse map, `WRmap`).
+    /// x86 with several CPUs: and hold this CPU's reference to the page in
+    /// the shared table (`xsHold`).
     fn markCode(self: *Cpu, comptime x86: bool, page: u64, mask: u64) void {
         if (x86 and x64_multi_cpu) {
-            const pn = page >> page_shift;
-            const idx: usize = @intCast((pn >> 6) & 4095);
-            const bit: u64 = @as(u64, 1) << @intCast(pn & 63);
-            if ((@atomicRmw(u64, &x64_code_pages[idx], .Or, bit, .seq_cst) & bit) == 0)
-                _ = @atomicRmw(u64, &x64_mark_epoch.v, .Add, 1, .seq_cst);
+            const first = self.markChunks(page, mask);
+            if (first) self.rmapFlag(page);
+            self.xsHold(page);
+            if (first and rmap_check) self.rmapCheck();
+            return;
         }
         if (!self.markChunks(page, mask)) return;
         self.rmapFlag(page);
         if (rmap_check) self.rmapCheck();
     }
 
-    pub fn syncX64WriteTlb(self: *Cpu) void {
+    // ---- x86 code shared between CPUs (see `x64_code_epoch`) --------------------
+
+    /// This CPU has valid x86 code in `page` (its mark was just set): hold a
+    /// reference in the shared table. A page's first reference is
+    /// announced in the ring (`xsAnnounce`).
+    fn xsHold(self: *Cpu, page: u64) void {
+        const m = self.markOf(page) orelse unreachable;
+        if (m.key & mark_pub != 0) return;
+        m.key |= mark_pub;
+        self.priv.xs.pubs += 1;
+        _ = @atomicRmw(u64, &xs_refs.v, .Add, 1, .seq_cst);
+        const pn = page >> page_shift;
+        const bin = &xs_table[@intCast(pn & (xs_bins - 1))];
+        const fits = pn < @as(u64, 1) << (64 - xs_count_bits);
+        const first: ?u64 = blk: {
+            retry: while (fits) {
+                for (bin[1..]) |*w| {
+                    const v = @atomicLoad(u64, w, .seq_cst);
+                    if (v >> xs_count_bits != pn or v & xs_count_mask == 0) continue;
+                    if (@cmpxchgStrong(u64, w, v, v + 1, .seq_cst, .seq_cst) == null) break :blk null;
+                    continue :retry;
+                }
+                for (bin[1..]) |*w| {
+                    const v = @atomicLoad(u64, w, .seq_cst);
+                    if (v & xs_count_mask != 0) continue;
+                    if (@cmpxchgStrong(u64, w, v, pn << xs_count_bits | 1, .seq_cst, .seq_cst) == null) break :blk pn;
+                    continue :retry;
+                }
+                break;
+            }
+            // No word free: the bin's count (every page of the bin published).
+            break :blk if (@atomicRmw(u64, &bin[0], .Add, 1, .seq_cst) == 0) xs_pn_all else null;
+        };
+        if (first) |p| self.xsAnnounce(p);
+    }
+
+    /// Give back the reference mark `m` holds.
+    fn xsLetGo(self: *Cpu, m: *Mark) void {
+        m.key &= ~mark_pub;
+        self.priv.xs.pubs -= 1;
+        const pn = (m.key & ~page_mask) >> page_shift;
+        const bin = &xs_table[@intCast(pn & (xs_bins - 1))];
+        retry: while (true) {
+            for (bin[1..]) |*w| {
+                const v = @atomicLoad(u64, w, .seq_cst);
+                if (v >> xs_count_bits != pn or v & xs_count_mask == 0) continue;
+                if (@cmpxchgStrong(u64, w, v, v - 1, .seq_cst, .seq_cst) == null) break :retry;
+                continue :retry;
+            }
+            // Counted in the bin's word 0 (or moved there: counts of one page
+            // are interchangeable).
+            _ = @atomicRmw(u64, &bin[0], .Sub, 1, .seq_cst);
+            break;
+        }
+        _ = @atomicRmw(u64, &xs_refs.v, .Sub, 1, .seq_cst);
+    }
+
+    /// Give back every reference this CPU holds.
+    fn xsLetGoAll(self: *Cpu) void {
+        if (self.priv.xs.pubs == 0) return;
+        for (&self.priv.marks) |*m| {
+            if (m.key & mark_pub != 0) self.xsLetGo(m);
+        }
+    }
+
+    /// Page number `pn` (or every page of a bin: `xs_pn_all`) got its first
+    /// reference: move the mark epoch and name the page in the ring.
+    fn xsAnnounce(self: *Cpu, pn: u64) void {
+        const e = @atomicRmw(u64, &x64_mark_epoch.v, .Add, 1, .seq_cst) +% 1;
+        const v = xsLap(e) << 52 | @as(u64, self.priv.xs.tag & 0xffff) << xs_pn_bits | @min(pn, xs_pn_all);
+        @atomicStore(u64, &xs_ring[@intCast(e % xs_ring_n)], v, .seq_cst);
+    }
+
+    /// The lap of ring entry `e` (1-4095: a zeroed entry belongs to none).
+    inline fn xsLap(e: u64) u64 {
+        return (e / xs_ring_n) % 4095 + 1;
+    }
+
+    /// Catch this CPU's write TLB up with the pages published since it last
+    /// did: flag its entries of those pages (later stores take `codeStore`)
+    /// and, if it had any, move the code epoch, since a store through one
+    /// before may have changed code another CPU validated. Called by
+    /// src/x64/tier.zig when the mark epoch moved, at kw_x64_run's exit
+    /// (`x64Leave`), and before a write-TLB entry is replaced or flushed
+    /// (`xsFill`, `flushAll`, `flushRange`), so that no entry leaves unseen.
+    pub fn x64Sync(self: *Cpu) void {
         if (!x64_multi_cpu) return;
-        for (&self.priv.tlb_w) |*e| {
-            if (e.tag != invalid_tag and e.tag & code_flag == 0) {
-                const host = (e.tag << page_shift) +% e.add;
-                const pn = host >> page_shift;
-                const idx: usize = @intCast((pn >> 6) & 4095);
-                const bit: u64 = @as(u64, 1) << @intCast(pn & 63);
-                if ((@atomicLoad(u64, &x64_code_pages[idx], .acquire) & bit) != 0)
-                    e.tag |= code_flag;
+        const m = @atomicLoad(u64, &x64_mark_epoch.v, .seq_cst);
+        const from = self.priv.xs.synced;
+        if (m == from) return;
+        self.priv.xs.synced = m;
+        var any = false;
+        // Overrun, an entry not yet written, or a whole bin: every entry.
+        var all = m -% from > xs_ring_n;
+        var e = from;
+        while (!all and e != m) {
+            e +%= 1;
+            const v = @atomicLoad(u64, &xs_ring[@intCast(e % xs_ring_n)], .seq_cst);
+            if (v >> 52 != xsLap(e)) {
+                all = true;
+            } else if ((v >> xs_pn_bits) & 0xffff != self.priv.xs.tag & 0xffff) {
+                // Another CPU's page (its own were flagged when it marked them).
+                const pn = v & xs_pn_all;
+                if (pn == xs_pn_all) all = true else any = self.rmapFlagAll(pn << page_shift) or any;
             }
         }
+        if (all) {
+            for (&self.priv.tlb_w) |*w| {
+                if (w.tag == invalid_tag or !xsMarked(wHostPage(w.*) >> page_shift)) continue;
+                w.tag |= code_flag;
+                any = true;
+            }
+        }
+        if (any) {
+            const old = @atomicRmw(u64, &x64_code_epoch.v, .Add, 1, .seq_cst);
+            // This CPU's own blocks need no retiring for it.
+            if (old == self.priv.x64.seen_epoch) self.priv.x64.seen_epoch = old +% 1;
+            if (rmap_check) self.rmapCheck();
+        }
+    }
+
+    /// The x86 run loop's name for `x64Sync` (src/x64/tier.zig).
+    pub fn syncX64WriteTlb(self: *Cpu) void {
+        self.x64Sync();
+    }
+
+    /// kw_x64_run returns (src/x64/run.zig): catch up before the kernel acts
+    /// on what the task did (a futex wake-up of a thread that runs the code
+    /// it wrote).
+    pub fn x64Leave(self: *Cpu) void {
+        if (!x64_multi_cpu) return;
+        if (xsLive() and xsMarkEpoch() != self.priv.xs.synced) self.x64Sync();
+    }
+
+    /// A write-TLB fill of host address `host` while x86 code is valid on
+    /// some CPU: catch up first (the fill may replace an entry), then
+    /// whether the page is published.
+    noinline fn xsFill(self: *Cpu, host: u64) bool {
+        if (xsMarkEpoch() != self.priv.xs.synced) self.x64Sync();
+        return xsMarked(host >> page_shift);
+    }
+
+    /// flushAll: catch up before the write TLB goes, and give back every
+    /// reference (no exec-TLB entry is left, so no x86 block of this CPU is
+    /// valid; each one marks its page again when it is revalidated).
+    fn xsFlushAll(self: *Cpu) void {
+        if (xsLive() and xsMarkEpoch() != self.priv.xs.synced) self.x64Sync();
+        self.xsLetGoAll();
+    }
+
+    /// flushRange dropped an exec-TLB entry of host `page`: give back its
+    /// reference if no other entry maps the page (none of its blocks is valid).
+    fn xsUnmapped(self: *Cpu, page: u64) void {
+        const m = self.markOf(page) orelse return;
+        if (m.key & mark_pub == 0) return;
+        for (&self.priv.tlb_x) |e| {
+            if (e.tag != invalid_tag and (e.tag << page_shift) +% e.add == page) return;
+        }
+        self.xsLetGo(m);
+    }
+
+    /// Set code_flag on every write-TLB entry that maps host `page`; true if
+    /// there is one.
+    fn rmapFlagAll(self: *Cpu, page: u64) bool {
+        const r = &self.priv.wrmap;
+        var any = false;
+        var p = r.head[rmapBucket(page)];
+        while (p != 0) : (p = r.next[p - 1]) {
+            const e = &self.priv.tlb_w[p - 1];
+            if (wHostPage(e.*) != page) continue;
+            e.tag |= code_flag;
+            any = true;
+        }
+        return any;
+    }
+
+    /// Drop every x86 block and its compiled code, and nothing of A64's
+    /// (src/x64/run.zig: XCR0 changed, or the enabled x86 features: the x86
+    /// decoder depends on them).
+    pub fn dropX86Blocks(self: *Cpu) void {
+        for (&self.priv.blocks, 0..) |*b, i| {
+            if (b.pc == std.math.maxInt(u64) or isA64Block(b, i)) continue;
+            if (jc.enabled) jc.drop(self, b);
+            b.pc = std.math.maxInt(u64);
+            b.tgen = no_tgen;
+            b.op = op_gone;
+        }
+        if (jc.enabled) jc.clearXfer(self);
+        if (x64_multi_cpu) self.xsLetGoAll();
     }
 
     /// The mark part of `markCode`; true if `page` had no marked chunk
@@ -874,7 +1155,7 @@ pub const Cpu = extern struct {
         const key = page | 1;
         var free: ?*Mark = null;
         for (set) |*m| {
-            if (m.key & ~miss_bits == key) {
+            if (m.key & ~key_flags == key) {
                 const was = m.mask;
                 m.mask |= mask;
                 return was == 0;
@@ -888,6 +1169,9 @@ pub const Cpu = extern struct {
             self.unmarkPage(v.key & ~page_mask);
             break :blk v;
         };
+        // The way's page has no valid block of this CPU left (no marked
+        // chunk, or its generations were just retired).
+        if (x64_multi_cpu and m.key & mark_pub != 0) self.xsLetGo(m);
         m.key = key;
         m.mask = mask;
         return true;
@@ -934,15 +1218,15 @@ pub const Cpu = extern struct {
                 mk.mask &= ~bits;
                 self.unmarkPage(page);
                 hit = true;
+                if (x64_multi_cpu and mk.mask == 0 and mk.key & mark_pub != 0) self.xsLetGo(mk);
             } else if (mk.mask != 0) {
                 if (mk.key & miss_bits != miss_bits) mk.key += miss_one else self.staleMarks(mk, page);
             }
         }
-        if (x64_multi_cpu) {
-            const pn = page >> page_shift;
-            const idx: usize = @intCast((pn >> 6) & 4095);
-            const bit: u64 = @as(u64, 1) << @intCast(pn & 63);
-            if ((@atomicLoad(u64, &x64_code_pages[idx], .acquire) & bit) != 0) {
+        // Another CPU may trust x86 code of the page (no x86 code anywhere:
+        // one plain load).
+        if (x64_multi_cpu and xsLive()) {
+            if (xsMarked(page >> page_shift)) {
                 self.priv.smc |= 2;
                 _ = @atomicRmw(u64, &x64_code_epoch.v, .Add, 1, .seq_cst);
                 hit = true;
@@ -950,8 +1234,8 @@ pub const Cpu = extern struct {
             }
         }
         if (hit) self.priv.smc |= 1;
-        // A page in the shared x86 set stays flagged: other CPUs' decodes
-        // of it are not in this CPU's marks.
+        // A published page stays flagged: other CPUs' decodes of it are not
+        // in this CPU's marks.
         return (if (m) |mk| mk.mask != 0 else false) or shared;
     }
 
@@ -984,6 +1268,7 @@ pub const Cpu = extern struct {
             }
         }
         gx(self, Gx.mark_drops, 1);
+        if (x64_multi_cpu and m.key & mark_pub != 0) self.xsLetGo(m);
         m.* = .{ .key = 0, .mask = 0 };
         if (jc.enabled) jc.clearXfer(self);
     }
@@ -1010,6 +1295,7 @@ pub const Cpu = extern struct {
     }
 
     fn clearMarks(self: *Cpu) void {
+        if (x64_multi_cpu) self.xsLetGoAll();
         const ms: [*]volatile Mark = &self.priv.marks;
         for (0..nmarks) |i| {
             ms[i].key = 0;
@@ -1036,8 +1322,20 @@ pub const Cpu = extern struct {
         // their page: any other block is revalidated, and so marked again,
         // before it runs (`staleMarks` says why). Marking every tenured
         // block would bring back the marks of code that is gone (another
-        // process's, an unmapped JIT page's) at every reset.
-        self.clearMarks();
+        // process's, an unmapped JIT page's) at every reset. (An x86 block's
+        // pc is its key: `keyVa`.)
+        //
+        // Several CPUs: a page whose x86 blocks stay valid keeps its
+        // reference in the shared table (its mark keeps its key with
+        // `mark_pub` meanwhile), the others give theirs back. A valid x86
+        // block always has one, so with none held the rebuild is the plain one.
+        const xs_keep = x64_multi_cpu and self.priv.xs.pubs != 0;
+        if (xs_keep) {
+            for (&self.priv.marks) |*m| {
+                m.mask = 0;
+                m.key = if (m.key & mark_pub != 0) m.key & ~miss_bits else 0;
+            }
+        } else self.clearMarks();
         const bs: [*]volatile Block = &self.priv.blocks;
         for (0..nblocks) |i| {
             if (bs[i].pc == std.math.maxInt(u64) or bs[i].op == op_gone) continue;
@@ -1045,8 +1343,17 @@ pub const Cpu = extern struct {
                 if (jc.enabled) std.debug.assert(bs[i].jx.st < jc.compiled);
                 bs[i].op = op_gone;
                 bs[i].tgen = no_tgen;
-            } else if (bs[i].tgen != 0 and bs[i].tgen == self.execGen(bs[i].pc)) {
-                _ = self.markChunks(bs[i].host & ~page_mask, bs[i].mask);
+            } else if (bs[i].tgen != 0 and bs[i].tgen == self.execGen(keyVa(bs[i].pc))) {
+                const page = bs[i].host & ~page_mask;
+                _ = self.markChunks(page, bs[i].mask);
+                if (xs_keep and blockSetFor(false, bs[i].pc) != i & ~@as(usize, block_ways - 1)) self.xsHold(page);
+            }
+        }
+        if (xs_keep) {
+            for (&self.priv.marks) |*m| {
+                if (m.mask != 0) continue;
+                if (m.key & mark_pub != 0) self.xsLetGo(m);
+                m.key = 0;
             }
         }
         // Stores into the marked pages take the slow path (markCode does
@@ -1386,6 +1693,10 @@ pub fn cpuInit(cpu: *Cpu) void {
     cpu.priv.nursery = nops - ten_default;
     cpu.priv.ten_mask = ten_default - 1;
     cpu.priv.dlog.n = dlog_len + 1; // every entry may hold anything
+    if (x64_multi_cpu) {
+        cpu.priv.xs.tag = @atomicRmw(u32, &xs_next_tag, .Add, 1, .seq_cst);
+        cpu.priv.xs.synced = @atomicLoad(u64, &x64_mark_epoch.v, .seq_cst);
+    }
     cpu.flushAll();
     cpu.resetCache();
     if (jc.enabled) jc.init(cpu);
