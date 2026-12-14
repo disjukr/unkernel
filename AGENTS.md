@@ -8,7 +8,7 @@ linked into the kernel: the AArch64 front end (src/a64: a reference interpreter,
 decoded-op tier and a wasm JIT) on an ISA-neutral MMU, block cache and JIT
 core (src/emu). The same kernel also runs x86-64 ELF programs as their own
 tasks, on kwemu's x86 front end (src/x64; x64.md). Its contract with the
-kernel is `include/kw_emu.h` (ABI 8).
+kernel is `include/kw_emu.h` (ABI 9).
 The kernel bundle (`unkernel.wasm`) carries a small base initramfs that
 boots a distro image (Alpine or Debian, read-only erofs, attached as a disk)
 under an overlay root, or the base shell without one. README.md is the overview,

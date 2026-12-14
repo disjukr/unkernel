@@ -118,6 +118,7 @@ pub const EmitExt = struct {
     member: []const Op = &.{},
     scalar_end: usize = 0,
     alu: alu.Ext = .{},
+    alu_rg: alu.RgExt = .{},
     bits: bits.Ext = .{},
     mem: mem.Ext = .{},
     branch: branch.Ext = .{},
@@ -269,7 +270,7 @@ fn spill(e: *Emit, u: Use) void {
 /// Load every register local of the module again (after `generic`).
 fn reload(e: *Emit) void {
     const u = e.use.?.*;
-    prologue(e, u);
+    loadRegs(e, u, .{});
 }
 
 // ---- the core's hooks (jitcore.zig, `Jit`) ----------------------------------------
@@ -295,6 +296,38 @@ pub fn blockUse(o: []const Op) Use {
     var u: Use = .{};
     for (o) |x| u.add(usage(x));
     return u;
+}
+
+pub fn beginRegion(e: *Emit, cpu: *Cpu, rg: *const jc.Region, use: Use) void {
+    mem.beginRegion(e, cpu, rg, use);
+    alu.beginRegion(e, cpu, rg);
+}
+
+pub fn beginCheckedEntry(e: *Emit, m: usize) void {
+    e.x.stale = false;
+    vec.beginMember(e);
+    if (!e.v2 and m < jc.max_members and (e.x.alu_rg.single_dead & (@as(u16, 1) << @intCast(m))) != 0) {
+        alu.restoreState(e, e.x.alu_rg.saved[m]);
+    } else {
+        alu.exactNow(e);
+    }
+}
+
+pub fn syncToMember(e: *Emit, t: usize) void {
+    vec.sync(e);
+    if (e.x.stale) reload(e);
+    if (!e.v2 and t < jc.max_members and (e.x.alu_rg.single_dead & (@as(u16, 1) << @intCast(t))) != 0) {
+        e.x.alu_rg.saved[t] = alu.saveState(e);
+    } else {
+        alu.sync(e);
+    }
+    bits.sync(e);
+    mem.sync(e);
+    branch.sync(e);
+}
+
+pub fn loopPreheader(e: *Emit, b: *const Block, o: []const Op) void {
+    mem.loopPreheader(e, b, o);
 }
 
 pub fn beginMember(e: *Emit, o: []const Op) void {
@@ -382,8 +415,40 @@ fn store(e: *Emit, opc: u8, alignment: u8, slot: u8, l: u32) void {
     e.mem(opc, alignment, cm.off(slot));
 }
 
-pub fn prologue(e: *Emit, use: Use) void {
-    const live = use.read | use.write;
+const EntryKills = struct {
+    x: u32 = 0,
+    flags: bool = false,
+};
+
+/// Registers / NZCV unconditionally written by the non-exiting prefix of `o`
+/// before any read or possible exit, hand-back, or generic spill.
+fn memberKills(o: []const Op) EntryKills {
+    var read_x: u32 = 0;
+    var kill_x: u32 = 0;
+    var read_flags = false;
+    var kill_flags = false;
+    for (o) |op| {
+        const fam = family(op.h);
+        if (fam == .alu or fam == .bits) {
+            const u = usage(op);
+            read_x |= u.read;
+            kill_x |= u.write & ~read_x;
+            if (u.flags_read) read_flags = true;
+            if (u.flags_write and !read_flags) kill_flags = true;
+        } else if (fam == .branch and (op.h == .b_f or op.h == .bl_f)) {
+            const u = usage(op);
+            read_x |= u.read;
+            kill_x |= u.write & ~read_x;
+        } else {
+            if (fam == .branch and op.h == .bl) kill_x |= (@as(u32, 1) << 30) & ~read_x;
+            break;
+        }
+    }
+    return .{ .x = kill_x, .flags = kill_flags };
+}
+
+fn loadRegs(e: *Emit, use: Use, kill: EntryKills) void {
+    const live = (use.read | use.write) & ~kill.x;
     for (0..32) |s| {
         if (live & (@as(u32, 1) << @intCast(s)) != 0) load(e, W.i64_load, 3, @intCast(s), cm.local(@intCast(s)));
     }
@@ -393,7 +458,28 @@ pub fn prologue(e: *Emit, use: Use) void {
     }
     if (use.tpidr_read or use.tpidr_write) load(e, W.i64_load, 3, O.tpidr_slot, cm.local(O.tpidr_slot));
     // regs.nzcv is the low half of its slot (fpcr the high half).
-    if (use.flags_read or use.flags_write) load(e, W.i64_load32_u, 2, O.nzcv_slot, cm.l_nzcv);
+    if ((use.flags_read or use.flags_write) and !kill.flags) load(e, W.i64_load32_u, 2, O.nzcv_slot, cm.l_nzcv);
+}
+
+pub fn prologue(e: *Emit, use: Use) void {
+    var kill: EntryKills = .{};
+    if (!e.v2) {
+        if (e.rg) |rg| {
+            kill = .{ .x = std.math.maxInt(u32), .flags = true };
+            for (0..rg.n) |m| {
+                const all = ops(rg.cpu, rg.block(m));
+                var u: usize = 0;
+                while (u < all.len and supported(all[u])) u += 1;
+                const mk = memberKills(all[0..u]);
+                kill.x &= mk.x;
+                kill.flags = kill.flags and mk.flags;
+                if (kill.x == 0 and !kill.flags) break;
+            }
+        } else {
+            kill = memberKills(e.x.member);
+        }
+    }
+    loadRegs(e, use, kill);
 }
 
 pub fn epilogue(e: *Emit, use: Use) void {
@@ -688,7 +774,11 @@ fn genFp(r: std.Random, out: []u32, pc: u64) usize {
         9 => out[0] = 0x1e20_4800 | ftype | (vm << 16) | (r.uintLessThan(u32, 4) << 12) | (vn << 5) | vd, // fmax, fmin, fmaxnm, fminnm
         10 => out[0] = 0x1f00_0000 | ftype | (r.uintLessThan(u32, 2) << 21) | (vm << 16) | (r.uintLessThan(u32, 2) << 15) | (v.reg(r) << 10) | (vn << 5) | vd, // fmadd, fmsub, fnmadd, fnmsub
         11 => out[0] = 0x1e20_4000 | ftype | (r.uintLessThan(u32, 4) << 15) | (vn << 5) | vd, // fmov, fabs, fneg, fsqrt
-        12 => out[0] = if (r.boolean()) 0x1e62_4000 | (vn << 5) | vd else 0x1e22_c000 | (vn << 5) | vd, // fcvt sD, dN / dD, sN
+        12 => out[0] = switch (r.uintLessThan(u32, 3)) {
+            0 => 0x1e62_4000 | (vn << 5) | vd, // fcvt sD, dN
+            1 => 0x1e22_c000 | (vn << 5) | vd, // fcvt dD, sN
+            else => 0x1ee2_4000 | (r.uintLessThan(u32, 2) << 15) | (vn << 5) | vd, // fcvt sD, hN / dD, hN
+        },
         13 => out[0] = 0x1e20_1000 | ftype | (r.uintLessThan(u32, 256) << 13) | vd, // fmov (immediate)
         14 => { // fcsel after a compare
             out[0] = 0xeb00_001f | (kt.anyReg(r) << 16) | ((kt.anyReg(r) & 30) << 5);
@@ -851,7 +941,8 @@ fn genXzrLoad(r: std.Random, out: []u32, pc: u64) usize {
 /// Scalar FP forms off their fast paths (generic.zig `fpSlow`, through
 /// opexec.jitFp) over V0..V5 holding mostly NaN, infinite and tiny values
 /// (vec.specialFp, FMOV): FADD, FSUB, FMUL, FDIV, FNMUL, FMAX/FMIN(NM),
-/// FSQRT, FMADD/FMSUB/FNMADD/FNMSUB, FRINT*, FCVT (S to D, D to S), FCMP/
+/// FSQRT, FMADD/FMSUB/FNMADD/FNMSUB, FRINT*, FCVT (S to D, D to S; H to S
+/// and D from half edge values under AHP, FZ16, FZ, DN), FCMP/
 /// FCMPE (register and #0.0), FCCMP/FCCMPE; FPCR mostly 0 (else FZ, DN or a
 /// rounding mode), FPSR mostly IXC alone, read back with NZCV after half
 /// the ops and set to IXC again.
@@ -894,7 +985,21 @@ fn genFpSpecial(r: std.Random, out: []u32, pc: u64) usize {
         11 => out[0] = 0x1e21_c000 | ftype | (vn << 5) | vd, // fsqrt
         12 => out[0] = 0x1f00_0000 | ftype | (r.uintLessThan(u32, 2) << 21) | (vm << 16) | (r.uintLessThan(u32, 2) << 15) | (r.uintLessThan(u32, 6) << 10) | (vn << 5) | vd, // fmadd, fmsub, fnmadd, fnmsub
         13 => out[0] = 0x1e24_4000 | ftype | (([_]u32{ 0, 1, 2, 3, 4, 6, 7 })[r.uintLessThan(usize, 7)] << 15) | (vn << 5) | vd, // frint[npmzaxi]
-        14 => out[0] = if (r.boolean()) 0x1e62_4000 | (vn << 5) | vd else 0x1e22_c000 | (vn << 5) | vd, // fcvt sD, dN / dD, sN
+        14 => {
+            if (r.boolean()) {
+                out[0] = if (r.boolean()) 0x1e62_4000 | (vn << 5) | vd else 0x1e22_c000 | (vn << 5) | vd; // fcvt sD, dN / dD, sN
+            } else { // FPCR (AHP, FZ16, FZ, DN), a half edge value into Vn, fcvt sD/dD, hN, FPSR read
+                const fc = vec.pick(r, u32, &.{ 0, 1 << 10, 1 << 3, 1 << 8, 1 << 9, (1 << 10) | (1 << 9), (1 << 10) | (1 << 8) | (1 << 3) });
+                const h = vec.pick(r, u32, &.{ 0x0000, 0x0001, 0x03ff, 0x0400, 0x0401, 0x3c00, 0x3555, 0x7bff, 0x7c00, 0x7c01, 0x7dff, 0x7e00, 0x7fff, r.uintLessThan(u32, 0x8000) }) | (r.uintLessThan(u32, 2) << 15);
+                out[0] = 0xd2a0_0000 | (fc << 5) | x9; // movz x9, #fc, lsl 16
+                out[1] = 0xd51b_4400 | x9; // msr fpcr, x9
+                out[2] = 0x5280_0000 | (h << 5) | x9; // movz w9, #h
+                out[3] = 0x1e27_0000 | (x9 << 5) | vn; // fmov sN, w9
+                out[4] = 0x1ee2_4000 | (r.uintLessThan(u32, 2) << 15) | (vn << 5) | vd; // fcvt sD, hN / dD, hN
+                out[5] = 0xd53b_4420 | kt.dst(r); // mrs xD, fpsr
+                return 6;
+            }
+        },
         15, 16 => { // fcmp/fcmpe (register or #0.0), NZCV read
             const zero = r.boolean();
             out[0] = 0x1e20_2000 | ftype | ((if (zero) 0 else vm) << 16) | (vn << 5) | (r.uintLessThan(u32, 2) << 4) | (@as(u32, @intFromBool(zero)) << 3);

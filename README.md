@@ -914,14 +914,15 @@ pages and, when it stops, the clean file cache left out: the idle base
 shell in a 2 GiB guest saved to 46 MiB on 2026-11-30) plus a few host values. `snapshot()` alone lets
 the machine run on, `{ stop: true }` stops it, and `{ commit }` stops it only
 once the snapshot is stored, so a failed save never loses the machine.
-Disks are not copied: a restore needs the same disks, unwritten since, and
-the same devices and CPU count, or `createKernel()` rejects with the reason.
-Host mounts and detachable sessions
-survive a restore, and only a session on a pty can be detachable; other
-vsock sessions and TCP connections are reset. The encoded size grows with
-`memoryMiB` even for an idle guest (the base shell: 22 MiB at 512 MiB,
-76 MiB at 4 GiB, 2026-12-01), and `decodeSnapshot()` allocates the whole
-guest memory (on Node only the saved chunks take RAM, but each buffer
+By default disks are not copied: a restore needs the same disks, unwritten
+since, and the same devices and CPU count, or `createKernel()` rejects with
+the reason. With `snapshot({ forkDisks: true })`, the overlays of in-memory
+CowDisks are kept with the snapshot, so each restore can write independently
+over the same base images. Host mounts and detachable sessions survive a restore, and only a session on a pty can be
+detachable; other vsock sessions and TCP connections are reset. The encoded
+size grows with `memoryMiB` even for an idle guest (the base shell: 22 MiB at
+512 MiB, 76 MiB at 4 GiB, 2026-12-01), and `decodeSnapshot()` allocates the
+whole guest memory (on Node only the saved chunks take RAM, but each buffer
 counts in full in `process.memoryUsage().arrayBuffers`), so keep snapshots
 encoded and decode one just before its restore. The CLI's `--input
 '{save=FILE}'` and `--restore FILE` use it, and the page suspends a

@@ -96,7 +96,9 @@ Time, interrupts and the host:
   wasm32 ABI, so pointer arguments go through wasi_ptr() or static
   buffers below 4 GiB. The rest is module "unkernel".
 - WASM_IRQ_SYNC: the host asks for ksys_sync() (a browser tab may go
-  away), from a work item; requests coalesce.
+  away), from a work item that then flushes the device of every writable
+  filesystem; requests coalesce. The work item reports each sync's start
+  and end to the host (wasm_sync_begin, wasm_sync_end).
 - hvc_wasm takes the console window size from the host and resizes the
   tty (SIGWINCH) when it changes.
 - On SMP, CPU 0's console interrupt moves the input into a FIFO and
@@ -107,11 +109,13 @@ its Wasm stack, which the host engine keeps and nothing can save.
 kwparkd, on a write to /proc/kwpark or WASM_IRQ_SNAPSHOT, parks every
 task where its whole state is in guest memory: user tasks at the top of
 user_mode_loop() (TIF_NOTIFY_SIGNAL ends interruptible sleeps; the
-syscall restarts), kernel threads at their kw_park_point(), kwparkd
-last. On SMP, between the two phases, work under way finishes first:
-kwparkd waits up to HZ/2 for every workqueue worker to be idle, so that
-a worker in the middle of an item (a netns teardown's cleanup_net())
-is not left waiting for kernel threads that have parked.
+syscall restarts; a vfork child only once it has exec'd or exited,
+which its parent waits for where it cannot park), kernel threads at
+their kw_park_point(), kwparkd last. On SMP, between the two phases,
+work under way finishes first: kwparkd waits up to HZ/2 for every
+workqueue worker to be idle, so that a worker in the middle of an item
+(a netns teardown's cleanup_net()) is not left waiting for kernel
+threads that have parked.
 At the consistent point (every task parked, every other CPU
 checked in at idle) the host gets wasm_snapshot_point() and copies the
 memory, optionally after drop_caches(). Every task then resumes on a
@@ -191,7 +195,7 @@ Signed-off-by: Pooya Parsa <pooya@pi0.io>
  arch/wasm/include/asm/irq.h              |   62 ++
  arch/wasm/include/asm/irq_work.h         |   15 +
  arch/wasm/include/asm/irqflags.h         |   98 ++
- arch/wasm/include/asm/kw_emu.h           |  249 +++++
+ arch/wasm/include/asm/kw_emu.h           |  252 +++++
  arch/wasm/include/asm/kwcpu.h            |   23 +
  arch/wasm/include/asm/kwprof.h           |  106 ++
  arch/wasm/include/asm/linkage.h          |   15 +
@@ -255,11 +259,11 @@ Signed-off-by: Pooya Parsa <pooya@pi0.io>
  arch/wasm/kernel/setup.c                 |   70 ++
  arch/wasm/kernel/signal.c                |  324 ++++++
  arch/wasm/kernel/smp.c                   |  314 ++++++
- arch/wasm/kernel/sync.c                  |   35 +
+ arch/wasm/kernel/sync.c                  |   75 ++
  arch/wasm/kernel/sys.c                   |   27 +
  arch/wasm/kernel/syscall_table.c         |   24 +
  arch/wasm/kernel/time.c                  |  126 +++
- arch/wasm/kernel/traps.c                 |  246 +++++
+ arch/wasm/kernel/traps.c                 |  248 +++++
  arch/wasm/kernel/vmlinux.lds.S           |  110 ++
  arch/wasm/kernel/wait.c                  |  268 +++++
  arch/wasm/kernel/wasi.c                  |  382 +++++++
@@ -273,9 +277,9 @@ Signed-off-by: Pooya Parsa <pooya@pi0.io>
  arch/wasm/mm/tlb.c                       |  397 +++++++
  drivers/tty/hvc/Kconfig                  |   18 +
  drivers/tty/hvc/Makefile                 |    1 +
- drivers/tty/hvc/hvc_wasm.c               |  174 +++
+ drivers/tty/hvc/hvc_wasm.c               |  183 ++++
  scripts/Makefile.clang                   |    1 +
- 106 files changed, 10838 insertions(+)
+ 106 files changed, 10892 insertions(+)
  create mode 100644 arch/wasm/Kbuild
  create mode 100644 arch/wasm/Kconfig
  create mode 100644 arch/wasm/Kconfig.debug
@@ -1486,7 +1490,7 @@ diff --git a/arch/wasm/include/asm/kw_emu.h b/arch/wasm/include/asm/kw_emu.h
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/include/asm/kw_emu.h
-@@ -0,0 +1,249 @@
+@@ -0,0 +1,252 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later */
 +/*
 + * Contract between the wasm Linux kernel (arch side) and the guest CPU
@@ -1570,7 +1574,7 @@ new file mode 100644
 +extern "C" {
 +#endif
 +
-+#define KW_ABI_VERSION 6
++#define KW_ABI_VERSION 7
 +
 +/*
 + * A64 register state of one task. Fixed layout (offsets in bytes): x[0..30]
@@ -1662,7 +1666,10 @@ new file mode 100644
 + * taken branch out of a block (a branch the decoder followed
 + * inside a page is not a check point). Every event leaves regs (incl. pc)
 + * exactly at an instruction boundary. Data accesses may be unaligned
-+ * (SCTLR_EL1.A = 0); SP alignment is not checked.
++ * (SCTLR_EL1.A = 0); SP alignment is not checked. Entry is an exception
++ * return: like BR, BLR and RET it reads the top byte of regs->pc as zero
++ * when bit 55 is clear (TCR_EL1.TBI0 = 1, TBI1 = 0), so regs->pc is never
++ * tagged while guest code runs. Data addresses keep their top byte.
 + */
 +uint32_t kw_run(struct kw_cpu *cpu, struct kw_regs *regs);
 +
@@ -9311,27 +9318,67 @@ diff --git a/arch/wasm/kernel/sync.c b/arch/wasm/kernel/sync.c
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/kernel/sync.c
-@@ -0,0 +1,35 @@
+@@ -0,0 +1,75 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +/*
 + * Host-requested sync. The host sets WASM_IRQ_SYNC in wasm_host_irqs when it
-+ * may lose the session soon (a browser tab being hidden or closed), and then
-+ * waits for the device flush that follows. The handler runs in interrupt
-+ * context, so it only queues the work, which does what sync(2) does: write
-+ * back every filesystem, commit the journals and flush the devices.
-+ * Requests that arrive before the work runs coalesce into one sync; one that
-+ * arrives while it runs queues it once more.
++ * may lose the session soon (a browser tab being hidden or closed). The
++ * handler runs in interrupt context, so it only queues the work, which does
++ * what sync(2) does (write back every filesystem, commit the journals) and
++ * then flushes the device of every writable one, since ksys_sync() flushes
++ * only what a filesystem's ->sync_fs() does. The work tells the host when
++ * each sync begins and ends (on CPU 0, whose host serves the disks), and the
++ * host waits for the end of one that began after its request: a device flush
++ * does not say the sync has written back, since the guest also flushes for
++ * other reasons. Requests that arrive before the work runs coalesce into one
++ * sync; one that arrives while it runs queues it once more.
 + */
 +
++#include <linux/blkdev.h>
++#include <linux/fs.h>
 +#include <linux/init.h>
 +#include <linux/interrupt.h>
 +#include <linux/syscalls.h>
 +#include <linux/workqueue.h>
 +#include <asm/irq.h>
++#include <asm/wasm.h>
++
++void wasm_sync_begin(void) __unkernel_import(wasm_sync_begin);
++void wasm_sync_end(void) __unkernel_import(wasm_sync_end);
++
++static long wasm_sync_began(void *unused)
++{
++	wasm_sync_begin();
++	return 0;
++}
++
++static long wasm_sync_ended(void *unused)
++{
++	wasm_sync_end();
++	return 0;
++}
++
++static void wasm_sync_tell_host(long (*fn)(void *))
++{
++#ifdef CONFIG_SMP
++	kw_host_call(fn, NULL);
++#else
++	fn(NULL);
++#endif
++}
++
++static void wasm_sync_flush_sb(struct super_block *sb, void *unused)
++{
++	if (sb->s_bdev && !sb_rdonly(sb))
++		blkdev_issue_flush(sb->s_bdev);
++}
 +
 +static void wasm_sync_work_fn(struct work_struct *work)
 +{
++	wasm_sync_tell_host(wasm_sync_began);
 +	ksys_sync();
++	iterate_supers(wasm_sync_flush_sb, NULL);
++	wasm_sync_tell_host(wasm_sync_ended);
 +}
 +
 +static DECLARE_WORK(wasm_sync_work, wasm_sync_work_fn);
@@ -9543,7 +9590,7 @@ diff --git a/arch/wasm/kernel/traps.c b/arch/wasm/kernel/traps.c
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/kernel/traps.c
-@@ -0,0 +1,246 @@
+@@ -0,0 +1,248 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +/*
 + * User mode: the "return to user" path of every user task is a loop around
@@ -9689,9 +9736,11 @@ new file mode 100644
 +
 +		/*
 +		 * The exit work is done: the task's whole state is in *regs, and
-+		 * it can park here (park.c) to resume on a fresh stack.
++		 * it can park here (park.c) to resume on a fresh stack. A vfork
++		 * child parks only once it has exec'd or exited: its parent waits
++		 * for that in wait_for_vfork_done(), where it cannot park.
 +		 */
-+		if (kw_park_users_pending())
++		if (kw_park_users_pending() && !READ_ONCE(current->vfork_done))
 +			kw_park_user();
 +
 +		/*
@@ -11575,7 +11624,7 @@ diff --git a/drivers/tty/hvc/hvc_wasm.c b/drivers/tty/hvc/hvc_wasm.c
 new file mode 100644
 --- /dev/null
 +++ b/drivers/tty/hvc/hvc_wasm.c
-@@ -0,0 +1,174 @@
+@@ -0,0 +1,183 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +
 +#include <linux/interrupt.h>
@@ -11586,6 +11635,8 @@ new file mode 100644
 +#include "hvc_console.h"
 +
 +static struct hvc_struct *hvc_wasm_hp;
++/* WASM_IRQ_CONSOLE is ours: input needs no polling (notifier_add). */
++static bool hvc_wasm_irq;
 +/* Last host window size (rows << 16 | cols) given to the tty; hp->lock. */
 +static u32 hvc_wasm_size;
 +
@@ -11682,8 +11733,12 @@ new file mode 100644
 +
 +/*
 + * First open of the tty (from hvc_open(), may sleep). A new tty starts at
-+ * 0x0, so set the host size before the opener can ask for it. Returning 0
-+ * leaves hp->irq_requested clear: khvcd keeps polling.
++ * 0x0, so set the host size before the opener can ask for it. With the
++ * console interrupt (the host raises it for every input and resize, and
++ * hvc_open() kicks khvcd once after this for input that came before),
++ * hp->irq_requested stops khvcd's input polling: an idle console then
++ * wakes no CPU (khvcd polled every 10 to 30 ms after output, longer when
++ * quiet). Without it khvcd keeps polling.
 + */
 +static int hvc_wasm_notifier_add(struct hvc_struct *hp, int data)
 +{
@@ -11696,6 +11751,7 @@ new file mode 100644
 +	hvc_wasm_size = size;
 +	if (size)
 +		hp->ws = ws;
++	hp->irq_requested = hvc_wasm_irq;
 +	spin_unlock_irqrestore(&hp->lock, flags);
 +
 +	tty = tty_port_tty_get(&hp->port);
@@ -11738,6 +11794,8 @@ new file mode 100644
 +	if (request_irq(WASM_IRQ_CONSOLE, hvc_wasm_input_irq, 0, "hvc_wasm",
 +			NULL))
 +		pr_warn("hvc_wasm: no input interrupt, polling\n");
++	else
++		hvc_wasm_irq = true;
 +#endif
 +	return 0;
 +}

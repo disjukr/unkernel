@@ -10,7 +10,7 @@ const xrun = @import("../x64/run.zig");
 const XRegs = @import("../x64/state.zig").Regs;
 
 fn x86Block(cpu: *kwemu.Cpu, index: usize) bool {
-    return kwemu.blockSetFor(true, cpu.priv.blocks[index].pc) == (index & ~@as(usize, 1));
+    return kwemu.blockSetFor(true, cpu.priv.blocks[index].pc) == (index & ~@as(usize, kwemu.block_ways - 1));
 }
 
 fn expectRegionIsas(cpu: *kwemu.Cpu) !void {
@@ -125,8 +125,8 @@ test "a64 jit: a foreign block replacing a region guest is excluded on rebuild" 
     try t.expect(source != null);
     const owner_pc = cpu.priv.blocks[cpu.priv.jit.owner[source.?] - 1].pc;
     const resume_pc = (owner_pc & ~@as(u64, 4095)) + 0x40;
-    const set = @as(usize, guest) & ~@as(usize, 1);
-    var pcs: [3]u64 = undefined;
+    const set = @as(usize, guest) & ~@as(usize, kwemu.block_ways - 1);
+    var pcs: [kwemu.block_ways + 1]u64 = undefined;
     var n: usize = 0;
     var pc: u64 = 0x30000;
     while (n < pcs.len and pc < 0x300000) : (pc += 4) {
@@ -140,7 +140,7 @@ test "a64 jit: a foreign block replacing a region guest is excluded on rebuild" 
         m.code(at & ~@as(u64, 4095), &.{0xd503201f});
         @memcpy(m.at(at)[0..5], &[_]u8{ 0x66, 0x0f, 0xef, 0xc0, 0xcc });
     };
-    // Keep both ways hot, so the normal cache replacement policy really
+    // Keep every way hot, so the normal cache replacement policy really
     // reuses the guest's entry rather than repeatedly evicting a cold way.
     for (pcs) |at| {
         var xr: [2]XRegs = .{ .{}, .{} };

@@ -85,7 +85,7 @@ Co-developed-by: JeremySu0818 <xinghong.su0818@gmail.com>
  arch/wasm/kernel/syscalls/Makefile           |  40 ++
  arch/wasm/kernel/syscalls/syscall_32.tbl     | 480 +++++++++++++
  arch/wasm/kernel/syscalls/syscall_x86_64.tbl | 396 +++++++++++
- arch/wasm/kernel/traps.c                     | 322 ++++++++-
+ arch/wasm/kernel/traps.c                     | 323 ++++++++-
  arch/wasm/kernel/x86_cpu.c                   | 169 +++++
  arch/wasm/kernel/x86_fpu.c                   | 112 +++
  arch/wasm/kernel/x86_ptrace.c                | 569 +++++++++++++++
@@ -95,7 +95,7 @@ Co-developed-by: JeremySu0818 <xinghong.su0818@gmail.com>
  arch/wasm/mm/fault.c                         |  14 +
  arch/wasm/mm/sigpage.c                       | 276 +++++++-
  arch/wasm/mm/tlb.c                           |   6 +
- 42 files changed, 4998 insertions(+), 24 deletions(-)
+ 42 files changed, 4999 insertions(+), 24 deletions(-)
  create mode 100644 arch/wasm/include/asm/compat.h
  create mode 100644 arch/wasm/include/asm/ldt.h
  create mode 100644 arch/wasm/include/asm/user32.h
@@ -459,8 +459,8 @@ diff --git a/arch/wasm/include/asm/kw_emu.h b/arch/wasm/include/asm/kw_emu.h
  extern "C" {
  #endif
  
--#define KW_ABI_VERSION 6
-+#define KW_ABI_VERSION 8
+-#define KW_ABI_VERSION 7
++#define KW_ABI_VERSION 9
  
  /*
   * A64 register state of one task. Fixed layout (offsets in bytes): x[0..30]
@@ -476,7 +476,7 @@ diff --git a/arch/wasm/include/asm/kw_emu.h b/arch/wasm/include/asm/kw_emu.h
  };
  
  enum kw_access {
-@@ -231,6 +242,114 @@ uint64_t kw_set_isa(struct kw_cpu *cpu, uint64_t isa);
+@@ -234,6 +245,114 @@ uint64_t kw_set_isa(struct kw_cpu *cpu, uint64_t isa);
   */
  void kw_host_reset(struct kw_cpu *cpu);
  
@@ -2901,7 +2901,7 @@ diff --git a/arch/wasm/kernel/traps.c b/arch/wasm/kernel/traps.c
  {
  	struct kw_cpu *cpu = wasm_kw_cpu;
  	unsigned int ev;
-@@ -220,6 +223,9 @@ void __noreturn user_mode_loop(struct pt_regs *regs)
+@@ -222,6 +225,9 @@ void __noreturn user_mode_loop(struct pt_regs *regs)
  		switch (ev) {
  		case KW_EV_SYSCALL:
  			do_syscall(regs);
@@ -2911,7 +2911,7 @@ diff --git a/arch/wasm/kernel/traps.c b/arch/wasm/kernel/traps.c
  			break;
  		case KW_EV_FAULT:
  			do_user_fault(regs, cpu->ev.addr, cpu->ev.access);
-@@ -244,3 +250,317 @@ void __noreturn user_mode_loop(struct pt_regs *regs)
+@@ -246,3 +252,318 @@ void __noreturn user_mode_loop(struct pt_regs *regs)
  		}
  	}
  }
@@ -3105,7 +3105,8 @@ diff --git a/arch/wasm/kernel/traps.c b/arch/wasm/kernel/traps.c
 +
 +		regs->cause = PT_CAUSE_NONE;
 +
-+		if (unlikely(READ_ONCE(kw_park_users)))
++		/* As in a64_user_mode_loop(): a vfork child parks only later. */
++		if (kw_park_users_pending() && !READ_ONCE(current->vfork_done))
 +			kw_park_user();
 +
 +		step = unlikely(test_thread_flag(TIF_SINGLESTEP) ||

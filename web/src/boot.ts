@@ -43,6 +43,8 @@ import { attachPreview, closePreview, openPreview, previewState, previewSupporte
 import { isRunning, isStopped, ui$ } from "./store.ts";
 import { desktop } from "./wm.ts";
 import { currentTerminal } from "./termtabs.ts";
+import { openFind } from "./termfind.ts";
+import { writeHistory } from "./termreplay.ts";
 import { ScreenTail, clearSession, loadSession, saveSession, sessionCpus, sessionInfo, sessionMismatch, type SessionDevices, type SessionMeta } from "./session.ts";
 import { APPLE, CHORD, keyFor, PREFIX } from "./keys.ts";
 import { dropLegacyScope } from "./sw.ts";
@@ -605,9 +607,11 @@ export function start(): void {
 	};
 
 	// --- terminal -------------------------------------------------------------
-	// wterm renders the rows as DOM text in #term, which is also the scroll
-	// container, so scrolling (touch momentum, the scrollbar) is the browser's
-	// own. It sizes the grid to the element (autoResize, also when the font
+	// wterm renders #term, which is also the scroll container, so scrolling
+	// (touch momentum, the scrollbar) is the browser's own. Live output is
+	// painted on a WebGL2 canvas (TERM_OPTIONS); the DOM text stays for
+	// selection, search and screen readers, and catches up when output goes
+	// quiet. It sizes the grid to the element (autoResize, also when the font
 	// size changes) and onResize passes the size on to the guest tty.
 	const termEl = document.getElementById("term")!;
 	// wterm takes the row height from --term-row-height (it does not follow the font):
@@ -690,6 +694,12 @@ export function start(): void {
 		send: (d) => terminals.sendCurrent(d),
 		appCursor: () => !!terminals.currentTerm().bridge?.cursorKeysApp(),
 		setFontSize: (px) => { setTermFont(termEl, px); terminals.setFont(px); },
+		find: () => {
+			const n = currentTerminal(), term = terminals.currentTerm();
+			if (!term) { ui.toast("The terminal is still opening"); return; }
+			terminals.select(n);
+			openFind(n, term);
+		},
 		notice: (m) => write(`\r\n\x1b[1;31m${m.replace(/\n/g, "\r\n")}\x1b[0m\r\n`), // the console's
 	};
 	KW.screenText = () => termText(term);
@@ -797,7 +807,7 @@ export function start(): void {
 				// Else (the boot lines showed after all: a plain load whose session took long to read) a line too.
 				if (quietResume) { quietResume = false; held = ""; }
 				else write(okLine(resumed.note) + "\r\n\r\n" + summary() + "\r\n");
-				if (resumed.screen?.length) write(resumed.screen); // the console as it was (the guest does not redraw it)
+				if (resumed.screen?.length) writeHistory(term, resumed.screen); // the guest does not redraw the console
 				write(replay);
 			} else {
 				unquiet(); // not the resume asked for (a fresh boot): its lines after all

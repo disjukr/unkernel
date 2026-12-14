@@ -4461,30 +4461,50 @@ static int cg_set(const char *dir, const char *name, const char *val)
 }
 
 /*
+ * A vfork child that counts in n[0] between syscalls until killed, its pid
+ * in n[1], while its parent waits in wait_for_vfork_done().
+ */
+static void freeze_vfork(volatile unsigned long *n)
+{
+	prctl(PR_SET_NAME, "kwfrz-vfork");
+	if (vfork() == 0) {
+		n[1] = getpid();
+		for (;;) {
+			getppid();
+			n[0]++;
+		}
+	}
+	_exit(0);
+}
+
+/*
  * The cgroup v2 freezer across park cycles (park.c, kernel/signal.c): a
  * frozen task leaves its trap to park and must trap again however the
  * cycle ends. Two frozen children count in a busy loop; their counts must
  * stay still across a cycle that completes and across one that fails
  * because a stopped child cannot park (-EBUSY after 2 s), and the cgroup
- * stays frozen.
+ * stays frozen. A vfork child frozen in a second cgroup counts too: it must
+ * stay in its trap, since it cannot park before its exec or exit (park.c),
+ * and its count must stay still across the cycle that fails.
  */
 static void park_freeze_check(void)
 {
 	const char *root = "/tmp/kwtest-cg", *dir = "/tmp/kwtest-cg/frozen";
+	const char *vdir = "/tmp/kwtest-cg/vfork";
 	struct park_info done = { 0 }, failed = { 0 };
 	volatile unsigned long *n;
-	unsigned long n0 = 0, n1[2] = { 0 }, n2[2] = { 0 };
+	unsigned long n0 = 0, n1[3] = { 0 }, n2[3] = { 0 };
 	int ok = 0, stopped = 0, frozen = 0, status, i;
-	pid_t pid[3] = { -1, -1, -1 };
+	pid_t pid[4] = { -1, -1, -1, -1 };
 	char buf[16];
 
 	mkdir(root, 0755);
-	if (mount("none", root, "cgroup2", 0, NULL) || mkdir(dir, 0755)) {
+	if (mount("none", root, "cgroup2", 0, NULL) || mkdir(dir, 0755) || mkdir(vdir, 0755)) {
 		CHECK(0, "park: frozen cgroup: no cgroup2 (%s)", strerror(errno));
 		return;
 	}
 	n = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
-	n[0] = n[1] = 0;
+	n[0] = n[1] = n[2] = n[3] = n[4] = 0;
 	pid[0] = fork();
 	if (pid[0] == 0)
 		freeze_counter("kwfrz-done", &n[0]);
@@ -4512,33 +4532,135 @@ static void park_freeze_check(void)
 	snprintf(buf, sizeof(buf), "%d", pid[1]);
 	if (cg_set(dir, "cgroup.procs", buf) || freeze_wait(dir))
 		goto out;
+	/* The vfork pair: its parent moves to the cgroup (n[4]) before it vforks. */
+	pid[3] = fork();
+	if (pid[3] == 0) {
+		while (!n[4])
+			usleep(1000);
+		freeze_vfork(&n[2]);
+	}
+	snprintf(buf, sizeof(buf), "%d", pid[3]);
+	if (cg_set(vdir, "cgroup.procs", buf))
+		goto out;
+	n[4] = 1;
+	for (i = 0; i < 5000 && !n[2]; i++)
+		usleep(1000);
+	if (!n[2] || cg_set(vdir, "cgroup.freeze", "1") || freeze_wait(vdir))
+		goto out;
 	ok = 1;
 	n1[1] = n[1];
+	n1[2] = n[2];
 	park_cycle(&failed);
 	/* A frozen task that left its trap and missed the park would run meanwhile. */
 	sleep(1);
 	n2[0] = n[0];
 	n2[1] = n[1];
-	frozen = file_has("/tmp/kwtest-cg/frozen/cgroup.events", "frozen 1");
+	n2[2] = n[2];
+	frozen = file_has("/tmp/kwtest-cg/frozen/cgroup.events", "frozen 1") &&
+		 file_has("/tmp/kwtest-cg/vfork/cgroup.events", "frozen 1");
 out:
-	for (i = 0; i < 3; i++) {
+	/* The vfork child goes to init once its parent dies: reaped here when kwtest is init. */
+	if (n[3])
+		kill(n[3], SIGKILL);
+	for (i = 0; i < 4; i++) {
 		if (pid[i] > 0) {
 			kill(pid[i], SIGKILL);
 			waitpid(pid[i], &status, 0);
 		}
 	}
+	if (n[3])
+		waitpid(n[3], &status, 0);
+	rmdir(vdir);
 	rmdir(dir);
 	umount(root);
 	if (!ok)
 		CHECK(0, "park: frozen cgroup: could not freeze the children");
 	else
 		CHECK(!done.result && failed.result == -EBUSY && stopped && frozen && n1[0] == n0 &&
-		      n2[0] == n1[0] && n2[1] == n1[1],
+		      n2[0] == n1[0] && n2[1] == n1[1] && n2[2] == n1[2],
 		      "park: frozen cgroup: a cycle that completes (result %d) and one that fails (result %d, "
-		      "blocker %s): frozen counts moved by %lu, %lu and %lu (want 0), cgroup %s",
+		      "blocker %s): frozen counts moved by %lu, %lu and %lu, the vfork child's by %lu "
+		      "(want 0), cgroups %s",
 		      done.result, failed.result, failed.blocker, n1[0] - n0, n2[0] - n1[0], n2[1] - n1[1],
-		      frozen ? "frozen" : "NOT frozen");
+		      n2[2] - n1[2], frozen ? "frozen" : "NOT frozen");
 	munmap((void *)n, 4096);
+}
+
+/*
+ * A vfork child as a PATH search runs it: an execve that fails, then a
+ * 1 ms sleep, over and over, counting rounds in shared[0]. Once it sees
+ * shared[1] (a park cycle is about to be requested) it goes on for 200 ms
+ * more and exits. Only its own frame, below its parent's, is written.
+ */
+static __attribute__((noreturn)) void park_vfork_child(volatile int *shared)
+{
+	static const struct timespec ms = { 0, 1000000 };
+	char *const argv[] = { "kwtest-vfork", NULL };
+	double end = mono() + 5;
+
+	for (;;) {
+		execve("/nonexistent/kwtest-vfork", argv, argv + 1);
+		nanosleep(&ms, NULL);
+		shared[0]++;
+		if (shared[1] == 1) {
+			shared[1] = 2;
+			end = mono() + 0.2;
+		}
+		if (mono() > end)
+			_exit(0);
+	}
+}
+
+/*
+ * A vfork child parks only once it has exec'd or exited (park.c): until
+ * then its parent sleeps in wait_for_vfork_done(), where it cannot park,
+ * so a child parked meanwhile kept it there until the cycle failed with
+ * -EBUSY after 2 s. A cycle requested while the child runs must complete.
+ */
+static void park_vfork_check(void)
+{
+	struct park_info p = { 0 };
+	volatile int *shared;
+	int status = -1, started, cycled, n0, n1, i;
+	double t0, ms;
+	pid_t pid;
+
+	shared = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+	shared[0] = shared[1] = 0;
+	pid = fork();
+	if (pid == 0) {
+		pid_t child;
+		int st = -1;
+
+		prctl(PR_SET_NAME, "kwvfork");
+		child = vfork();
+		if (child == 0)
+			park_vfork_child(shared);
+		if (child > 0 && waitpid(child, &st, 0) == child && WIFEXITED(st) && !WEXITSTATUS(st))
+			_exit(0);
+		_exit(1);
+	}
+	for (i = 0; i < 5000 && !shared[0]; i++)
+		usleep(1000);
+	started = shared[0] > 0;
+	n0 = shared[0];
+	shared[1] = 1;
+	t0 = mono();
+	cycled = started && !park_cycle(&p);
+	ms = (mono() - t0) * 1000;
+	n1 = shared[0];
+	waitpid(pid, &status, 0);
+	if (!started)
+		CHECK(0, "park: vfork: the vfork child did not start");
+	else if (!cycled)
+		CHECK(0, "park: vfork: the cycle did not finish (/proc/kwpark)");
+	else
+		CHECK(!p.result && WIFEXITED(status) && !WEXITSTATUS(status),
+		      "park: vfork: a cycle requested while a vfork child runs: result %d (blocker %s) after "
+		      "%.0f ms, %d rounds of the child during it, child and parent %s",
+		      p.result, p.blocker, ms, n1 - n0,
+		      WIFEXITED(status) && !WEXITSTATUS(status) ? "exited 0" : "FAILED");
+	munmap((void *)shared, 4096);
 }
 
 /*
@@ -6424,6 +6546,7 @@ int main(int argc, char **argv)
 	fb_checks();
 	park_checks();
 	park_freeze_check();
+	park_vfork_check();
 	smp_checks();
 	cpuset_fork_checks();
 	lse_smp_checks();

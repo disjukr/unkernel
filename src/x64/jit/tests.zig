@@ -4317,8 +4317,10 @@ test "x64 jit: every forward member retains checked-entry guards and exact state
         const members = ms[0].cpu.priv.jit.members[jc.slotIndex(source)];
         for (members) |member| try t.expect(member != 0);
         try t.expectEqual(@as(u64, 2), source.ninsn);
-        for (1..jc.max_members) |i| {
-            const target = &ms[0].cpu.priv.blocks[members[i] - 1];
+        // Members are in the region's emission order, not the page's.
+        for (members) |member| {
+            const target = &ms[0].cpu.priv.blocks[member - 1];
+            if (target == source) continue;
             try t.expectEqual(@as(u64, 3), target.ninsn);
             for (0..5) |guard| {
                 for (&ms) |*m| {
@@ -4900,6 +4902,11 @@ test "x64 jit: module chains charge the destination and preserve mode and flags"
         try t.expect(emit_mod.C.ready(ms[0].cpu, target) == .compiled);
         try t.expect(jc.slotIndex(source) != jc.slotIndex(target));
         for (0..4) |guard| {
+            // A chained entry goes through the transfer cache, which only
+            // `enter` fills: enter the target once (no extra budget).
+            moveTestRegs(&ms[0].regs);
+            ms[0].regs.gpr[state.RBP] = 0x10000;
+            _ = jc.enter(ms[0].cpu, target, &ms[0].regs.gpr, 0);
             for (&ms) |*m| {
                 moveTestRegs(&m.regs);
                 m.regs.rip = 0x10000;
@@ -4908,14 +4915,13 @@ test "x64 jit: module chains charge the destination and preserve mode and flags"
                 m.regs.gpr[state.RBX] = 0xffff_ffff;
                 m.cpu.icount = 0;
             }
-            const old_gen = target.tgen;
-            if (guard == 2) target.tgen = std.math.maxInt(u64);
+            // An invalidation (a flush, a store into code) clears the cache.
+            if (guard == 2) jc.clearXfer(ms[0].cpu);
             var irq: u32 = @intFromBool(guard == 1);
             ms[0].cpu.irq_pending = &irq;
             const extra: u64 = if (guard == 3) 1 else 2;
             const ret = jc.enter(ms[0].cpu, source, &ms[0].regs.gpr, extra);
             ms[0].cpu.irq_pending = null;
-            target.tgen = old_gen;
             const chained = ms[0].cpu.priv.jit.chain and guard == 0;
             const retired: u64 = if (chained) 4 else 2;
             try t.expectEqual(@as(u32, kw.KW_EV_BUDGET), ms[1].runRef(retired));

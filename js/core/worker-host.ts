@@ -1046,8 +1046,8 @@ export class WorkerKernel implements KernelHandle {
 
 	/**
 	 * See KernelInstance.sync(): a round trip to the worker, which raises
-	 * the sync IRQ and waits for every persistent disk to complete a flush
-	 * issued after it (true), or `timeout` ms (false). A request still
+	 * the sync IRQ and waits for the guest's sync and its disk flushes
+	 * (true), or `timeout` ms (false). A request still
 	 * open when the kernel exits or the worker dies resolves false if a
 	 * persistent disk was attached (nothing confirmed it), else true. After
 	 * the exit it resolves true at once: the worker reported the exit only
@@ -1097,7 +1097,8 @@ export class WorkerKernel implements KernelHandle {
 		return new Promise((resolve, reject) => {
 			this.#snapshots.set(id, { resolve, reject, commit, hold, own });
 			const drop = opts.dropCaches === undefined ? {} : { dropCaches: opts.dropCaches };
-			this.#endpoint.post(commit ? { t: "snapshot", id, commit: true, commitTimeoutMs: opts.commitTimeoutMs, ...(hold ? { hold: true } : {}), ...drop } : { t: "snapshot", id, stop: opts.stop, ...drop });
+			const fork = opts.forkDisks ? { forkDisks: true } : {};
+			this.#endpoint.post(commit ? { t: "snapshot", id, commit: true, commitTimeoutMs: opts.commitTimeoutMs, ...(hold ? { hold: true } : {}), ...drop, ...fork } : { t: "snapshot", id, stop: opts.stop, ...drop, ...fork });
 		});
 	}
 

@@ -577,7 +577,7 @@ console.log(stdout.trim());
 
 	test("more disks than the kernel takes closes the disks built from specs, a store-backed one through its store", async () => {
 		const [{ createKernelOn }, { nodePlatform }, { nodeDevices }, { extendDevices }] = await Promise.all([
-			import("../js/core/instance.ts"), import("../js/node/platform.ts"), import("../js/node/devices.ts"), import("../js/core/devices.ts")]);
+			import("../js/core/create-kernel.ts"), import("../js/node/platform.ts"), import("../js/node/devices.ts"), import("../js/core/devices.ts")]);
 		const closed: string[] = [];
 		const disk = (name: string, own: "close" | "store") => ({ size: 1 << 16, readOnly: true, read: () => {},
 			...(own === "close" ? { close: () => { closed.push(name); } } : { store: { close: async () => { closed.push(name); } } }) }) as unknown as import("../js/node.ts").BlockDevice;
@@ -1142,7 +1142,8 @@ console.log(stdout.trim());
 			vm.write("echo 360000 > /proc/sys/vm/dirty_expire_centisecs; echo 360000 > /proc/sys/vm/dirty_writeback_centisecs; " +
 				"mount -o remount,commit=600 /data && echo kept-$((6*7)) > /data/kept.txt && echo written\n");
 			await waitFor(/^written/m, at);
-			assert.equal(await vm.sync({ timeout: 10000 }), true, "the kernel confirms the sync with a flush");
+			assert.equal(await vm.sync({ timeout: 10000 }), true, "the kernel confirms the sync");
+			if (vm instanceof sdk.KernelInstance) assert.ok(vm.kernel.syncs.flushedSeq > 0, "the kernel reported the end of its sync (wasm_sync_end)");
 			if (vm instanceof sdk.WorkerKernel) {
 				const d = vm.disks[0]!;
 				assert.deepEqual({ index: d.index, kind: d.kind, persistent: d.persistent, readOnly: d.readOnly, size: d.size }, { index: 0, kind: "file", persistent: true, readOnly: false, size: 4 * 2 ** 30 });
@@ -3155,13 +3156,13 @@ console.log(stdout.trim());
 			if (i > 200) assert.fail("the guest's first write did not arrive");
 			await new Promise((r) => setTimeout(r, 25));
 		}
-		// Plain snapshot(): no commit, the mounts are mounted. A busy point (a request in flight) rejects: try again.
+		// Plain snapshot(): no commit, the mounts are mounted. A busy point (a request or vsock packets in flight) rejects: try again.
 		let snap: Awaited<ReturnType<typeof vm.snapshot>> | undefined;
 		for (let i = 0; !snap; i++) {
 			try {
 				snap = sdk.decodeSnapshot(sdk.encodeSnapshot(await vm.snapshot({ stop: true })));
 			} catch (e) {
-				if (i >= 20 || !/host file system/.test((e as Error).message)) throw e;
+				if (i >= 20 || !/host file system|in flight/.test((e as Error).message)) throw e;
 			}
 		}
 		assert.equal((await vm.exited).kind, "stopped");
@@ -3251,13 +3252,13 @@ console.log(stdout.trim());
 			if (i > 100) assert.fail("the held-back read did not finish");
 			await new Promise((r) => setTimeout(r, 50));
 		}
-		// Not stopped: the machine runs on after the snapshot, on the same mount.
+		// Not stopped: the machine runs on after the snapshot, on the same mount. The exec()s above may leave vsock packets in flight: try again.
 		let snap: Awaited<ReturnType<typeof vm.snapshot>> | undefined;
 		for (let i = 0; !snap; i++) {
 			try {
 				snap = sdk.decodeSnapshot(sdk.encodeSnapshot(await vm.snapshot()));
 			} catch (e) {
-				if (i >= 20 || !/host file system/.test((e as Error).message)) throw e;
+				if (i >= 20 || !/host file system|in flight/.test((e as Error).message)) throw e;
 			}
 		}
 		assert.equal(await Promise.race([vm.exited.then(() => "exited"), new Promise((r) => setTimeout(r, 100, "running"))]), "running", "the kernel runs on");
@@ -3325,6 +3326,7 @@ console.log(stdout.trim());
 		assert.ok(vm instanceof sdk.KernelInstance);
 		const a = screen(vm);
 		await a.waitFor(PROMPT);
+		await assert.rejects(vm.snapshot({ forkDisks: true, stop: true }), /disk wda: forkable snapshots require an in-memory CowDisk/);
 		// /data/synced reaches the disk; /data/dirty stays in the page cache (writeback and commits slowed down).
 		vm.write("echo 360000 > /proc/sys/vm/dirty_expire_centisecs; echo 360000 > /proc/sys/vm/dirty_writeback_centisecs; " +
 			"echo synced-1 > /data/synced; sync; mount -o remount,commit=600 /data; echo dirty-2 > /data/dirty; echo ready-$((6*7))\n");
@@ -3349,6 +3351,51 @@ console.log(stdout.trim());
 		await assert.rejects(boot(t, { kernel: module, vsock: false, restore: snap2, disks: [disk()], log: () => {} }),
 			/snapshot: disk wda \(.*data\.img\) was written after the snapshot \(generation \d+, the snapshot has \d+\)/);
 		await assert.rejects(boot(t, { kernel: module, vsock: false, restore: snap, disks: [disk()], log: () => {} }), /was written after the snapshot/);
+	});
+
+	for (const { worker, name } of MODES) test(`snapshot({ forkDisks }) restores three independent data disks (${name})`,
+		{ skip: !kernelHasVsock && "the kernel under test has no kwvsock" }, async (t) => {
+		const dir = mkdtempSync(path.join(tmpdir(), "unkernel-fork-"));
+		t.after(() => rmSync(dir, { recursive: true, force: true }));
+		const kernel = await compileTestKernel();
+		const file = path.join(dir, "data.img");
+		await createImageFromKwsparse(file, bundledBoot(kernel).datadisk!);
+		const options: BootOptions = { kernel, worker, memoryMiB: 256, disks: [{ kind: "file", path: file, snapshot: true }], log: () => {} };
+		const source = await boot(t, options);
+		const put = async (vm: Instance, marker: string) => {
+			assert.equal((await vm.exec("sh", ["-c", "echo \"$1\" > /data/fork-marker && sync", "sh", marker])).exitCode, 0);
+		};
+		const get = async (vm: Instance) => (await vm.exec("cat", ["/data/fork-marker"])).stdout;
+		await put(source, "template");
+		let captured: Awaited<ReturnType<Instance["snapshot"]>>;
+		for (let attempt = 0; ; attempt++) {
+			try {
+				captured = await source.snapshot({ forkDisks: true, dropCaches: true });
+				break;
+			} catch (e) {
+				// The exec response can arrive before the last vsock packets drain.
+				if (attempt >= 9 || !/vsock packets in flight/.test(String(e))) throw e;
+				await new Promise((r) => setTimeout(r, 20));
+			}
+		}
+		const snap = sdk.decodeSnapshot(sdk.encodeSnapshot(captured));
+		await put(source, "source");
+		const [first, second] = await Promise.all([
+			boot(t, { ...options, restore: snap }), boot(t, { ...options, restore: snap }),
+		]);
+		assert.deepEqual(await Promise.all([get(first), get(second)]), ["template\n", "template\n"]);
+		await Promise.all([put(first, "first"), put(second, "second")]);
+		const third = await boot(t, { ...options, restore: snap });
+		assert.deepEqual(await Promise.all([get(source), get(first), get(second), get(third)]), ["source\n", "first\n", "second\n", "template\n"]);
+		if (worker) return;
+		// A CowDisk the caller opened and passed in is the disk the restore writes to (not a copy).
+		const own = await sdk.openDisk(file, { snapshot: true });
+		assert.ok(own instanceof sdk.CowDisk);
+		const overlay = snap.disks[0]!.overlay!;
+		const fourth = await boot(t, { ...options, disks: [own], restore: snap });
+		assert.equal(await get(fourth), "template\n");
+		await put(fourth, "fourth");
+		assert.ok([...own.mem].some(([b, v]) => v !== overlay.get(b)), "the guest's write reached the caller's disk");
 	});
 
 	test("worker mode: snapshot() in the worker, resumed inline and in a worker (a 2 GiB memory is shared, not detached; transferRestore drops the caller's view)", async (t) => {
@@ -3515,7 +3562,8 @@ console.log(stdout.trim());
 
 		// Timed out: the signal aborts, the guest's monotonic clock jumped by the wait, its wall clock is the host's.
 		let aborted = false;
-		const u1 = await uptime(), h1 = performance.now();
+		// The host's interval starts before the guest's first read: a late answer to it must not shorten the interval.
+		const h1 = performance.now(), u1 = await uptime();
 		const e3 = await vm.snapshot({ commitTimeoutMs: 1500, commit: (_s, signal) => new Promise(() => signal.addEventListener("abort", () => { aborted = true; })) })
 			.catch((e: unknown) => e);
 		const u2 = await uptime(), h2 = performance.now();
@@ -3603,7 +3651,8 @@ console.log(stdout.trim());
 		let wallAhead = 0;
 		if (kernel) kernel.wallClock = () => Date.now() + wallAhead;
 		await sh("echo kw-hold-mark > /dev/kmsg");
-		const u1 = Number((await sh("cut -d' ' -f1 /proc/uptime")).trim()), h1 = performance.now();
+		// h0 and h2 are taken outside the guest's two reads (the upper bound), h1 and heldS's end between them (the lower one).
+		const h0 = performance.now(), u1 = Number((await sh("cut -d' ' -f1 /proc/uptime")).trim()), h1 = performance.now();
 		const n1 = await m.counter();
 		let bytes: Uint8Array | undefined, during: { sync?: boolean; syncMs?: number; second?: string } = {};
 		const snap = await m.quietly({
@@ -3640,8 +3689,8 @@ console.log(stdout.trim());
 		assert.equal((await sh("echo $X")).trim(), "kept");
 		// Clocks: the monotonic clock moved on by the hold (and, inline, by the wall clock's lag); the wall clock is the host's.
 		const u2 = Number((await sh("cut -d' ' -f1 /proc/uptime")).trim()), h2 = performance.now();
-		const span = (h2 - h1) / 1000 + lagMs / 1000;
-		assert.ok(u2 - u1 >= heldS - 1 + lagMs / 1000 && u2 - u1 <= span + 1, `guest uptime +${(u2 - u1).toFixed(1)} s over ${((h2 - h1) / 1000).toFixed(1)} s held ${heldS.toFixed(1)} s, lag ${lagMs / 1000} s`);
+		const span = (h2 - h0) / 1000 + lagMs / 1000;
+		assert.ok(u2 - u1 >= heldS - 1 + lagMs / 1000 && u2 - u1 <= span + 1, `guest uptime +${(u2 - u1).toFixed(1)} s over ${((h2 - h0) / 1000).toFixed(1)} s held ${heldS.toFixed(1)} s, lag ${lagMs / 1000} s`);
 		const skew = Number((await sh("date +%s")).trim()) - (Date.now() + lagMs) / 1000;
 		assert.ok(Math.abs(skew) < 3, `guest wall clock off by ${skew.toFixed(1)} s`);
 		// Timers that expired meanwhile have fired; RCU, NOHZ and the rest said nothing (an SMP stall would come within 21 s).
@@ -3711,7 +3760,7 @@ console.log(stdout.trim());
 	 */
 	const inProcessWorker = async () => {
 		const [{ serveKernel }, { createKernelOn }, { nodePlatform, nodeReadFile }, { nodeDevices }, { extendDevices }, { MessageChannel }] = await Promise.all([
-			import("../js/core/worker-serve.ts"), import("../js/core/instance.ts"), import("../js/node/platform.ts"),
+			import("../js/core/worker-serve.ts"), import("../js/core/create-kernel.ts"), import("../js/node/platform.ts"),
 			import("../js/node/devices.ts"), import("../js/core/devices.ts"), import("node:worker_threads")]);
 		const devices = extendDevices(nodeDevices, { disks: { sealhook: (spec: { path: string; delayMs: number; fail?: boolean }) => {
 			const d = new FileDisk(spec.path);

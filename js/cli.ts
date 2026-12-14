@@ -807,8 +807,8 @@ async function writeSnapshot(file: string, stop: boolean): Promise<void> {
 	}
 }
 
-// vm.sync() (the sync IRQ, as the page raises it) and log when every
-// persistent disk has completed a flush issued after the request.
+// vm.sync() (the sync IRQ, as the page raises it) and log when the guest's
+// sync, which flushes the disk of every writable file system, has completed.
 function requestSync(): void {
 	const t = performance.now();
 	process.stderr.write("\n[host] sync requested\n");

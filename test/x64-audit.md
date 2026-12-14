@@ -83,7 +83,7 @@ The following groups contain implemented repairs and targeted tests:
   Intel's internal Pi approximation. FPREM/FPREM1 use a carry-preserving
   remainder and report Q1 in C3 rather than the incomplete-reduction C2 bit.
 
-The x64 contract is ABI 8, including segment caches, interrupt shadow and the
+The x64 contract is ABI 9, including segment caches, interrupt shadow and the
 entropy completion event. AArch64's ABI remains unchanged. Compiler arithmetic
 helpers are bundled into x64 objects; import checks require no unresolved
 function imports. These helpers are not an external execution backend.

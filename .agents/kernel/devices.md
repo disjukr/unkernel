@@ -54,8 +54,12 @@ except reads of a `KWBLK_F_ANY_CPU` disk, which the submitting CPU's host
 serves (smp.md, Devices).
 
 **Sync (IRQ 4)**: the handler queues a work item that runs `ksys_sync()`
-(writeback of every file system, journal commits, device flushes);
-requests made before it runs coalesce. Host: `Kernel.requestSync()` (js.md).
+(writeback of every file system, journal commits) and then flushes the
+device of every writable one, since `ksys_sync()` flushes only what a
+file system's `->sync_fs()` does; requests made before it runs coalesce.
+The work item calls `wasm_sync_begin()` before and `wasm_sync_end()` after,
+on CPU 0 (`kw_host_call()`), so the host can wait for the end of a sync
+that began after its request. Host: `Kernel.requestSync()` (js.md).
 
 ## kwnet (network)
 

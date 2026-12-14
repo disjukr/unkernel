@@ -117,7 +117,7 @@ kernel/build.sh patches  # kernel/tools/export-patches.sh: the patches and serie
 warns if they differed, so a header change also needs a kernel commit and
 a patch re-export.
 
-- `KW_ABI_VERSION` is 8. `tlb.c` compares it with `kw_abi_version()` at
+- `KW_ABI_VERSION` is 9. `tlb.c` compares it with `kw_abi_version()` at
   boot and panics on a mismatch. Bump it in both copies on any change to
   the layout or the semantics; the header describes the current contract
   only. A new `KW_ISA_*` bit is an ABI change; implementing an extension
@@ -143,8 +143,9 @@ a patch re-export.
   `kw_host_jit_free`, asks `kw_host_jit_caps` again and drops all decoded
   code.
 - `KW_CPU_SIZE` is 9 MiB, reserved statically (`kw_cpu_storage`), so it
-  comes out of guest RAM; about 28 KiB of it is spare with the JIT
-  (kwemu.md, Numbers, Sizes). Zig checks its layouts against the header at compile
+  comes out of guest RAM; about 9 KiB of it is spare with the JIT, whose
+  emission state (8 KiB, jitcore.zig `EmitArea`) lives there rather than
+  on the 16 KiB kernel stack (kwemu.md, Numbers, Sizes). Zig checks its layouts against the header at compile
   time through translate-c.
 - kwemu has no allocator and no globals: all state is in `struct kw_cpu`
   and `struct kw_regs`, which the kernel owns. The atomics build (SMP
@@ -298,6 +299,7 @@ kernel registers nothing for it; any other throws when called (a trap).
   the kernel image or the bounce buffer.
 
 **`unkernel`**: `wasm_switch_to`, `wasm_snapshot_point` (parking.md),
+`wasm_sync_begin` and `wasm_sync_end` (the sync IRQ's work item; devices.md),
 `wasm_init_flag`, `wasm_cpu_count`, `wasm_cpu_start` (also from a
 restored snapshot's `__kw_resume()`, which the host answers with
 `kw_secondary_resume`) and `wasm_stack_drop` (SMP kernels only),
@@ -438,7 +440,7 @@ MTE, PAC, BTI, GCS or POE.
   1 << 48 (256 TiB), arm64's 48-bit VA: all four levels' index bits, with
   no sign-extended upper half (kwemu faults any address at or above
   1 << 48), so large reservations such as .NET's 256 GiB GC regions range
-  and Ladybird's 4 TiB GC cage fit. kwemu has no top-byte-ignore, so tagged pointers fault (SIGSEGV),
+  and Ladybird's 4 TiB GC cage fit. kwemu ignores the top byte of branch targets and of the pc `kw_run` enters with, as TBI0 would, so only tagged data pointers fault (SIGSEGV),
   and there is no tagged address ABI (`PR_SET_TAGGED_ADDR_CTRL`).
   Randomisation is Linux's default (`randomize_va_space` 2); the base's
   `/init` turns it off unless `kw.aslr=1` (kernel/guest.md). Without it

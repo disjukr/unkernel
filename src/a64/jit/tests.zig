@@ -557,7 +557,7 @@ test "a64 jit: a block decoded again after a nursery reset goes on counting" {
     // after a reset: 5 passes charged in all, not just the last pass.
     const pc: u64 = 0x40000;
     const set = kwemu.blockSet(pc);
-    const blk = for (m.cpu.priv.blocks[set..][0..2]) |*x| {
+    const blk = for (m.cpu.priv.blocks[set..][0..kwemu.block_ways]) |*x| {
         if (x.pc == pc) break x;
     } else return error.TestUnexpectedResult;
     try t.expectEqual(@as(u32, 1000 - 5 * (chain_adds + 1)), blk.jx.st);
@@ -585,8 +585,12 @@ test "a64 jit: every forward member retains checked-entry guards and exact state
     const members = ms[0].cpu.priv.jit.members[jc.slotIndex(source)];
     for (members) |member| try t.expect(member != 0);
     try t.expectEqual(@as(u64, 2), source.ninsn);
-    for (1..jc.max_members) |i| {
-        const target = &ms[0].cpu.priv.blocks[members[i] - 1];
+    // Members are in the region's emission order, not the page's.
+    var targets: usize = 0;
+    for (members) |member| {
+        const target = &ms[0].cpu.priv.blocks[member - 1];
+        if (target == source) continue;
+        targets += 1;
         try t.expectEqual(@as(u64, 3), target.ninsn);
         for (0..5) |guard| {
             for (&ms) |*m| {
@@ -621,6 +625,7 @@ test "a64 jit: every forward member retains checked-entry guards and exact state
             try t.expectEqualSlices(u8, ms[1].mem, ms[0].mem);
         }
     }
+    try t.expectEqual(jc.max_members - 1, targets);
     try t.expectEqual(@as(u64, 0), jitStats(&ms[0]).fails);
 }
 
@@ -972,4 +977,85 @@ test "a64 jit: BRK, HVC, UDF and unallocated words in compiled code are handed b
             }
         }
     }
+}
+
+test "a64 jit: vector loads across a page end run on in compiled code, a fault still hands back" {
+    const words = [_]u32{
+        0x3dc0_00a0, // ldr q0, [x5]
+        0xad40_08c1, // ldp q1, q2, [x6]
+        0xfd40_00e3, // ldr d3, [x7]
+        0x4c40_a0a4, // ld1 {v4.16b, v5.16b}, [x5]
+        0x7d40_0128, // ldr h8, [x9]
+        svc,
+    };
+    // Both pages mapped: every load straddles, none is handed back.
+    // Second page unmapped: the first load faults as in the reference.
+    for ([_]usize{ 2, 1 }) |pages| {
+        var ms = [2]Machine{ try Machine.init(t.allocator), try Machine.init(t.allocator) };
+        defer for (&ms) |*m| m.deinit();
+        for (&ms) |*m| {
+            m.mapData(0x40000, pages);
+            for (0..pages * 4096) |i| m.at(0x40000 + i)[0] = @truncate(i *% 7 +% 3);
+            m.regs.x[5] = 0x40ff8;
+            m.regs.x[6] = 0x40ff0;
+            m.regs.x[7] = 0x40ffc;
+            m.regs.x[9] = 0x40fff;
+            m.code(0x10000, &words);
+        }
+        for (0..3) |_| {
+            for (&ms) |*m| m.regs.pc = 0x10000;
+            const et = ms[0].run(100);
+            const er = ms[1].runRef(100);
+            try t.expectEqual(er, et);
+            try t.expectEqual(if (pages == 2) @as(u32, mach.EV_SYSCALL) else et, et);
+            try t.expect(std.mem.eql(u8, std.mem.asBytes(&ms[0].regs), std.mem.asBytes(&ms[1].regs)));
+            try t.expectEqual(ms[1].cpu.icount, ms[0].cpu.icount);
+        }
+        if (jc.enabled) {
+            const st = jitStats(&ms[0]);
+            try t.expect(st.entries >= 1);
+            if (pages == 2) try t.expectEqual(@as(u64, 0), st.handbacks) else try t.expect(st.handbacks >= 1);
+        }
+    }
+}
+
+test "a64 jit: checkedEntry stop must not inherit previous member's pending AES state" {
+    if (!jc.enabled or !jc.simd_ok) return error.SkipZigTest;
+
+    var m = try Machine.init(t.allocator);
+    defer m.deinit();
+    const saved_table = jc.table_ok;
+    jc.table_ok = false;
+    defer jc.table_ok = saved_table;
+    m.cpu.priv.jit.caps &= ~(jc.cap_table | jc.cap_v2 | jc.cap_chain);
+    m.cpu.priv.jit.chain = false;
+
+    const aese_v0_v1: u32 = 0x4e28_4820; // aese v0.16b, v1.16b
+    const msr_fpsr_x0: u32 = 0xd51b_4420; // generic, unsupported without cap_table
+    const add_x0_1: u32 = 0x9100_0400; // add x0, x0, #1
+    const add_x1_1: u32 = 0x9100_0421; // add x1, x1, #1
+    m.code(0x10000, &.{ aese_v0_v1, msr_fpsr_x0, b(0x10008, 0x20000) });
+    m.code(0x20000, &.{ add_x0_1, b(0x20004, 0x30000) });
+    m.code(0x30000, &.{ add_x1_1, b(0x30004, 0x20000) });
+
+    // Pre-decode targets so 0x10000 compiles all three blocks into one region:
+    // member 0 ends in a hand-back right after AESE (leaving vec.pend = 0),
+    // immediately followed by member 1's checkedEntry.
+    _ = try m.cpu.lookupIn(tier.Blocks, 0x20000);
+    _ = try m.cpu.lookupIn(tier.Blocks, 0x30000);
+    m.regs.pc = 0x10000;
+    try t.expectEqual(@as(u32, mach.EV_BUDGET), m.run(3));
+    const st = jitStats(&m);
+    try t.expectEqual(@as(u64, 1), st.compiles);
+    try t.expectEqual(@as(u64, 3), st.members_total);
+
+    // Enter member 2 with exact budget 2: it retires its 2 ops and transfers
+    // to member 1's checkedEntry, which stops on jl == 0. Member 0 never ran
+    // in this call, so V0 must be untouched.
+    const sentinel: u128 = 0x11223344_55667788_99aabbcc_ddeeff00;
+    m.regs.pc = 0x30000;
+    m.regs.v[0] = sentinel;
+    try t.expectEqual(@as(u32, mach.EV_BUDGET), m.run(2));
+    try t.expectEqual(@as(u64, 0x20000), m.regs.pc);
+    try t.expectEqual(sentinel, m.regs.v[0]);
 }

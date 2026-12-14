@@ -29,9 +29,10 @@ const W = jc.W;
 //            between exits (lazy flags), the epilogue stores it
 //   13..20   l_t + 0..7: scratch of one op's code (any family; never live
 //            from one op to the next)
-//   21..28   l_alu + 0..7: alu.zig's (lazy flags)
-//   29..32   l_br + 0..3: branch.zig's
-//   33..36   l_mem + 0..3: mem.zig's
+//   21..24   l_alu + 0..3: alu.zig's (lazy flags)
+//   25..28   l_hoist + 0..3: mem.zig's loop-invariant hoisted host pointers
+//   29..30   l_br + 0..1: branch.zig's
+//   31..36   l_mem + 0..5: mem.zig's (l_host + 5 cached base host pointers)
 //   37..68   X0..X30, SP (slot s: 37 + s)
 //   69       TPIDR_EL0
 //   70       l_vtmp: with SIMD, the lane value `set` puts into a V register
@@ -57,11 +58,13 @@ pub const l_nzcv: u32 = 12;
 pub const l_t: u32 = 13;
 pub const n_t = 8;
 pub const l_alu: u32 = 21;
-pub const n_alu = 8;
+pub const n_alu = 4;
+pub const l_hoist: u32 = 25;
+pub const n_hoist = 4;
 pub const l_br: u32 = 29;
-pub const n_br = 4;
-pub const l_mem: u32 = 33;
-pub const n_mem = 4;
+pub const n_br = 2;
+pub const l_mem: u32 = 31;
+pub const n_mem = 6;
 const l_xbase: u32 = 37;
 const l_tpidr: u32 = 69;
 pub const l_vtmp: u32 = 70;
@@ -80,7 +83,7 @@ pub const n_locals_simd: u32 = l_w + n_w;
 
 comptime {
     std.debug.assert(l_region + jc.n_region_locals == l_nzcv);
-    std.debug.assert(l_t + n_t == l_alu and l_alu + n_alu == l_br and l_br + n_br == l_mem and l_mem + n_mem == l_xbase);
+    std.debug.assert(l_t + n_t == l_alu and l_alu + n_alu == l_hoist and l_hoist + n_hoist == l_br and l_br + n_br == l_mem and l_mem + n_mem == l_xbase);
     std.debug.assert(l_xbase + 32 == l_tpidr);
 }
 
@@ -276,6 +279,8 @@ pub const S = struct {
     pub const i8x16_sub = 0x71;
     pub const i16x8_shl = 0x8b;
     pub const i32x4_all_true = 0xa3;
+    pub const i32x4_extend_low_i16x8_u = 0xa9;
+    pub const i32x4_extend_high_i16x8_u = 0xaa;
     pub const i32x4_shl = 0xab;
     pub const i32x4_shr_s = 0xac;
     pub const i32x4_shr_u = 0xad;

@@ -308,9 +308,13 @@ fn targetTree(e: *Emit, rg: *Region, members: []const usize) void {
     e.close();
 }
 
-pub fn memberTail(e: *Emit, rg: *Region, b: *const Block, last: Op) void {
+pub fn memberTail(e: *Emit, rg: *Region, b: *const Block, last: Op) bool {
     switch (last.h) {
-        .jmp_f, .call_f, .goto => if (rg.memberAt(keyOf(b, last.imm))) |t| e.toMember(rg, t),
+        .jmp_f, .call_f, .goto => if (rg.memberAt(keyOf(b, last.imm))) |t| {
+            // Branches on every path: nothing falls through to the exit.
+            e.toMember(rg, t);
+            return true;
+        },
         .jcc_exit => {
             for ([_]u64{ keyOf(b, last.imm), keyOf(b, stripKey(b.end_pc)) }) |pt| {
                 if (rg.memberAt(pt)) |t| e.targetIf(rg, t);
@@ -323,6 +327,7 @@ pub fn memberTail(e: *Emit, rg: *Region, b: *const Block, last: Op) void {
     // returns to run, which must see the complete architectural state.
     e.site = 0;
     jit.sync(e);
+    return false;
 }
 
 pub fn indirect(last: Op) bool {

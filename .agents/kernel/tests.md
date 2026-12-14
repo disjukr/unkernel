@@ -67,7 +67,8 @@ What it covers beyond syscalls:
 - `park:` park cycles through `/proc/kwpark` (UP and SMP; parking.md),
   and the cgroup v2 freezer: two frozen children counting in a busy loop
   stay still across a cycle that completes and one that a stopped child
-  makes fail.
+  makes fail, and so does a frozen vfork child across the second; a
+  cycle requested while a vfork child fails execve calls must complete.
 - AF_VSOCK: with the host device (the CLI's default) the guest CID is 3 and
   a connect to host port 9 is refused (ECONNRESET); with `--no-vsock`
   `connect()` fails with ENODEV.

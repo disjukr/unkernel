@@ -32,7 +32,7 @@
 // (console-ring.ts), read by the owner in worker mode with the shared
 // transport (KernelConfig.consoleRing) and by this host otherwise.
 
-import { BlockHost, DIRECT_COUNTER_WORDS, type BlockDevice, type DiskSnapshotState } from "./block.ts";
+import { BlockHost, CowDisk, DIRECT_COUNTER_WORDS, FlushTracker, isReadOnlyDisk, type BlockDevice, type DiskSnapshotState } from "./block.ts";
 import { ConsoleRing, ConsoleRingReader, newConsoleRing, type ConsoleFull } from "./console-ring.ts";
 import { ConsoleOrder, MAX_CPUS, type CpuBlocker, type CpuEndpoint, type CpuInit, type CpuLimit, type CpuLimitReason, type CpuMessage } from "./cpu.ts";
 import { DisplayHost, type DisplayMode, type DisplayOption } from "./display.ts";
@@ -83,6 +83,7 @@ interface SnapshotWaiter {
 	resolve: (s: KernelSnapshot) => void;
 	reject: (e: Error) => void;
 	stop: boolean;
+	forkDisks: boolean;
 	commit?: SnapshotOptions["commit"];
 	commitTimeoutMs: number;
 	hold?: SnapshotOptions["hold"];
@@ -244,8 +245,8 @@ export interface KernelConfig {
 	 * Resume this snapshot (snapshot()) instead of booting: same kernel
 	 * build, memory size and type, and as many CPUs (`cpus`, which an SMP
 	 * snapshot needs the platform to start). initrd and cmdline are ignored.
-	 * `disks` must be the snapshot's, unchanged (snapshotDiskMismatch);
-	 * boot() rejects otherwise.
+	 * `disks` must match the snapshot (snapshotDiskMismatch). A forkable
+	 * snapshot needs the same base images for its CowDisk overlays.
 	 */
 	restore?: KernelSnapshot;
 	/**
@@ -438,6 +439,11 @@ export class Kernel {
 	snapshotHeld = false;
 	/** While snapshotHeld: settles once the sealed disks are durable (true) or failed (false); sync() answers with it. */
 	heldDurable: Promise<boolean> | null = null;
+	/** The kernel reports the syncs IRQ_SYNC runs (wasm_sync_begin, wasm_sync_end); an older one does not. */
+	syncReports: boolean;
+	/** Those syncs, counted as they begin and end (requestSync()). */
+	syncs = new FlushTracker();
+	syncRunning = 0;
 	/**
 	 * The guest's monotonic clock for the other CPUs' threads: [0] is
 	 * CpuInit.epochMs (performance.timeOrigin - WasiHost.monoOffset), on a
@@ -553,6 +559,7 @@ export class Kernel {
 		this.sound = new SoundHost({ enabled: opts.sound, capture: opts.soundIn, memory: () => this.memory, log: this.log });
 		this.camera = new CameraHost({ enabled: opts.camera, store: opts.cameraStore, memory: () => this.memory, log: this.log });
 		this.vsock = new VsockDevice({ enabled: opts.vsock, memory: () => this.memory, raise: () => this.raiseIrq(IRQ_VSOCK), onPacket: opts.onVsockPacket, onInit: opts.onVsockInit });
+		this.syncReports = WebAssembly.Module.imports(opts.module).some((i) => i.module === "unkernel" && i.name === "wasm_sync_end");
 		this.shm = new ShmDevice({
 			enabled: opts.shm, memory: () => this.memory, raise: () => this.raiseIrq(IRQ_SHM),
 			driver: WebAssembly.Module.imports(opts.module).some((i) => i.module === "unkernel" && i.name === "wasm_driver_shm_init"),
@@ -931,12 +938,16 @@ export class Kernel {
 	}
 
 	/**
-	 * Ask the kernel to sync (IRQ_SYNC) and wait until every persistent disk
-	 * (BlockDevice.persistent, with flushSeq and whenFlushed) has completed a
-	 * flush issued after this call, i.e. one whose save started after it.
-	 * Resolves true then, or false after `timeout` ms; on a timeout the bit
-	 * is cleared here, since a kernel without IRQ_SYNC support never clears
-	 * it. Resolves true at once when no disk is persistent.
+	 * Ask the kernel to sync (IRQ_SYNC) and wait until it has ended a sync that
+	 * began after this call, which writes back every file system and flushes
+	 * the disk of each writable one, and the newest flush of every persistent
+	 * disk (BlockDevice.persistent, with flushSeq and whenFlushed) has
+	 * succeeded. A kernel that does not report its syncs (syncReports) gets a
+	 * flush of every persistent disk issued after this call instead, which an
+	 * unrelated flush of the guest can answer before the sync has written
+	 * back. Resolves true then, or false after `timeout` ms; on a timeout the
+	 * bit is cleared here, since a kernel without IRQ_SYNC support never
+	 * clears it. Resolves true at once when no disk is persistent.
 	 */
 	requestSync({ timeout = 3000 }: { timeout?: number } = {}): Promise<boolean> {
 		const disks = this.block.disks.filter((d) => d.persistent && typeof d.whenFlushed === "function");
@@ -947,19 +958,33 @@ export class Kernel {
 		}
 		// Held at a snapshot point: the disks were sealed there and nothing has run since.
 		if (this.snapshotHeld && this.heldDurable) return this.heldDurable;
+		const after = this.syncs.flushSeq;
 		const marks = disks.map((d) => d.flushSeq ?? 0);
 		this.setIrqBits(1 << IRQ_SYNC);
 		this.wake();
+		const written = this.syncReports
+			? this.syncs.whenFlushed(after).then(() => Promise.all(disks.map((d) => d.whenFlushed!((d.flushSeq ?? 0) - 1))))
+			: Promise.all(disks.map((d, i) => d.whenFlushed!(marks[i]!)));
 		return new Promise((resolve) => {
 			const timer = setTimeout(() => {
 				if (!this.result) this.clearIrqBits(1 << IRQ_SYNC);
 				resolve(false);
 			}, timeout);
-			void Promise.all(disks.map((d, i) => d.whenFlushed!(marks[i]!))).then(() => {
+			void written.then(() => {
 				clearTimeout(timer);
 				resolve(true);
 			});
 		});
+	}
+
+	/** wasm_sync_begin: IRQ_SYNC's work item starts a sync. */
+	syncBegan(): void {
+		this.syncRunning = this.syncs.begin();
+	}
+
+	/** wasm_sync_end: that sync has written back every file system and flushed their disks. */
+	syncEnded(): void {
+		this.syncs.done(this.syncRunning);
 	}
 
 	/**
@@ -967,14 +992,15 @@ export class Kernel {
 	 * park.c) and, at the point where all its state is in memory, the host
 	 * copies the memory and seals the disks (BlockDevice.snapshotSeal: their
 	 * content becomes durable and the snapshot records their identity and
-	 * write generation; disks are not copied). Resolves once the disks are
-	 * durable. Without `stop` the guest keeps running, and its next write
-	 * to a disk makes the snapshot unrestorable with that disk (a restore
-	 * refuses it); with `stop: true` the kernel never runs again after the
-	 * copy (exit kind "stopped"), so the disks stay as saved. Rejects if a
+	 * write generation). `forkDisks` captures the writable CowDisk overlays
+	 * at that point so they can be restored independently: their blocks are
+	 * shared, not copied (a later write copies its block), so the pause does
+	 * not grow with the overlay. Resolves once the disks are durable or their
+	 * overlays are captured. `stop: true`
+	 * stops the kernel after the copy (exit kind "stopped"). Rejects if a
 	 * task does not park within 2 s (the error names it), if I/O is in
 	 * flight, if a disk cannot be part of a snapshot (one without
-	 * snapshotSeal, or an overlay kept only in memory that was written), or
+	 * snapshotSeal, or a written in-memory overlay without `forkDisks`), or
 	 * if shm requests are waiting for the kernel. The other devices keep
 	 * their host side's state (DeviceSnapshots); vsock connections and the
 	 * network's TCP connections do not survive a restore (the guest's get
@@ -988,7 +1014,7 @@ export class Kernel {
 	 * waits on for the caller's decision); a failed commit lets it go on
 	 * (SnapshotCommitError).
 	 */
-	snapshot({ stop = false, commit, commitTimeoutMs = SNAPSHOT_COMMIT_TIMEOUT_MS, hold, dropCaches = stop || !!commit }: SnapshotOptions = {}): Promise<KernelSnapshot> {
+	snapshot({ stop = false, commit, commitTimeoutMs = SNAPSHOT_COMMIT_TIMEOUT_MS, hold, dropCaches = stop || !!commit, forkDisks = false }: SnapshotOptions = {}): Promise<KernelSnapshot> {
 		if (this.irqAddr === undefined || this.result) return Promise.reject(new Error("snapshot: the kernel is not running"));
 		if (this.snapshotWaiter || this.snapshotHeld) return Promise.reject(new Error("snapshot: one is in progress"));
 		if (commit !== undefined && typeof commit !== "function") return Promise.reject(new TypeError("snapshot: commit must be a function"));
@@ -1001,12 +1027,18 @@ export class Kernel {
 		if (held) return Promise.reject(new Error(`snapshot: ${held} in flight (a program holds them)`));
 		for (const [i, d] of this.block.disks.entries()) {
 			const why = typeof d.snapshotSeal !== "function" ? "it does not support snapshots" : (() => {
-				try { d.snapshotState!(); return ""; } catch (e) { return (e as Error).message; }
+				try {
+					if (forkDisks && !isReadOnlyDisk(d)) {
+						if (!(d instanceof CowDisk)) return "forkable snapshots require an in-memory CowDisk for each writable disk";
+						d.forkSnapshotState();
+					} else d.snapshotState!();
+					return "";
+				} catch (e) { return (e as Error).message; }
 			})();
 			if (why) return Promise.reject(new Error(`snapshot: disk wd${String.fromCharCode(97 + i)}: ${why}`));
 		}
 		const p = new Promise<KernelSnapshot>((resolve, reject) => (this.snapshotWaiter = {
-			resolve, reject, stop: stop || !!commit, commit, commitTimeoutMs: Math.max(0, Number(commitTimeoutMs) || 0), hold,
+			resolve, reject, stop: stop || !!commit, commit, commitTimeoutMs: Math.max(0, Number(commitTimeoutMs) || 0), hold, forkDisks,
 		}));
 		// Both bits at once: the kernel takes them together (one it does not know is ignored).
 		this.setIrqBits(1 << IRQ_SNAPSHOT | (dropCaches ? 1 << IRQ_DROP_CACHES : 0));
@@ -1111,11 +1143,13 @@ export class Kernel {
 			w.reject(new Error(`snapshot: the memory could not be copied (${(e as Error)?.message ?? e})`));
 			return -EBUSY;
 		}
-		// The disks' content at this point (no request in flight) becomes
-		// durable; their next writes start a new generation.
+		// Seal disk contents or capture their overlays at this point, with
+		// no requests in flight.
 		const sealed: Array<{ state: DiskSnapshotState; done: Promise<void> }> = [];
 		try {
-			for (const d of this.block.disks) sealed.push(d.snapshotSeal!());
+			for (const d of this.block.disks) {
+				sealed.push(w.forkDisks && d instanceof CowDisk && !isReadOnlyDisk(d) ? d.forkSnapshotSeal() : d.snapshotSeal!());
+			}
 		} catch (e) {
 			w.reject(new Error(`snapshot: disk wd${String.fromCharCode(97 + sealed.length)}: ${(e as Error).message}`));
 			return -EBUSY;
@@ -1259,6 +1293,9 @@ export class Kernel {
 			wasm_stack_drop(task: bigint): void {
 				dropStack(k.resumers, task);
 			},
+			// IRQ_SYNC's work item, on CPU 0, around its ksys_sync() (kernel sync.c).
+			wasm_sync_begin: (): void => k.syncBegan(),
+			wasm_sync_end: (): void => k.syncEnded(),
 			// (JSPI) Suspends only for snapshot({ commit }), which holds the kernel at its consistent point.
 			wasm_snapshot_point: new WebAssembly.Suspending((result: number, blocker: bigint, freeMap: bigint, freeBits: bigint) => k.snapshotPoint(result, blocker, freeMap, freeBits)),
 
@@ -1373,8 +1410,9 @@ export class Kernel {
 	 * Instantiate and boot. Resolves with the ExitResult when the kernel
 	 * halts; rejects if it cannot start (memory, instantiation, initrd size).
 	 */
-	async boot(): Promise<ExitResult> {
+	async boot(signal?: AbortSignal): Promise<ExitResult> {
 		const { module, restore } = this.opts;
+		let loads: Array<{ disk: CowDisk; blocks: Map<number, Uint8Array> } | null> = [];
 		if (restore) {
 			// A disk that changed since the snapshot would not match the restored caches.
 			const why = snapshotCpuMismatch(restore, this.cpus)
@@ -1382,6 +1420,21 @@ export class Kernel {
 				?? snapshotDeviceMismatch(restore.devices ?? {}, this.devicesPresent(), this.opts.net?.mac)
 				?? (this.camera.enabled ? this.camera.restoreMismatch(restore.devices?.camera) : null);
 			if (why) throw new Error(`snapshot: ${why}`);
+			// Check every overlay now; they are loaded only once the restore cannot fail (after loadSnapshot), so that a refused restore leaves the caller's disks as they were.
+			// A loop, not a closure: one would keep `restore`, and with it the snapshot's memory, as long as the kernel runs.
+			const seen = new Set<CowDisk>();
+			for (const [i, d] of this.block.disks.entries()) {
+				const overlay = restore.disks[i]?.overlay;
+				if (overlay === undefined || !(d instanceof CowDisk)) {
+					loads.push(null);
+					continue;
+				}
+				try {
+					if (seen.has(d)) throw new Error("the same CowDisk is given for another disk");
+					seen.add(d);
+					loads.push({ disk: d, blocks: d.checkSnapshotOverlay(overlay) });
+				} catch (e) { throw new Error(`snapshot: disk wd${String.fromCharCode(97 + i)}: ${(e as Error).message}`, { cause: e }); }
+			}
 		}
 		const memoryMiB = restore ? restore.memory.byteLength / 1048576 : this.opts.memoryMiB ?? 2048;
 		const bundled = bundledBoot(module);
@@ -1469,6 +1522,11 @@ export class Kernel {
 			// The memory holds it now: the Kernel does not keep the snapshot (nor the caller's config changed).
 			this.restored = true;
 			this.opts = { ...this.opts, restore: undefined };
+			// createKernel() rejects an aborted boot: then the disks stay as they were too.
+			if (signal?.aborted) throw new Error("aborted");
+			// Into the given disks: the caller's CowDisk objects and their options stay in use.
+			for (const l of loads) l?.disk.loadSnapshotOverlay(l.blocks);
+			loads = [];
 		}
 		// After a snapshot's memory: a saved kernel may have been sampling.
 		if (this.opts.profile) {
