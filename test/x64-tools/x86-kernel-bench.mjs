@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 Jeremy Su
-// Native ISA front ends and Box64 on the same unified kernel, using disposable RAM
+// Native ISA front ends on the same unified kernel, using disposable RAM
 // files only. The JSON specification describes every input and engine flag.
 import { readFile, writeFile, mkdir } from "node:fs/promises";
 import { resolve, dirname, join, sep } from "node:path";

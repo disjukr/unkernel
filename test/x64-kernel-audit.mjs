@@ -6,6 +6,7 @@
 // against this machine's CPU, UP (memory32 and memory64, with and without
 // the JIT) and SMP. IA32 and three-ISA exec checks are in test/i386/matrix.mjs.
 import { spawn, spawnSync } from "node:child_process";
+import { readFileSync } from "node:fs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { availableParallelism } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -22,18 +23,25 @@ if (!Number.isInteger(jobs) || jobs < 1) throw new Error("KWEMU_KERNEL_JOBS must
 const mixedSame = process.env.KWEMU_MIXED_SAME === "1";
 const mixedExecs = Number(process.env.KWEMU_MIXED_EXECS ?? 8);
 if (!Number.isInteger(mixedExecs) || mixedExecs < 1) throw new Error("KWEMU_MIXED_EXECS must be a positive integer");
+// On an AMD host fault-audit leaves out, given the argument "amd", what AMD
+// CPUs do otherwise than Intel's, which kwemu follows (as in x64-test.mjs).
+let amd = false;
+try { amd = /^vendor_id\s*:\s*(AuthenticAMD|HygonGenuine)$/m.test(readFileSync("/proc/cpuinfo", "utf8")); } catch {}
+const programArgs = (program) => program.startsWith("mixed-") ? [String(mixedExecs), ...(mixedSame ? ["same"] : [])]
+  : amd && program === "fault-audit" ? ["amd"] : [];
+const guestArgs = (program) => programArgs(program).length ? ` -- ${programArgs(program).join(" ")}` : "";
 let cases = [];
 for (const program of ["kwtest", "abitest", "kwtest-x86_64", "abitest-x86_64", "fault-audit", "rng-audit", "atomic-audit", "mixed-a64", "mixed-x86_64"]) {
   for (const width of ["32", "64"]) for (const nojit of [false, true]) {
     cases.push({ name: `${program}-up${width}${nojit ? "-nojit" : ""}`, program, cpus: 1,
       kernel: join(build, "kernel", width === "32" ? "vmlinux32.wasm" : "vmlinux"),
-      args: nojit ? ["--no-jit"] : [], guestArgs: program.startsWith("mixed-") ? ` -- ${mixedExecs}${mixedSame ? " same" : ""}` : "" });
+      args: nojit ? ["--no-jit"] : [], guestArgs: guestArgs(program) });
   }
   for (const [cpus, nojit] of [[2, false], [2, true], [4, false]]) {
     if (!program.startsWith("kwtest") && !program.startsWith("mixed-") && program !== "atomic-audit" && cpus === 4) continue;
     cases.push({ name: `${program}-smp${cpus}${nojit ? "-nojit" : ""}`, program, cpus,
       kernel: join(build, "kernel-smp/vmlinux32.wasm"),
-      args: ["--cpus", String(cpus), ...(nojit ? ["--no-jit"] : [])], guestArgs: program.startsWith("mixed-") ? ` -- ${mixedExecs}${mixedSame ? " same" : ""}` : "" });
+      args: ["--cpus", String(cpus), ...(nojit ? ["--no-jit"] : [])], guestArgs: guestArgs(program) });
   }
 }
 const repeats = Number(process.env.KWEMU_KERNEL_REPEATS ?? 5);
@@ -60,7 +68,7 @@ const atomicBuild = spawnSync(process.env.ZIG || "zig",
 if (atomicBuild.status !== 0) throw new Error(`atomic-audit build failed: ${atomicBuild.stderr}`);
 for (const program of ["fault-audit", "rng-audit", "atomic-audit"]) {
   const elf = program === "atomic-audit" ? atomicElf : join(guests, "guest", "x64", `${program}.elf`);
-  const native = spawnSync(elf, [], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 60000 });
+  const native = spawnSync(elf, programArgs(program), { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 60000 });
   if (native.status !== 0) throw new Error(`${program} physical CPU reference failed: ${native.stdout}\n${native.stderr}`);
   references[program] = native.stdout;
   await writeFile(join(output, `${program}-native.log`), native.stdout);

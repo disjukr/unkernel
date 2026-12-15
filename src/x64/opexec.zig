@@ -10,6 +10,7 @@ const sse = @import("sse_avx.zig");
 const x87 = @import("x87.zig");
 const ops = @import("ops.zig");
 const tier = @import("tier.zig");
+const intops = @import("intops.zig");
 const kwemu = @import("../emu/kwemu.zig");
 const Op = ops.Op;
 const Cpu = kwemu.Cpu;
@@ -141,7 +142,7 @@ inline fn sextVal(v: u64, bits: u8) u64 {
     };
 }
 
-inline fn readGprCode(r: *const Regs, code: u8) u64 {
+pub inline fn readGprCode(r: *const Regs, code: u8) u64 {
     if (code >= 16) return (r.gpr[code - 16] >> 8) & 0xff;
     return r.gpr[code];
 }
@@ -155,7 +156,7 @@ inline fn writeGpr8Code(r: *Regs, code: u8, val: u64) void {
     }
 }
 
-inline fn writeGprSized(r: *Regs, idx: u8, size: u8, val: u64) void {
+pub inline fn writeGprSized(r: *Regs, idx: u8, size: u8, val: u64) void {
     if (size == 8) {
         writeGpr8Code(r, idx, val);
     } else if (size == 16) {
@@ -167,7 +168,7 @@ inline fn writeGprSized(r: *Regs, idx: u8, size: u8, val: u64) void {
     }
 }
 
-inline fn calcEa(s: c.St, op: Op) u64 {
+pub inline fn calcEa(s: c.St, op: Op) u64 {
     const r = s.r;
     const base_code: u8 = op.e & 0x1f;
     const scale: u6 = @truncate((op.e >> 5) & 3);
@@ -186,7 +187,7 @@ inline fn calcEa(s: c.St, op: Op) u64 {
     return c.segmentAddress(s, ops.memSegment(op), addr);
 }
 
-inline fn readScalar(s: c.St, va: u64, size: u8) c.Error!u64 {
+pub inline fn readScalar(s: c.St, va: u64, size: u8) c.Error!u64 {
     return switch (size) {
         8 => try c.readMem(s, u8, va),
         16 => try c.readMem(s, u16, va),
@@ -195,7 +196,7 @@ inline fn readScalar(s: c.St, va: u64, size: u8) c.Error!u64 {
     };
 }
 
-inline fn writeScalar(s: c.St, va: u64, size: u8, value: u64) c.Error!void {
+pub inline fn writeScalar(s: c.St, va: u64, size: u8, value: u64) c.Error!void {
     switch (size) {
         8 => try c.writeMem(s, u8, va, @truncate(value)),
         16 => try c.writeMem(s, u16, va, @truncate(value)),
@@ -671,27 +672,31 @@ noinline fn execFpX(r: *Regs, op: Op) void {
 
 /// The opcode (0F map) of the MMX arithmetic, logic and count-shift kinds,
 /// for sse_avx.zig execIntAluVec.
-fn mmxOpcode(k: ops.MmxKind) u8 {
-    return switch (k) {
-        .paddq => 0xd4,
-        .psubq => 0xfb,
-        .pmuludq => 0xf4,
-        .pand => 0xdb,
-        .pandn => 0xdf,
-        .por => 0xeb,
-        .pxor => 0xef,
-        .psllq => 0xf3,
-        .psrlq => 0xd3,
-        .paddd => 0xfe,
-        .psubd => 0xfa,
-        .paddb => 0xfc,
-        .paddw => 0xfd,
-        .psubb => 0xf8,
-        .psubw => 0xf9,
-        .punpckldq => 0x62,
-        .punpckhdq => 0x6a,
-        else => unreachable,
-    };
+/// PSHUFW: word i of the result is word (imm >> 2i) & 3 of `a`.
+pub fn mmxShuffle(a: u64, imm: u8) u64 {
+    var out: u64 = 0;
+    for (0..4) |i| {
+        const sel: u6 = @intCast((imm >> @intCast(i * 2)) & 3);
+        out |= ((a >> (sel * 16)) & 0xffff) << @intCast(i * 16);
+    }
+    return out;
+}
+
+/// PMOVMSKB: the top bit of each byte.
+pub fn mmxMoveMask(a: u64) u64 {
+    return (((a >> 7) & 0x0101_0101_0101_0101) *% 0x0102_0408_1020_4080) >> 56;
+}
+
+/// Compiled code's MMX two-operand op `opcode` (ops.mmxAluOpcode) without
+/// host SIMD: sse_avx.zig execIntAluVec on 64-bit lanes, as the reference.
+pub fn jitMmxAlu(a: u64, b: u64, opcode: u64, _: u64) callconv(.c) u64 {
+    return (sse.execIntAluVec(@truncate(opcode), .{ a, 0, 0, 0 }, .{ b, 0, 0, 0 }, 8) orelse unreachable)[0];
+}
+
+/// Compiled code's SSSE3 MMX op (0F 38 `opcode`): sse_avx.zig execSsse3 on
+/// 64-bit lanes, as the reference.
+pub fn jitMmxSsse3(a: u64, b: u64, opcode: u64, _: u64) callconv(.c) u64 {
+    return (sse.execSsse3(@truncate(opcode), .{ a, 0, 0, 0 }, .{ b, 0, 0, 0 }, 8) orelse unreachable)[0];
 }
 
 /// MMX op `op` (ops.mmxDecode) as the reference executor (sse_avx.zig
@@ -757,10 +762,23 @@ noinline fn execMmx(s: c.St, op: Op) c.Error!void {
             };
             x87.setMm(r, rm, v);
         },
+        .psraw_i, .psrad_i => {
+            // as the shifts by a count in a register (a count past the
+            // lane width fills with the sign)
+            const res = sse.execIntAluVec(if (k == .psraw_i) 0xe1 else 0xe2, .{ x87.getMm(r, rm), 0, 0, 0 }, .{ op.aux, 0, 0, 0 }, 8) orelse unreachable;
+            x87.setMm(r, rm, res[0]);
+        },
+        .pshufw => x87.setMm(r, dst, mmxShuffle(x87.getMm(r, rm), op.aux)),
+        .pmovmskb => r.gpr[op.d & 15] = mmxMoveMask(x87.getMm(r, rm)),
+        .pextrw => r.gpr[op.d & 15] = (x87.getMm(r, rm) >> @intCast((op.aux & 3) * 16)) & 0xffff,
+        .pinsrw => {
+            const sh: u6 = @intCast((op.aux & 3) * 16);
+            x87.setMm(r, dst, (x87.getMm(r, dst) & ~(@as(u64, 0xffff) << sh)) | ((r.gpr[op.e & 15] & 0xffff) << sh));
+        },
+        .movntq => try c.writeMem(s, u64, va, x87.getMm(r, dst)),
         else => {
             const b = if (mem) try c.readMem(s, u64, va) else x87.getMm(r, rm);
-            const res = sse.execIntAluVec(mmxOpcode(k), .{ x87.getMm(r, dst), 0, 0, 0 }, .{ b, 0, 0, 0 }, 8) orelse unreachable;
-            x87.setMm(r, dst, res[0]);
+            x87.setMm(r, dst, jitMmxAlu(x87.getMm(r, dst), b, ops.mmxAluOpcode(k).?, 0));
         },
     }
     r.fpu_tw = 0;
@@ -1580,7 +1598,9 @@ pub fn runOps(
                     _ = c.gpf(s);
                     return .{ .next = .trap, .op = o, .left = cap };
                 }
-                const v = r.ymm[@truncate(o[0].d)];
+                const full = r.ymm[@truncate(o[0].d)];
+                // sz bit 6: the second qword (MOVHPS) or 16 bytes (VEXTRACTF128)
+                const v: [4]u64 = if ((o[0].sz & 0x40) == 0) full else if ((o[0].sz & 0x3f) == 8) .{ full[1], 0, 0, 0 } else .{ full[2], full[3], 0, 0 };
                 const nsc = o[0].sz & 0x3f;
                 if (nsc == 4) {
                     c.writeMem(s, u32, va, @truncate(v[0])) catch |err| return accessError(s, err, o, cap);
@@ -1613,7 +1633,7 @@ pub fn runOps(
             .vec_x => if (ops.isFpX(o[0]) and fpMasked(r)) {
                 execFpX(r, o[0]);
             } else if (genericOp(s, o, first_op, raw_base, vpage, cap)) |res| return res,
-            .fma => if (genericOp(s, o, first_op, raw_base, vpage, cap)) |res| return res,
+            .fma, .vec_f => if (genericOp(s, o, first_op, raw_base, vpage, cap)) |res| return res,
             .mmx => {
                 execMmx(s, o[0]) catch |err| return accessError(s, err, o, cap);
                 if (cpu.priv.smc != 0) {
@@ -1763,6 +1783,15 @@ pub fn runOps(
             .generic => if (genericOp(s, o, first_op, raw_base, vpage, cap)) |res| return res,
             .cross => if (crossOp(s, o, first_op, raw_base, vpage, cap)) |res| return res,
             .atomic => if (genericOp(s, o, first_op, raw_base, vpage, cap)) |res| return res,
+            .muldiv_r, .muldiv_m, .shift_m, .rc_r, .sign_fill, .bt_r, .bt_m, .push_i, .leave, .movbe_m, .xchg_rr, .flag_op => {
+                const next_pc = c.maskVa(r, vpage + o[0].off + o[0].len);
+                const ex = intops.exec(s, o[0], next_pc) catch |err| return accessError(s, err, o, cap);
+                if (ex == .trap) return .{ .next = .trap, .op = o, .left = cap };
+                if (cpu.priv.smc != 0) {
+                    r.rip = next_pc;
+                    return .{ .next = .side, .op = o, .left = cap };
+                }
+            },
             .step_cross => {
                 return .{ .next = .cross, .op = o, .left = cap };
             },
@@ -1850,6 +1879,33 @@ pub fn jitGeneric(regs_ptr: u64, cpu_ptr: u64, meta: u64, pc_va: u64) callconv(.
             return 1;
         },
     }
+}
+
+/// An x87 instruction from compiled code (jit/x87.zig), with all x87
+/// exceptions masked (so none is pending) and its memory operand checked:
+/// meta bits 0-7 the opcode, 8-15 ModR/M; `host` the operand's host
+/// address (a memory form, x87.isMemoryData) or 0. Runs it as x87.exec
+/// does but for FIP, FOP and FDP, which the caller stores. Returns 1,
+/// changing nothing, for an unmasked exception or FISTTP without SSE3 (the
+/// decoded tier then runs it); else 0.
+pub fn jitX87(regs_ptr: u64, cpu_ptr: u64, meta: u64, host: u64) callconv(.c) u64 {
+    const r: *Regs = @ptrFromInt(@as(usize, @intCast(regs_ptr)));
+    const cpu: *Cpu = @ptrFromInt(@as(usize, @intCast(cpu_ptr)));
+    if ((r.fpu_cw & 0x3f) != 0x3f) return 1;
+    const op: u8 = @truncate(meta);
+    const modrm: u8 = @truncate(meta >> 8);
+    if (modrm < 0xc0) {
+        const reg: u3 = @truncate(modrm >> 3);
+        if (reg == 1 and (op == 0xdb or op == 0xdd or op == 0xdf) and !c.has(.{ .r = r, .h = &cpu.priv.hart, .m = cpu }, .sse3)) return 1;
+        r.fpu_sw &= ~@as(u16, 0x200);
+        const p: [*]u8 = @ptrFromInt(@as(usize, @intCast(host)));
+        const done = x87.memData(x87.HostMem, .{ .p = p }, r, op, reg) catch unreachable;
+        std.debug.assert(done);
+    } else {
+        const ok = x87.regOp(r, op, modrm);
+        std.debug.assert(ok);
+    }
+    return 0;
 }
 
 /// The scalar float ops a JIT without wasm SIMD calls jitGeneric for (fp_s

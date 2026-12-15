@@ -46,6 +46,7 @@
 #define NR_rmdir 40
 #define NR_umount2 52
 #define NR_ioctl 54
+#define NR_ptrace 26
 
 #define ELOOP 40
 #define ENOTDIR 20
@@ -76,6 +77,7 @@
 #define SIGFPE 8
 #define SIGUSR1 10
 #define SIGALRM 14
+#define SIGSTOP 19
 
 #define SA_RESTART 0x10000000U
 #define SA_SIGINFO 0x00000004U
@@ -560,6 +562,88 @@ static void trap32_handler(int sig, struct siginfo32 *info, void *uctx)
 		mctx[14] = trap32_resume_eip;
 }
 
+/*
+ * Full x87 tag words (FSAVE's, the legacy signal frame's and PTRACE_GETFPREGS')
+ * are classified from the registers' contents: after FLDENV with tags that do
+ * not match them, and after an MMX instruction (which marks every register
+ * valid), they still read 0 valid, 1 zero, 2 special, 3 empty. The stack
+ * holds +inf (physical register 0, special), 0.0 and 1.0 alternately below it.
+ * Mode 0 loads tags 0x0030 (register 2 empty, the rest "valid") with FLDENV,
+ * mode 1 runs MOVD from MM2. Then it makes syscall nr(a1, a2) and resets the
+ * FPU.
+ */
+static const uint64_t x87_inf_bits = 0x7ff0000000000000ULL;
+#define X87_TAGS_FLDENV 0x4476
+#define X87_TAGS_MMX 0x4446
+
+static void x87_mixed_tags_then(uint32_t mode, uint32_t nr, uint32_t a1, uint32_t a2)
+{
+	uint32_t env[7];
+	__asm__ volatile(
+		"fninit\n\t"
+		"fldz\n\tfld1\n\tfldz\n\tfld1\n\tfldz\n\tfld1\n\tfldz\n\t"
+		"fldl (%%esi)\n\t"
+		"testl %%edx, %%edx\n\t"
+		"jnz 1f\n\t"
+		"fnstenv (%%edi)\n\t"
+		"movw $0x0030, 8(%%edi)\n\t"
+		"fldenv (%%edi)\n\t"
+		"jmp 2f\n"
+		"1:\tmovd %%mm2, %%edx\n"
+		"2:\tint $0x80\n\t"
+		"emms\n\t"
+		"fninit\n\t"
+		: "+a"(nr), "+d"(mode)
+		: "b"(a1), "c"(a2), "S"(&x87_inf_bits), "D"(env)
+		: "memory");
+}
+
+static volatile uint32_t x87_sig_tag = 0;
+static void x87_tag_handler(int sig, struct siginfo32 *info, void *uctx)
+{
+	(void)sig;
+	(void)info;
+	uint32_t *mctx = (uint32_t *)((char *)uctx + 20);
+	uint32_t *fp = (uint32_t *)(uintptr_t)mctx[19];
+	x87_sig_tag = fp ? fp[2] & 0xffff : 0xdead;
+}
+
+static void x87_tag_word_checks(void)
+{
+	int32_t self = sc80_0(NR_getpid);
+	struct k_sigaction32 sa = { (uint32_t)(uintptr_t)x87_tag_handler, SA_SIGINFO, 0, 0 };
+	sc80_4(NR_rt_sigaction, SIGUSR1, (uint32_t)(uintptr_t)&sa, 0, 8);
+	x87_sig_tag = 0;
+	x87_mixed_tags_then(0, NR_kill, (uint32_t)self, SIGUSR1);
+	check(x87_sig_tag == X87_TAGS_FLDENV, "32-bit signal frame's x87 tag word after FLDENV is classified");
+	x87_sig_tag = 0;
+	x87_mixed_tags_then(1, NR_kill, (uint32_t)self, SIGUSR1);
+	check(x87_sig_tag == X87_TAGS_MMX, "32-bit signal frame's x87 tag word after MMX is classified");
+
+	for (uint32_t mode = 0; mode < 2; mode++) {
+		int32_t pid = sc80_0(NR_fork);
+		if (pid == 0) {
+			if (sc80_4(NR_ptrace, 0, 0, 0, 0))	/* PTRACE_TRACEME */
+				sc80_1(NR_exit_group, 2);
+			x87_mixed_tags_then(mode, NR_kill, (uint32_t)sc80_0(NR_getpid), SIGSTOP);
+			sc80_1(NR_exit_group, 0);
+		}
+		uint32_t fp[27];
+		int st = -1, ok = 0;
+		fp[2] = 0;
+		if (pid > 0 && sc80_4(NR_wait4, (uint32_t)pid, (uint32_t)(uintptr_t)&st, 0, 0) == pid &&
+		    (st & 0xffff) == ((SIGSTOP << 8) | 0x7f)) {
+			ok = sc80_4(NR_ptrace, 14, (uint32_t)pid, 0, (uint32_t)(uintptr_t)fp) == 0;	/* GETFPREGS */
+			sc80_4(NR_ptrace, 7, (uint32_t)pid, 0, 0);	/* PTRACE_CONT */
+		}
+		if (pid > 0)
+			sc80_4(NR_wait4, (uint32_t)pid, (uint32_t)(uintptr_t)&st, 0, 0);
+		check(ok && (fp[2] & 0xffff) == (mode ? X87_TAGS_MMX : X87_TAGS_FLDENV),
+		      mode ? "PTRACE_GETFPREGS x87 tag word after MMX is classified" :
+			     "PTRACE_GETFPREGS x87 tag word after FLDENV is classified");
+	}
+}
+
 static volatile uint32_t th32_ctid = 1;
 static volatile uint32_t th32_gs0 = 0;
 
@@ -899,6 +983,8 @@ __attribute__((used)) void abitest32_main(uint32_t *sp, uint32_t init_flags, uin
 	int fjst = -1;
 	sc80_4(NR_wait4, (uint32_t)fj, (uint32_t)(uintptr_t)&fjst, 0, 0);
 	check(fj > 0 && (fjst & 0x7f) == SIGSYS, "32-bit task's SYSCALL in 64-bit code is seccomp's x86-64");
+
+	x87_tag_word_checks();
 
 	long p64 = sc80_0(NR_fork);
 	int rc64 = -1;

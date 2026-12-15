@@ -124,7 +124,10 @@ the expected output.
 - On an AMD host `edgetest`, `control-audit` and `x87-fp-audit` leave out
   the few cases where AMD CPUs differ from Intel's, which kwemu follows
   (a near call with a 66 prefix, m16:64 far pointers, VEX.W1 VPEXTRD in
-  32-bit code, x87 pointers without a pending exception).
+  32-bit code, x87 pointers without a pending exception), and so does
+  `fault-audit` in `x64-kernel-audit.mjs` (#AC for misaligned
+  unaligned-form SSE and AVX accesses, SYSEXIT in long mode, UD0 without
+  a ModRM byte).
 - The checks run on an x86 host: x86's TSO on an arm64 host (with the SMP
   kernel) and all unaligned atomic interactions are not established.
 - Browsers: only `test/i386/browser.mjs` (Chromium, i386 checks); no

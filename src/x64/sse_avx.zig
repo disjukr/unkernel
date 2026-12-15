@@ -368,7 +368,7 @@ test "x64 alignRight concatenates the whole source lane" {
     try std.testing.expectEqual(@as(u64, 0xffffffffffffff80), out[1]);
 }
 
-fn execSsse3(op: u8, a: [4]u64, b: [4]u64, nbytes: usize) ?[4]u64 {
+pub fn execSsse3(op: u8, a: [4]u64, b: [4]u64, nbytes: usize) ?[4]u64 {
     var out: [4]u64 = @splat(0);
     const lane_bytes: usize = @min(nbytes, 16);
     switch (op) {

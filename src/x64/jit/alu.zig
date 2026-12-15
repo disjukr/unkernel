@@ -538,7 +538,7 @@ fn exactCond(e: *Emit, cc: u4) void {
     if ((cc & 1) != 0) e.op(W.i32_eqz);
 }
 
-const AluDest = union(enum) { gpr: u8, value: u32 };
+pub const AluDest = union(enum) { gpr: u8, value: u32 };
 
 fn getAluDest(e: *Emit, dst: AluDest, size: u8) void {
     switch (dst) {
@@ -770,7 +770,7 @@ fn narrowOverflow(e: *Emit, kind: u8, size: u8) void {
     e.op(W.i64_shl);
 }
 
-fn emitNarrowShift(e: *Emit, dst: u8, kind: u8, size: u8, immediate: ?u64) void {
+fn emitNarrowShift(e: *Emit, dst: AluDest, kind: u8, size: u8, immediate: ?u64) void {
     std.debug.assert(size == 8 or size == 16);
     // Rotates retain SZAP. A variable zero count retains all flags, so
     // materialize the incoming state before either path can reuse locals.
@@ -784,7 +784,7 @@ fn emitNarrowShift(e: *Emit, dst: u8, kind: u8, size: u8, immediate: ?u64) void 
         e.op(W.i32_eqz);
         e.open(W.@"if", W.void_t);
     }
-    getSized(e, dst, size);
+    getAluDest(e, dst, size);
     if (kind == 2) {
         e.k64(64 - size);
         e.op(W.i64_shl);
@@ -814,7 +814,7 @@ fn emitNarrowShift(e: *Emit, dst: u8, kind: u8, size: u8, immediate: ?u64) void 
     e.k64(widthMask(size));
     e.op(W.i64_and);
     e.tee(l_res);
-    cm.setGprSized(e, dst, size);
+    setAluDest(e, dst, size);
 
     if (kind >= 3) {
         e.get(l_res);
@@ -879,18 +879,25 @@ fn emitNarrowShift(e: *Emit, dst: u8, kind: u8, size: u8, immediate: ?u64) void 
 }
 
 fn emitShiftCnt(e: *Emit, dst_reg: u8, kind: u8, size: u8, cnt_imm: ?u64) void {
-    if (size < 32) return emitNarrowShift(e, dst_reg, kind, size, cnt_imm);
-    if (kind >= 3) return emitRotate(e, dst_reg, kind == 4, size, cnt_imm);
+    emitShiftDest(e, .{ .gpr = dst_reg }, kind, size, cnt_imm);
+}
+
+/// SHL (kind 0), SHR, SAR, ROL or ROR (4) of a loaded size-bit value in
+/// local `value`, in place, as the register forms (a count of 1 to 31 or
+/// 63, or CL).
+pub fn emitShiftValue(e: *Emit, value: u32, kind: u8, size: u8, cnt_imm: ?u64) void {
+    emitShiftDest(e, .{ .value = value }, kind, size, cnt_imm);
+}
+
+fn emitShiftDest(e: *Emit, dst: AluDest, kind: u8, size: u8, cnt_imm: ?u64) void {
+    if (size < 32) return emitNarrowShift(e, dst, kind, size, cnt_imm);
+    if (kind >= 3) return emitRotate(e, dst, kind == 4, size, cnt_imm);
     const is_32 = size == 32;
     const sh_mask: u64 = if (is_32) 31 else 63;
 
     if (cnt_imm) |cnt| {
         const sh: u64 = cnt & sh_mask;
-        e.get(cm.localGpr(dst_reg));
-        if (is_32) {
-            e.k64(0xffff_ffff);
-            e.op(W.i64_and);
-        }
+        getAluDest(e, dst, size);
         e.set(lt0);
 
         switch (kind) {
@@ -940,7 +947,7 @@ fn emitShiftCnt(e: *Emit, dst_reg: u8, kind: u8, size: u8, cnt_imm: ?u64) void {
             e.op(W.i64_and);
         }
         e.tee(l_res);
-        e.set(cm.localGpr(dst_reg));
+        setAluDest(e, dst, size);
 
         e.get(cm.l_rflags);
         e.k64(mask_6flags);
@@ -986,11 +993,11 @@ fn emitShiftCnt(e: *Emit, dst_reg: u8, kind: u8, size: u8, cnt_imm: ?u64) void {
     }
 
     exactNow(e);
-    if (is_32) {
-        e.get(cm.localGpr(dst_reg));
+    if (is_32 and dst == .gpr) {
+        e.get(cm.localGpr(dst.gpr));
         e.k64(0xffff_ffff);
         e.op(W.i64_and);
-        e.set(cm.localGpr(dst_reg));
+        e.set(cm.localGpr(dst.gpr));
     }
     e.get(cm.localGpr(state.RCX));
     e.k64(sh_mask);
@@ -1000,11 +1007,7 @@ fn emitShiftCnt(e: *Emit, dst_reg: u8, kind: u8, size: u8, cnt_imm: ?u64) void {
     e.op(W.i64_ne);
     e.open(W.@"if", W.void_t);
 
-    e.get(cm.localGpr(dst_reg));
-    if (is_32) {
-        e.k64(0xffff_ffff);
-        e.op(W.i64_and);
-    }
+    getAluDest(e, dst, size);
     e.set(lt0);
 
     switch (kind) {
@@ -1061,7 +1064,7 @@ fn emitShiftCnt(e: *Emit, dst_reg: u8, kind: u8, size: u8, cnt_imm: ?u64) void {
         e.op(W.i64_and);
     }
     e.tee(l_res);
-    e.set(cm.localGpr(dst_reg));
+    setAluDest(e, dst, size);
 
     e.get(cm.l_rflags);
     e.k64(mask_6flags);
@@ -1107,7 +1110,7 @@ fn emitShiftCnt(e: *Emit, dst_reg: u8, kind: u8, size: u8, cnt_imm: ?u64) void {
     e.close();
 }
 
-fn emitRotate(e: *Emit, dst: u8, right: bool, size: u8, immediate: ?u64) void {
+fn emitRotate(e: *Emit, dst: AluDest, right: bool, size: u8, immediate: ?u64) void {
     // A rotate changes only CF/OF. Materialize preceding lazy arithmetic
     // flags before reusing its temporaries or overwriting the destination.
     exactNow(e);
@@ -1120,14 +1123,20 @@ fn emitRotate(e: *Emit, dst: u8, right: bool, size: u8, immediate: ?u64) void {
         e.op(W.i64_and);
     }
     e.set(lt1);
-    e.get(cm.localGpr(dst));
+    switch (dst) {
+        .gpr => |reg| e.get(cm.localGpr(reg)),
+        .value => |local| e.get(local),
+    }
     if (narrow) e.op(W.i32_wrap);
     e.get(lt1);
     if (narrow) e.op(W.i32_wrap);
     e.op(if (narrow) (if (right) W.i32_rotr else W.i32_rotl) else (if (right) W.i64_rotr else W.i64_rotl));
     if (narrow) e.op(W.i64_ext_u);
     e.tee(l_res);
-    e.set(cm.localGpr(dst));
+    switch (dst) {
+        .gpr => |reg| e.set(cm.localGpr(reg)),
+        .value => |local| e.set(local),
+    }
 
     // Even a zero-count 32-bit rotate zero-extends its destination; it
     // leaves every flag unchanged. The immediate decoder folds that case.

@@ -19,6 +19,8 @@ pub const flags = @import("flags.zig");
 pub const mem = @import("mem.zig");
 pub const branch = @import("branch.zig");
 pub const vec = @import("vec.zig");
+pub const x87 = @import("x87.zig");
+pub const intx = @import("intx.zig");
 
 pub const Op = O.Op;
 pub const C = jc.Jit(@This());
@@ -88,6 +90,7 @@ pub const EmitExt = struct {
     mem: mem.Ext = .{},
     branch: branch.Ext = .{},
     vec: vec.Ext = .{},
+    x87: x87.Ext = .{},
 };
 
 pub const Stale = struct {
@@ -114,7 +117,7 @@ pub const Effects = struct {
     other: bool = true,
 };
 
-pub const Family = enum { alu, mem, branch, vec, none };
+pub const Family = enum { alu, mem, branch, vec, intx, none };
 
 pub fn family(h: H) Family {
     return owner[@intFromEnum(h)];
@@ -123,7 +126,7 @@ pub fn family(h: H) Family {
 const owner: [@typeInfo(H).@"enum".fields.len]Family = blk: {
     var t: [@typeInfo(H).@"enum".fields.len]Family = @splat(.none);
     var seen: [t.len]bool = @splat(false);
-    for (.{ .{ Family.alu, alu.kinds }, .{ Family.mem, mem.kinds }, .{ Family.branch, branch.kinds }, .{ Family.vec, vec.kinds } }) |fk| {
+    for (.{ .{ Family.alu, alu.kinds }, .{ Family.mem, mem.kinds }, .{ Family.branch, branch.kinds }, .{ Family.vec, vec.kinds }, .{ Family.intx, intx.kinds } }) |fk| {
         for (fk[1]) |h| {
             const i = @intFromEnum(h);
             if (seen[i]) @compileError("op kind in two JIT families: " ++ @tagName(h));
@@ -145,6 +148,7 @@ pub fn supported(o: Op) bool {
         .mem => mem.supported(o),
         .branch => branch.supported(o),
         .vec => vec.supported(o),
+        .intx => intx.supported(o),
         .none => (o.h == .generic and jc.table_ok) or o.h == .cross,
     };
 }
@@ -155,7 +159,8 @@ pub fn usage(o: Op) Use {
         .mem => mem.usage(o),
         .branch => branch.usage(o),
         .vec => vec.usage(o),
-        .none => if (o.h == .cross) crossUse(o) else .{},
+        .none => if (o.h == .cross) crossUse(o) else x87.usage(o) orelse vec.mmx.genericUsage(o) orelse .{},
+        .intx => intx.usage(o),
     };
 }
 
@@ -246,6 +251,7 @@ fn crossOp(e: *Emit, o: Op, at: At, raw_off: u16) void {
         .alu => alu.emit(e, inner, at),
         .mem => if (!e.simd and (inner.h == .load_v or inner.h == .store_v)) e.handBack(at.k, at.pc) else mem.emit(e, inner, at),
         .vec => if (!e.simd) e.handBack(at.k, at.pc) else vec.emit(e, inner, at),
+        .intx => intx.emit(e, inner, at),
         .branch, .none => e.handBack(at.k, at.pc),
     }
 }
@@ -263,6 +269,22 @@ pub fn emitOp(e: *Emit, o: Op, k: usize, pc: u64, b: *const Block, self_loop: bo
     mem.beforeOp(e, o);
     const is_simd_op = o.h == .load_v or o.h == .store_v or vec.isSimd(o.h);
     const fam = family(o.h);
+    if (o.h == .generic and e.table) if (x87.form(o)) |f| {
+        if (e.x.stale.any()) {
+            reload(e);
+            e.x.stale = .{};
+        }
+        const raw: [*]const u8 = @ptrCast(ops(e.cpu(), b).ptr + b.n);
+        return x87.emit(e, o, at, f, raw + cur_raw_off);
+    };
+    if (o.h == .generic and e.table) if (vec.mmx.genericForm(o)) |f| if (vec.mmx.genericSupported(f, e.cpu().priv.x64.isa)) {
+        if (e.x.stale.any()) {
+            reload(e);
+            e.x.stale = .{};
+        }
+        const raw: [*]const u8 = @ptrCast(ops(e.cpu(), b).ptr + b.n);
+        return vec.mmx.emitGeneric(e, o, at, f, raw + cur_raw_off);
+    };
     if ((fam == .none and o.h != .cross) or (is_simd_op and !e.simd)) {
         if (e.table) {
             generic(e, o, at, cur_raw_off);
@@ -281,6 +303,7 @@ pub fn emitOp(e: *Emit, o: Op, k: usize, pc: u64, b: *const Block, self_loop: bo
         .mem => mem.emit(e, o, at),
         .branch => branch.emit(e, o, at),
         .vec => vec.emit(e, o, at),
+        .intx => intx.emit(e, o, at),
         .none => crossOp(e, o, at, cur_raw_off),
     }
 }
@@ -307,6 +330,20 @@ pub fn addressRegs(insn: d.Insn) u16 {
 /// FUCOMI(P) (written) and FCMOVcc (read). Anything else: everything.
 pub fn genericEffects(insn: d.Insn) Effects {
     if (vec.genericEffects(insn)) |eff| return eff;
+    // String instructions (ctrl.execString, REP included): RSI, RDI, RCX
+    // and rAX, and the flags (DF, AC; CMPS and SCAS write them).
+    if (!insn.is_vex and insn.map == .one and ((insn.op >= 0xa4 and insn.op <= 0xa7) or insn.op >= 0xaa and insn.op <= 0xaf)) {
+        const regs = cm.xbit(state.RSI) | cm.xbit(state.RDI) | cm.xbit(state.RCX);
+        return .{
+            .gr = regs | cm.xbit(state.RAX),
+            .gw = regs | (if (insn.op == 0xac or insn.op == 0xad) cm.xbit(state.RAX) else 0),
+            .vr = 0,
+            .vw = 0,
+            .fr = true,
+            .fw = insn.op == 0xa6 or insn.op == 0xa7 or insn.op == 0xae or insn.op == 0xaf,
+            .other = false,
+        };
+    }
     if (insn.is_vex or insn.map != .one or insn.op < 0xd8 or insn.op > 0xdf) return .{};
     const reg = insn.isReg();
     const sub = (insn.modrm >> 3) & 7;
@@ -370,6 +407,7 @@ fn generic(e: *Emit, o: Op, at: At, raw_off: u16) void {
     e.k64(pc_va);
     e.callTable(@intFromPtr(&opexec.jitGeneric));
     e.set(cm.l_t);
+    x87.cwChanged(e);
     if (eff.other) mem.segmentsChanged(e);
     if (eff.other or eff.fw) mem.flagsChanged(e);
     e.x.stale.gpr |= eff.gw;
@@ -518,6 +556,7 @@ pub fn beginMember(e: *Emit, o: []const Op) void {
     mem.beginMember(e, o);
     branch.beginMember(e, o);
     vec.beginMember(e, o);
+    x87.beginMember(e);
     if (e.rg != null and e.x.flags.enabled) e.x.alu.kind = .dynamic;
 }
 
