@@ -1765,8 +1765,9 @@ pub var hoist_count: struct { pre: u64 = 0, rg: u64 = 0 } = .{};
 /// the code marks or the segment and AC state: a call into the reference
 /// executor (generic ops, vector ops without host SIMD, 16-byte atomics
 /// without inline stripes), or any op of a kind not listed in `inline_kinds`
-/// (a kind added later counts as one until it is listed there). No TLB
-/// check is reused across one.
+/// (a kind added later counts as one until it is listed there). A generic
+/// op counts as one also where x87.zig or mmx.zig compiles it inline. No
+/// TLB check is reused across one.
 pub fn barrier(e: *const Emit, op: Op) bool {
     if (!inline_kind[@intFromEnum(op.h)]) return true;
     if (!e.simd and (op.h == .load_v or op.h == .store_v or vec.isSimd(op.h))) return true;
@@ -1789,7 +1790,10 @@ const inline_kinds = [_]H{
     .pop_r,     .load_v,  .store_v,  .alu_m,    .alu_mem,    .unary_m,   .imul_m,
     .mul_m,     .atomic,  .cmov_m,   .setcc_m,  .mulx_m,     .bscan_m,
     // vec.zig
-    .vec_op,    .vec_m,   .vec_x,    .fma,      .mmx,
+    .vec_op,    .vec_m,   .vec_x,    .fma,      .mmx,        .vec_f,
+    // intx.zig (jitDiv128 takes values only)
+    .muldiv_r,  .muldiv_m, .shift_m, .rc_r,     .sign_fill,  .bt_r,      .bt_m,
+    .push_i,    .leave,   .movbe_m,  .xchg_rr,  .flag_op,
 };
 
 const inline_kind: [@typeInfo(H).@"enum".fields.len]bool = blk: {

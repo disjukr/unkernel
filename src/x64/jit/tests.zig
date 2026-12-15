@@ -6589,6 +6589,52 @@ test "x64 jit: hoisted self-loop TLB checks keep every access exact" {
     };
 }
 
+test "x64 jit: hoisted self-loop TLB checks around integer and x87 forms" {
+    // loop: mov eax, [rbx]; shl dword [rbx+0x30], 1; bt dword [rbx+0x34], 3;
+    // push 5; pop rcx; add [rbx+0x10], eax; add [rbx+0x14], ecx;
+    // (x87: fld dword [rbx+0x20]; fstp dword [rbx+0x24], a generic op
+    // compiled inline, a barrier;) dec edi; jnz loop; int3
+    const head = [_]u8{ 0x8b, 0x03, 0xd1, 0x63, 0x30, 0x0f, 0xba, 0x63, 0x34, 0x03, 0x6a, 0x05, 0x59, 0x01, 0x43, 0x10, 0x01, 0x4b, 0x14 };
+    const fp = [_]u8{ 0xd9, 0x43, 0x20, 0xd9, 0x5b, 0x24 };
+    for ([_]bool{ false, true }) |compat| for ([_]bool{ false, true }) |x87| for (0..3) |scenario| {
+        var code: [40]u8 = undefined;
+        var n: usize = 0;
+        @memcpy(code[0..head.len], &head);
+        n = head.len;
+        if (x87) {
+            @memcpy(code[n..][0..fp.len], &fp);
+            n += fp.len;
+        }
+        const tail = [_]u8{ 0xff, 0xcf, 0x75, @bitCast(-@as(i8, @intCast(n + 4))), 0xcc };
+        @memcpy(code[n..][0..tail.len], &tail);
+        n += tail.len;
+        var ms: [2]Machine = .{ try Machine.init(t.allocator, compat), try Machine.init(t.allocator, compat) };
+        defer for (&ms) |*m| m.deinit();
+        const before = mem_jit.hoist_count.pre;
+        for (&ms) |*m| {
+            m.setupStack(0x40000);
+            m.code(0x10000, code[0..n]);
+            const data = m.mapPage(0x20000, if (scenario == 1) PTE_R else PTE_R | PTE_W);
+            for (data, 0..) |*x, i| x.* = @truncate(i *% 7 +% 3);
+            m.regs.rip = 0x10000;
+            m.regs.gpr[state.RDI] = 60;
+            // Scenario 2: the shifted operand crosses into an absent page.
+            m.regs.gpr[state.RBX] = if (scenario == 2) 0x20fd0 else 0x20100;
+        }
+        const a = ms[0].run(20000);
+        const b = ms[1].runRef(20000);
+        errdefer std.debug.print("hoisted intx/x87 loop compat={} x87={} scenario={} event={}\n", .{ compat, x87, scenario, a });
+        try expectEqMachines(&ms[0], &ms[1], a, b);
+        if (a == kw.KW_EV_FAULT) try t.expectEqual(ms[1].cpu.ev.access, ms[0].cpu.ev.access);
+        try t.expectEqual(@as(u32, if (scenario == 0) kw.KW_EV_BREAKPOINT else kw.KW_EV_FAULT), a);
+        if (jc.enabled) {
+            try t.expectEqual(@as(u64, 0), jitStats(&ms[0]).fails);
+            // The integer forms take part; the x87 form ends the hoist.
+            if (scenario == 0) try t.expectEqual(!x87, mem_jit.hoist_count.pre > before);
+        }
+    };
+}
+
 test "x64 jit: hoisted region TLB checks keep every access exact" {
     // loop: mov eax, [rbx]; add eax, [rbx+8]; test edi, 1; jz even;
     // mov [rbx+0x10], eax; add dword [rbx+0x14], 3; jmp next;
