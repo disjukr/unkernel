@@ -187,7 +187,13 @@ static void invoke(void (*fn)(uintptr_t), uintptr_t addr) {
     __asm__ volatile("ldmxcsr %0" : : "m"(masked));
 }
 
-int main(void) {
+// With an argument ("amd", x64-kernel-audit.mjs on an AMD host), leaves out
+// what AMD CPUs do otherwise than Intel's, which kwemu follows: #AC for
+// misaligned unaligned-form SSE and AVX accesses, #UD for SYSEXIT in long
+// mode, and UD0 without a ModRM byte.
+int main(int argc, char **argv) {
+    (void)argv;
+    const int amd = argc > 1;
     struct sigaction sa = { .sa_sigaction = handler, .sa_flags = SA_SIGINFO };
     sigemptyset(&sa.sa_mask);
     if (sigaction(SIGSEGV, &sa, 0) || sigaction(SIGFPE, &sa, 0) ||
@@ -215,6 +221,7 @@ int main(void) {
         {"half-load",ac_half_load},{"half-store",ac_half_store},{"extended",ac_extended},{"bcd",ac_bcd},{"env",ac_env},{"gather",ac_gather},{"masked",ac_masked},
     };
     for(unsigned i=0;i<sizeof(alignment)/sizeof(alignment[0]);i++) {
+        if(amd&&(alignment[i].fn==ac_vector||alignment[i].fn==ac_vex||alignment[i].fn==ac_half_load||alignment[i].fn==ac_half_store)) continue;
         invoke(alignment[i].fn,(uintptr_t)data+1);
         printf("fault-audit: ac/%s sig=%d code=%d vector=%lu err=%lu rf=%u ac=%u\n",alignment[i].name,caught,caught_code,(unsigned long)caught_trap,(unsigned long)caught_error,(unsigned)(caught_flags>>16)&1,(unsigned)(caught_flags>>18)&1);
     }
@@ -321,6 +328,7 @@ int main(void) {
         {"single-step",single_step},{"step-movss",step_movss},{"overlong",overlong},{"prefixed-int1",prefix_int1},{"prefixed-int3",prefix_int3},
     };
     for (unsigned i = 0; i < sizeof(system)/sizeof(system[0]); ++i) {
+        if (amd && system[i].fn == sysexit) continue;
         invoke(system[i].fn, (uintptr_t)data);
         ok = caught != 0;
         failures += !ok;
@@ -346,8 +354,10 @@ int main(void) {
     if(pages==MAP_FAILED)return 2;
     pages[4094]=0x0f;pages[4095]=0xff;pages[4096]=0xc3;
     if(mprotect(pages+4096,4096,PROT_NONE))return 2;
+    if(!amd) {
     invoke((void(*)(uintptr_t))(pages+4094),0);
     printf("fault-audit: ud0-boundary sig=%d code=%d vector=%lu err=%lu\n",caught,caught_code,(unsigned long)caught_trap,(unsigned long)caught_error);
+    }
     for(unsigned kind=0;kind<3;kind++) {
         invoke(kind==0?load64:kind==1?store64:(void(*)(uintptr_t))(pages+4096),(uintptr_t)(pages+4096));
         printf("fault-audit: protnone/%u sig=%d code=%d addr-match=%u vector=%lu err=%lu\n",kind,caught,caught_code,caught_addr==(uintptr_t)(pages+4096),(unsigned long)caught_trap,(unsigned long)caught_error);
