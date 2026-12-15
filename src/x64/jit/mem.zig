@@ -2,6 +2,7 @@
 // Copyright (C) 2026 Jeremy Su
 // Copyright (C) 2026 Gabriel Pérez
 const std = @import("std");
+const builtin = @import("builtin");
 const ops = @import("../ops.zig");
 const state = @import("../state.zig");
 const jc = @import("../../emu/jitcore.zig");
@@ -46,6 +47,16 @@ pub const Ext = struct {
     planned: bool = false,
     plan: [max_plan_ops]Plan = @splat(.{}),
     head: [max_clusters]Head = @splat(.{}),
+    /// Loop-invariant ranges, l_hoist + s: slots 0 .. n_rg - 1 the
+    /// region's (`beginRegion`, for the whole module), then n_pre of the
+    /// self-loop member being emitted (`loopPreheader`).
+    hoist: [cm.n_hoist]Hoist = @splat(.{}),
+    n_rg: u8 = 0,
+    n_pre: u8 = 0,
+    /// Bit m: region member m is on a cycle of the region's branches.
+    rg_in_loop: u16 = 0,
+    /// The registers of the region's slots.
+    rg_bases: u16 = 0,
     tmp: Tmp = undefined,
 };
 
@@ -155,7 +166,70 @@ fn accessAt(e: *Emit, a: ?Op, stack: i64, at: At, segment: u8, size: u64, writin
             e.addr();
             return p.delta;
         },
+        .hoist_use, .rg_use => {
+            e.get(cm.l_hoist + p.slot);
+            e.addr();
+            return p.delta;
+        },
+        .rg_head => {
+            // The first pass through here in this run of the function checks
+            // the slot's range (l_g bit 16 + slot); later ones reuse it.
+            const bit: u64 = @as(u64, 1) << @intCast(16 + @as(u32, p.slot));
+            e.get(l_g);
+            e.k64(bit);
+            e.op(W.i64_and);
+            e.op(W.i64_eqz);
+            e.open(W.@"if", W.void_t);
+            hoistCheck(e, p.slot, at.k, at.pc);
+            e.get(l_g);
+            e.k64(bit);
+            e.op(W.i64_or);
+            e.set(l_g);
+            e.close();
+            e.get(cm.l_hoist + p.slot);
+            e.addr();
+            return p.delta;
+        },
     }
+}
+
+/// jitcore's l_g: bits 0..15 the members checked in this run of a region's
+/// function, 16 + s the region hoist slot s checked (`beginRegion`).
+const l_g: u32 = cm.l_region + 3;
+
+/// Before op o of a region member: if it is a barrier, or writes the
+/// register of a region slot (in a member on no cycle), the slots are
+/// checked again at their next use (before: the op may leave for another
+/// member).
+pub fn beforeOp(e: *Emit, o: Op) void {
+    const ext = &e.x.mem;
+    if (e.rg == null or ext.n_rg == 0) return;
+    if (!barrier(e, o) and jit.usage(o).write & ext.rg_bases == 0) return;
+    e.get(l_g);
+    e.k64(0xffff);
+    e.op(W.i64_and);
+    e.set(l_g);
+}
+
+/// Check hoist slot s's whole range (handing op k back on a miss) and keep
+/// its host address in l_hoist + s.
+fn hoistCheck(e: *Emit, s: u8, k: usize, pc: u64) void {
+    const h = e.x.mem.hoist[s];
+    if (h.base < 16) {
+        e.get(cm.localGpr(h.base));
+        if (h.off != 0) {
+            e.k64(@bitCast(h.off));
+            e.op(W.i64_add);
+        }
+        if (e.x.is_compat) {
+            e.k64(0xffff_ffff);
+            e.op(W.i64_and);
+        }
+    } else e.k64(@bitCast(h.off));
+    e.set(cm.l_va);
+    e.tlbCheck(k, pc, if (h.write) jc.tlb_w_off else jc.tlb_r_off, @as(u64, h.span) + 1);
+    if (e.mem32) e.op(W.i64_ext_u);
+    e.set(cm.l_hoist + s);
 }
 
 pub fn usage(o: Op) Use {
@@ -203,6 +277,7 @@ pub fn beginMember(e: *Emit, o: []const Op) void {
     e.x.seg_known = 0;
     e.x.ac_known = false;
     e.x.mem.planned = false;
+    e.x.mem.n_pre = 0;
 }
 
 pub fn sync(e: *Emit) void {
@@ -549,7 +624,9 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
                     3 => e.mem(W.i64_load, 0, off),
                 }
             }
-            cm.setGprSized(e, o.d, o.sz);
+            // A zero-extending load already clears the upper half of a
+            // 32-bit destination.
+            if (o.h == .load_u and o.sz == 32 and wlog < 3) e.set(cm.localGpr(o.d)) else cm.setGprSized(e, o.d, o.sz);
         },
         .alu_m => {
             const size: u64 = o.sz >> 3;
@@ -1284,19 +1361,46 @@ fn storeOp(size: u64) u8 {
 // add their distance to it. A head whose range misses (another page, a
 // fault, a store into code) hands its op back before anything changed, as
 // an access of its own would, and the decoded executor runs the rest.
-// Nothing in a member changes the data TLB but a generic call: clusters
-// do not span one (an epoch). FS/GS operands, indexed operands and 64-bit
-// code with 32-bit addresses are not clustered. Compatibility mode tracks
-// values modulo 2^32: a range that wraps past 4 GiB ends in a page the TLB
-// never holds for it, so its head hands back.
+// Nothing in a member changes the data TLB but a generic call (`barrier`):
+// clusters do not span one (an epoch). FS/GS operands, indexed operands and
+// 64-bit code with 32-bit addresses are not clustered. Compatibility mode
+// tracks values modulo 2^32: a range that wraps past 4 GiB ends in a page
+// the TLB never holds for it, so its head hands back.
+//
+// Loop-invariant ranges (a register no op of the loop writes, plus offsets
+// within max_span_hoist bytes, or one constant page) are checked once per
+// loop instead (l_hoist): a self-loop's before its `loop` (`loopPreheader`;
+// ranges of accesses before its second side exit, writes before its first),
+// and in a v1 region, the first time a member on a cycle reaches it in a
+// run of the function or since the last barrier op or write of its register
+// (`beginRegion`, a bit of l_g per slot). Nothing compiled changes the data TLB, the code
+// marks or the segment and AC state while the function runs; an interrupt
+// or another CPU's code publication stops it at the next poll, and the next
+// run checks again. In compatibility mode the preheader also makes the
+// segment and AC tests of the loop's accesses (seg_known, ac_known). A
+// range that crosses a page end misses on every pass.
 
 const max_plan_ops = 64;
 const max_clusters = 16;
 const max_span_seg: i64 = 512;
 const max_span_xseg: i64 = 256;
 const max_sym_off: i64 = 0x1000_0000;
+const max_span_hoist: i64 = 128;
+/// Region slots; the rest are left to self-loop members' preheaders.
+const max_rg_hoist = cm.n_hoist - 2;
 
-const Mode = enum(u2) { normal, head, use };
+const Mode = enum(u3) { normal, head, use, hoist_use, rg_head, rg_use };
+
+/// A loop-invariant range: register `base` (at the loop's or member's
+/// start; 16: none, `off` is a page's address) plus `off`, `span` + 1
+/// bytes, checked for writing if `write`.
+const Hoist = struct {
+    base: u8 = 16,
+    off: i64 = 0,
+    span: u16 = 0,
+    write: bool = false,
+    hits: u16 = 0,
+};
 
 const Plan = struct {
     mode: Mode = .normal,
@@ -1359,7 +1463,10 @@ const Tmp = struct {
     syms: [16]Sym,
     nodes: [max_plan_ops]Node,
     clusters: [max_clusters]Cluster,
+    cands: [max_cands]Hoist,
 };
+
+const max_cands = 16;
 
 /// What an op accesses: `base` (16: a constant address `addr`) plus `disp`,
 /// `size` bytes, a write or a read.
@@ -1494,7 +1601,9 @@ pub fn planMember(e: *Emit, o: []const Op, b: *const kwemu.Block) void {
     ext.planned = true;
     ext.plan = @splat(.{});
     const n = @min(o.len, max_plan_ops);
-    if (n < 2) return;
+    const in_rg_loop = if (e.rg) |rg| ext.n_rg != 0 and ext.rg_in_loop & (@as(u16, 1) << @intCast(rg.cur)) != 0 else false;
+    if (n < 2 and ext.n_pre == 0 and !in_rg_loop) return;
+    var rg_seen: u8 = 0;
     const compat = jit.branch.isCompatBlock(b);
     const t = &ext.tmp;
     const syms = &t.syms;
@@ -1510,13 +1619,17 @@ pub fn planMember(e: *Emit, o: []const Op, b: *const kwemu.Block) void {
         defer pc = jit.nextPc(op, pc);
         // Generic calls (also vector ops without host SIMD, jit/emit.zig
         // emitOp) end the epoch and take no plan.
-        if (jit.family(op.h) == .none or (!e.simd and (op.h == .load_v or op.h == .store_v or vec.isSimd(op.h))) or (!v16_inline and isV16Atomic(op))) {
+        if (barrier(e, op)) {
             epoch +|= 1;
             for (0..16) |r| fresh(syms, @intCast(r), &next_id);
+            // It forgets the region's checks (`beforeOp`).
+            rg_seen = 0;
             continue;
         }
         if (descOf(op, pc, compat)) |d| {
-            if (d.base == 16) {
+            if (hoistPlan(ext, syms, d, compat, in_rg_loop, &rg_seen)) |hp| {
+                ext.plan[k] = hp;
+            } else if (d.base == 16) {
                 if ((d.addr & 0xfff) + d.size <= 4096) {
                     nodes[k] = .{ .eligible = true, .write = d.write, .is_const = true, .size = d.size, .seg = seg, .epoch = epoch, .const_addr = d.addr };
                     mem_count += 1;
@@ -1630,5 +1743,262 @@ pub fn planMember(e: *Emit, o: []const Op, b: *const kwemu.Block) void {
             .cluster = head_of[nd.cluster],
             .delta = if (c.is_const) @intCast(nd.const_addr & 0xfff) else @intCast(nd.eff_off - c.min_off),
         };
+    }
+}
+
+// ---- loop-invariant TLB checks ---------------------------------------------
+
+/// Tests: the slots planned so far (preheaders, regions).
+pub var hoist_count: struct { pre: u64 = 0, rg: u64 = 0 } = .{};
+
+/// Whether op may run code outside the module that changes the data TLB,
+/// the code marks or the segment and AC state: a call into the reference
+/// executor (generic ops, vector ops without host SIMD, 16-byte atomics
+/// without inline stripes), or any op of a kind not listed in `inline_kinds`
+/// (a kind added later counts as one until it is listed there). No TLB
+/// check is reused across one.
+pub fn barrier(e: *const Emit, op: Op) bool {
+    if (!inline_kind[@intFromEnum(op.h)]) return true;
+    if (!e.simd and (op.h == .load_v or op.h == .store_v or vec.isSimd(op.h))) return true;
+    return !v16_inline and isV16Atomic(op);
+}
+
+/// The op kinds whose compiled forms are inline code (or call only helpers
+/// that touch neither the TLB nor the code marks: jitFma reads its operand
+/// through the checked host address).
+const inline_kinds = [_]H{
+    // alu.zig
+    .nop,       .mov_rr,  .mov_ri,   .movzx_rr, .movsx_rr,   .alu_rr,    .alu_ri,
+    .test_rr,   .test_ri, .shift_ri, .shift_rc, .imul_rr,    .imul_ri,   .mul_r,
+    .neg_not_r, .inc_dec_r, .cmov_rr, .setcc_r, .shd_r,      .bscan_r,   .bit_r,
+    // branch.zig
+    .jcc_exit,  .jcc_side, .jmp_f,   .call_f,   .ret_op,     .jmp_r,     .call_r,
+    .jmp_m,     .call_m,  .goto,
+    // mem.zig
+    .lea_m,     .load_u,  .load_s,   .store_r,  .store_i,    .push_r,    .push_m,
+    .pop_r,     .load_v,  .store_v,  .alu_m,    .alu_mem,    .unary_m,   .imul_m,
+    .mul_m,     .atomic,  .cmov_m,   .setcc_m,  .mulx_m,     .bscan_m,
+    // vec.zig
+    .vec_op,    .vec_m,   .vec_x,    .fma,      .mmx,
+};
+
+const inline_kind: [@typeInfo(H).@"enum".fields.len]bool = blk: {
+    var t: [@typeInfo(H).@"enum".fields.len]bool = @splat(false);
+    for (inline_kinds) |h| t[@intFromEnum(h)] = true;
+    break :blk t;
+};
+
+/// Access d (its base register's value in `syms`) within a hoisted range:
+/// its plan. Region slots apply to members on a cycle (`in_rg_loop`); the
+/// first access of a slot in the member checks it (`seen`).
+fn hoistPlan(ext: *Ext, syms: *const [16]Sym, d: Desc, compat: bool, in_rg_loop: bool, seen: *u8) ?Plan {
+    const r = rangeOf(syms, d, compat) orelse return null;
+    // The preheader's slots first: a use of one costs nothing per pass.
+    for (0..ext.n_rg + ext.n_pre) |i| {
+        const s = (i + ext.n_rg) % (ext.n_rg + ext.n_pre);
+        if (s < ext.n_rg and !in_rg_loop) continue;
+        const h = ext.hoist[s];
+        if (h.base != r.base) continue;
+        if (r.off < h.off or r.off + @as(i64, d.size) - 1 > h.off + @as(i64, h.span)) continue;
+        const delta: u16 = @intCast(r.off - h.off);
+        if (s < ext.n_rg) {
+            // Region slots: reads and writes apart, so that no read path
+            // checks for a write it does not make.
+            if (h.write != d.write) continue;
+            const bit = @as(u8, 1) << @intCast(s);
+            const first = seen.* & bit == 0;
+            seen.* |= bit;
+            return .{ .mode = if (first) .rg_head else .rg_use, .slot = @intCast(s), .delta = delta };
+        }
+        if (d.write and !h.write) continue;
+        return .{ .mode = .hoist_use, .slot = @intCast(s), .delta = delta };
+    }
+    return null;
+}
+
+/// Access d as a hoistable position: an original register (the value at
+/// the member's or pass's start) plus an offset, or a constant page (base
+/// 16, off its address) the access does not leave.
+fn rangeOf(syms: *const [16]Sym, d: Desc, compat: bool) ?struct { base: u8, off: i64 } {
+    const addr: u64 = if (d.base == 16) d.addr else blk: {
+        const sv = syms[d.base];
+        if (sv.kind == .reg_off) {
+            if (sv.root >= 16 or !inRange(d.disp) or !inRange(sv.off + d.disp)) return null;
+            return .{ .base = @intCast(sv.root), .off = sv.off + d.disp };
+        }
+        const v = sv.val +% @as(u64, @bitCast(d.disp));
+        break :blk if (compat) v & 0xffff_ffff else v;
+    };
+    if ((addr & 0xfff) + d.size > 4096) return null;
+    return .{ .base = 16, .off = @bitCast(addr) };
+}
+
+/// Add access d to the candidate ranges (constant pages whole, register
+/// ranges up to max_span_hoist bytes). `join_write`: a read may share a
+/// write range, and a read range becomes one for a write.
+fn addCand(c: []Hoist, n: *usize, base: u8, off: i64, size: u8, write: bool, join_write: bool) void {
+    const page = base == 16;
+    const lo0 = if (page) off & ~@as(i64, 0xfff) else off;
+    const hi0 = if (page) lo0 + 0xfff else off + @as(i64, size) - 1;
+    for (c[0..n.*]) |*h| {
+        if (h.base != base) continue;
+        if (h.write != write and !join_write) continue;
+        const lo = @min(h.off, lo0);
+        const hi = @max(h.off + @as(i64, h.span), hi0);
+        if (hi - lo > (if (page) 0xfff else max_span_hoist)) continue;
+        h.off = lo;
+        h.span = @intCast(hi - lo);
+        h.write = h.write or write;
+        h.hits +|= 1;
+        return;
+    }
+    if (n.* == c.len) return;
+    c[n.*] = .{ .base = base, .off = lo0, .span = @intCast(hi0 - lo0), .write = write, .hits = 1 };
+    n.* += 1;
+}
+
+/// Move the `max` most used candidates to ext.hoist[first..]: their count.
+fn pick(ext: *Ext, c: []Hoist, first: usize, max: usize) u8 {
+    var k: usize = 0;
+    while (k < max and first + k < cm.n_hoist) : (k += 1) {
+        var best: ?usize = null;
+        for (c, 0..) |h, i| {
+            if (h.hits != 0 and (best == null or h.hits > c[best.?].hits)) best = i;
+        }
+        const i = best orelse break;
+        ext.hoist[first + k] = c[i];
+        c[i].hits = 0;
+    }
+    return @intCast(k);
+}
+
+/// Before a self-loop's `loop` (b's ops `o`, all compiled): check the
+/// loop-invariant ranges of its accesses once, into l_hoist (after the
+/// region's slots). A miss hands op 0 back: nothing of the pass ran.
+pub fn loopPreheader(e: *Emit, b: *const kwemu.Block, o: []const Op) void {
+    const ext = &e.x.mem;
+    ext.n_pre = 0;
+    const compat = jit.branch.isCompatBlock(b);
+    e.x.is_compat = compat;
+    var written: u16 = 0;
+    for (o) |op| {
+        if (barrier(e, op)) return;
+        written |= jit.usage(op).write;
+    }
+    const t = &ext.tmp;
+    const syms = &t.syms;
+    for (0..16) |r| syms[r] = .{ .kind = .reg_off, .root = @intCast(r), .off = 0 };
+    var next_id: u16 = 16;
+    var n_cand: usize = 0;
+    var side: u8 = 0;
+    var wide = false;
+    var segs: u8 = 0;
+    var pc = b.pc;
+    for (o[0..@min(o.len, max_plan_ops)]) |op| {
+        defer pc = jit.nextPc(op, pc);
+        if (descOf(op, pc, compat)) |d| {
+            if (rangeOf(syms, d, compat)) |r| {
+                const invariant = r.base == 16 or written & cm.xbit(r.base) == 0;
+                if (invariant and side <= @intFromBool(!d.write)) {
+                    addCand(&t.cands, &n_cand, r.base, r.off, d.size, d.write, true);
+                    if (d.size > 1) wide = true;
+                    segs |= if (memorySegment(op) == 3) seg_ss else seg_ds;
+                }
+            }
+        }
+        stepSym(syms, op, compat, &next_id);
+        if (op.h == .jcc_side) side +|= 1;
+    }
+    if (n_cand == 0) return;
+    const at: At = .{ .k = 0, .pc = b.pc, .b = b, .self_loop = true };
+    // The loop's segment and AC tests, once (no barrier in it can change
+    // what they test).
+    if (compat) {
+        if (segs & seg_ds != 0) segGuard(e, at, seg_ds);
+        if (segs & seg_ss != 0) segGuard(e, at, seg_ss);
+    }
+    if (wide) alignmentCheck(e, at, 2);
+    ext.n_pre = pick(ext, t.cands[0..n_cand], ext.n_rg, cm.n_hoist);
+    if (builtin.is_test) hoist_count.pre += ext.n_pre;
+    for (0..ext.n_pre) |i| hoistCheck(e, @intCast(ext.n_rg + i), 0, b.pc);
+}
+
+/// A v1 region (before its members): its hoist slots, for the ranges that
+/// members on a cycle of its branches access off registers no member on a
+/// cycle writes, or in constant pages; none if the members are not all of
+/// one mode. A barrier op, or an op of another member that writes a slot's
+/// register, forgets the checks made (`beforeOp`): the next access of a
+/// slot checks it again.
+pub fn beginRegion(e: *Emit, cpu: *kwemu.Cpu, rg: *const jc.Region, use: Use) void {
+    _ = use;
+    const ext = &e.x.mem;
+    ext.n_rg = 0;
+    ext.rg_in_loop = 0;
+    ext.rg_bases = 0;
+    var writes: [16]u16 = @splat(0);
+    const n_m = rg.n;
+    if (n_m < 2 or n_m > 16) return;
+    const compat = jit.branch.isCompatBlock(rg.block(0));
+    var succ: [16]u16 = @splat(0);
+    for (0..n_m) |m| {
+        const b = rg.block(m);
+        if (jit.branch.isCompatBlock(b) != compat) return;
+        const all = jit.ops(cpu, b);
+        var u: usize = 0;
+        while (u < all.len and jit.supported(all[u])) u += 1;
+        for (all[0..u]) |op| {
+            writes[m] |= jit.usage(op).write;
+            const ed = jit.branch.clusterEdges(op, b);
+            if (ed.all) succ[m] |= @intCast((@as(u32, 1) << @intCast(n_m)) - 1);
+            for (ed.t) |t| if (t) |pc| if (rg.memberAt(pc)) |x| {
+                succ[m] |= @as(u16, 1) << @intCast(x);
+            };
+        }
+        // Falling through to the next instruction's block.
+        if (u == all.len and u != 0 and jit.family(all[u - 1].h) != .branch) {
+            if (rg.memberAt(jit.branch.keyOf(b, jit.branch.stripKey(b.end_pc)))) |x| succ[m] |= @as(u16, 1) << @intCast(x);
+        }
+    }
+    var reach = succ;
+    for (0..n_m) |k| for (0..n_m) |i| {
+        if (reach[i] & (@as(u16, 1) << @intCast(k)) != 0) reach[i] |= reach[k];
+    };
+    var in_loop: u16 = 0;
+    for (0..n_m) |m| {
+        if (reach[m] & (@as(u16, 1) << @intCast(m)) != 0) in_loop |= @as(u16, 1) << @intCast(m);
+    }
+    if (in_loop == 0) return;
+    var written: u16 = 0;
+    for (0..n_m) |m| {
+        if (in_loop & (@as(u16, 1) << @intCast(m)) != 0) written |= writes[m];
+    }
+    const t = &ext.tmp;
+    const syms = &t.syms;
+    var n_cand: usize = 0;
+    for (0..n_m) |m| {
+        if (in_loop & (@as(u16, 1) << @intCast(m)) == 0) continue;
+        const b = rg.block(m);
+        const all = jit.ops(cpu, b);
+        for (0..16) |r| syms[r] = .{ .kind = .reg_off, .root = @intCast(r), .off = 0 };
+        var next_id: u16 = 16;
+        var pc = b.pc;
+        for (all[0..@min(all.len, max_plan_ops)]) |op| {
+            if (!jit.supported(op)) break;
+            defer pc = jit.nextPc(op, pc);
+            if (descOf(op, pc, compat)) |d| {
+                if (rangeOf(syms, d, compat)) |r| {
+                    if (r.base == 16 or written & cm.xbit(r.base) == 0)
+                        addCand(&t.cands, &n_cand, r.base, r.off, d.size, d.write, false);
+                }
+            }
+            stepSym(syms, op, compat, &next_id);
+        }
+    }
+    ext.n_rg = pick(ext, t.cands[0..n_cand], 0, max_rg_hoist);
+    if (builtin.is_test) hoist_count.rg += ext.n_rg;
+    if (ext.n_rg == 0) return;
+    ext.rg_in_loop = in_loop;
+    for (ext.hoist[0..ext.n_rg]) |h| {
+        if (h.base < 16) ext.rg_bases |= cm.xbit(h.base);
     }
 }

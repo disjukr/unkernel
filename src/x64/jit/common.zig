@@ -34,7 +34,11 @@ pub const l_seg: u32 = l_u + n_u;
 /// Host addresses of coalesced TLB checks (mem.zig, planMember).
 pub const l_tlb: u32 = l_seg + 1;
 pub const n_tlb = 5;
-pub const l_vlo_base: u32 = l_tlb + n_tlb;
+/// Host addresses of loop-invariant TLB checks (mem.zig, beginRegion and
+/// loopPreheader).
+pub const l_hoist: u32 = l_tlb + n_tlb;
+pub const n_hoist = 6;
+pub const l_vlo_base: u32 = l_hoist + n_hoist;
 pub const l_vhi_base: u32 = l_vlo_base + 16;
 pub const n_locals: u32 = l_vlo_base;
 pub const l_q: u32 = l_vhi_base + 16;

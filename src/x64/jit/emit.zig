@@ -258,6 +258,9 @@ pub fn emitOp(e: *Emit, o: Op, k: usize, pc: u64, b: *const Block, self_loop: bo
     if (k == 0) mem.planMember(e, ops(e.cpu(), b), b);
     const at: At = .{ .k = k, .pc = pc, .b = b, .self_loop = self_loop };
     if (k == 0 and self_loop and e.x.flags.enabled) e.x.alu.kind = .dynamic;
+    // A region's hoisted checks do not outlive a barrier op or a write of
+    // their registers.
+    mem.beforeOp(e, o);
     const is_simd_op = o.h == .load_v or o.h == .store_v or vec.isSimd(o.h);
     const fam = family(o.h);
     if ((fam == .none and o.h != .cross) or (is_simd_op and !e.simd)) {
@@ -737,6 +740,11 @@ pub fn storePc(e: *Emit) void {
 }
 
 pub const selfLoop = branch.selfLoop;
+pub const loopPreheader = mem.loopPreheader;
+
+pub fn beginRegion(e: *Emit, cpu: *Cpu, rg: *const jc.Region, use: Use) void {
+    mem.beginRegion(e, cpu, rg, use);
+}
 pub const targets = branch.targets;
 pub const clusterEdges = branch.clusterEdges;
 pub const memberTail = branch.memberTail;

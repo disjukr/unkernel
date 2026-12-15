@@ -9,6 +9,7 @@ const state = @import("../state.zig");
 const xrun = @import("../run.zig");
 const tier = @import("../tier.zig");
 const emit_mod = @import("emit.zig");
+const mem_jit = emit_mod.mem;
 
 const Cpu = kwemu.Cpu;
 const Regs = xrun.Regs;
@@ -6514,5 +6515,194 @@ test "x64 jit: BSF and BSR with register and memory sources match the reference"
                 try t.expectEqual(form.h, ms[0].cpu.opArena(O.Op)[ms[0].cpu.opIndex(blk.op) + 1].h);
             }
         }
+    };
+}
+
+test "x64 jit: hoisted self-loop TLB checks keep every access exact" {
+    // loop: mov eax, [rbx]; add eax, [rbx+0x40]; mov [rbx+0x10], eax;
+    // add [rbx+0x14], edx; mov ecx, [0x22010]; add [0x22018], ecx;
+    // cmp edi, esi; je out; mov [rbx+0x20], edi; mov edx, [rbx+0x24];
+    // dec edi; jnz loop; out: int3
+    const code = [_]u8{
+        0x8b, 0x03,
+        0x03, 0x43, 0x40,
+        0x89, 0x43, 0x10,
+        0x01, 0x53, 0x14,
+        0x8b, 0x0c, 0x25, 0x10, 0x20, 0x02, 0x00,
+        0x01, 0x0c, 0x25, 0x18, 0x20, 0x02, 0x00,
+        0x39, 0xf7,
+        0x74, 0x0a,
+        0x89, 0x7b, 0x20,
+        0x8b, 0x53, 0x24,
+        0xff, 0xcf,
+        0x75, 0xd9,
+        0xcc,
+    };
+    for ([_]bool{ false, true }) |compat| for (0..8) |scenario| {
+        if (scenario == 6 and !compat) continue;
+        var ms: [2]Machine = .{ try Machine.init(t.allocator, compat), try Machine.init(t.allocator, compat) };
+        defer for (&ms) |*m| m.deinit();
+        const before = mem_jit.hoist_count.pre;
+        for (&ms) |*m| {
+            m.setupStack(0x40000);
+            m.code(0x10000, &code);
+            const data = m.mapPage(0x20000, if (scenario == 3) PTE_R else PTE_R | PTE_W);
+            for (data, 0..) |*x, i| x.* = @truncate(i *% 5 +% 1);
+            _ = m.mapPage(0x22000, PTE_R | PTE_W);
+            switch (scenario) {
+                // The ranges cross into the next page: mapped, absent.
+                1 => _ = m.mapPage(0x21000, PTE_R | PTE_W),
+                // Stores into the code page (not into the loop).
+                4 => _ = m.mapPage(0x10000, PTE_W),
+                // i386: the range wraps past 4 GiB into page 0.
+                6 => {
+                    _ = m.mapPage(0xffff_f000, PTE_R | PTE_W);
+                    _ = m.mapPage(0, PTE_R | PTE_W);
+                },
+                // Alignment checking on, a misaligned base.
+                7 => m.regs.rflags |= 0x40000,
+                else => {},
+            }
+            m.regs.rip = 0x10000;
+            m.regs.gpr[state.RDI] = 80;
+            m.regs.gpr[state.RSI] = 9;
+            m.regs.gpr[state.RBX] = switch (scenario) {
+                1, 2 => 0x20fd0,
+                4 => 0x10100,
+                6 => 0xffff_ffd0,
+                7 => 0x20101,
+                else => 0x20100,
+            };
+        }
+        const a = ms[0].run(20000);
+        const b = ms[1].runRef(20000);
+        errdefer std.debug.print("hoisted self-loop compat={} scenario={} event={}\n", .{ compat, scenario, a });
+        try expectEqMachines(&ms[0], &ms[1], a, b);
+        if (a == kw.KW_EV_FAULT) try t.expectEqual(ms[1].cpu.ev.access, ms[0].cpu.ev.access);
+        if (scenario == 0) try t.expectEqual(@as(u32, kw.KW_EV_BREAKPOINT), a);
+        if (scenario == 2 or scenario == 3) try t.expectEqual(@as(u32, kw.KW_EV_FAULT), a);
+        if (jc.enabled) {
+            try t.expect(jitStats(&ms[0]).compiles != 0);
+            try t.expectEqual(@as(u64, 0), jitStats(&ms[0]).fails);
+            if (scenario == 0) try t.expect(mem_jit.hoist_count.pre > before);
+        }
+    };
+}
+
+test "x64 jit: hoisted region TLB checks keep every access exact" {
+    // loop: mov eax, [rbx]; add eax, [rbx+8]; test edi, 1; jz even;
+    // mov [rbx+0x10], eax; add dword [rbx+0x14], 3; jmp next;
+    // even: mov ecx, [0x22010]; add [rbx+0x18], ecx;
+    // next: dec edi; jnz loop; int3
+    const code = [_]u8{
+        0x8b, 0x03,
+        0x03, 0x43, 0x08,
+        0xf7, 0xc7, 0x01, 0x00, 0x00, 0x00,
+        0x74, 0x09,
+        0x89, 0x43, 0x10,
+        0x83, 0x43, 0x14, 0x03,
+        0xeb, 0x0a,
+        0x8b, 0x0c, 0x25, 0x10, 0x20, 0x02, 0x00,
+        0x01, 0x4b, 0x18,
+        0xff, 0xcf,
+        0x75, 0xdc,
+        0xcc,
+    };
+    for ([_]bool{ false, true }) |compat| for (0..6) |scenario| {
+        if (scenario == 4 and !compat) continue;
+        var ms: [2]Machine = .{ try Machine.init(t.allocator, compat), try Machine.init(t.allocator, compat) };
+        defer for (&ms) |*m| m.deinit();
+        const before = mem_jit.hoist_count.rg;
+        for (&ms) |*m| {
+            m.setupStack(0x40000);
+            m.code(0x10000, &code);
+            const data = m.mapPage(0x20000, if (scenario == 2) PTE_R else PTE_R | PTE_W);
+            for (data, 0..) |*x, i| x.* = @truncate(i *% 3 +% 7);
+            _ = m.mapPage(0x22000, PTE_R | PTE_W);
+            switch (scenario) {
+                // The read range crosses into the next page.
+                1 => _ = m.mapPage(0x21000, PTE_R | PTE_W),
+                // Stores into the code page (not into the loop).
+                3 => _ = m.mapPage(0x10000, PTE_W),
+                // i386: the ranges wrap past 4 GiB into page 0.
+                4 => {
+                    _ = m.mapPage(0xffff_f000, PTE_R | PTE_W);
+                    _ = m.mapPage(0, PTE_R | PTE_W);
+                },
+                // Alignment checking on, a misaligned base.
+                5 => m.regs.rflags |= 0x40000,
+                else => {},
+            }
+            m.regs.rip = 0x10000;
+            m.regs.gpr[state.RDI] = 3000;
+            m.regs.gpr[state.RBX] = switch (scenario) {
+                1 => 0x20ff8,
+                3 => 0x10100,
+                4 => 0xffff_fff8,
+                5 => 0x20102,
+                else => 0x20100,
+            };
+        }
+        const a = ms[0].run(200000);
+        const b = ms[1].runRef(200000);
+        errdefer std.debug.print("hoisted region compat={} scenario={} event={}\n", .{ compat, scenario, a });
+        try expectEqMachines(&ms[0], &ms[1], a, b);
+        if (a == kw.KW_EV_FAULT) try t.expectEqual(ms[1].cpu.ev.access, ms[0].cpu.ev.access);
+        if (scenario == 0) try t.expectEqual(@as(u32, kw.KW_EV_BREAKPOINT), a);
+        if (scenario == 2) try t.expectEqual(@as(u32, kw.KW_EV_FAULT), a);
+        if (jc.enabled) {
+            try t.expectEqual(@as(u64, 0), jitStats(&ms[0]).fails);
+            if (scenario == 0 and jitStats(&ms[0]).caps & jc.cap_v2 == 0) try t.expect(mem_jit.hoist_count.rg > before);
+        }
+    };
+}
+
+test "x64 jit: region TLB checks are made again after their register changes" {
+    // Two loops of two blocks each (no self-loop): mov edi, 300;
+    // a: mov eax, [rbx]; add [rbx+8], eax; jmp b; b: dec edi; jnz a;
+    // jmp out; out: add rbx, 0x1000; the same loop again; int3. Run again
+    // from the start: once the region has both loops, one run of it
+    // checks rbx's range again in the second.
+    for ([_]bool{ false, true }) |compat| for (0..2) |scenario| {
+        var code: [64]u8 = undefined;
+        var n: usize = 0;
+        const loop = [_]u8{ 0xbf, 0x2c, 0x01, 0x00, 0x00, 0x8b, 0x03, 0x01, 0x43, 0x08, 0xeb, 0x01, 0xcc, 0xff, 0xcf, 0x75, 0xf4, 0xeb, 0x01, 0xcc };
+        const parts = [_][]const u8{ &loop, &.{ 0x81, 0xc3, 0x00, 0x10, 0x00, 0x00 }, &loop, &.{0xcc} };
+        for (parts, 0..) |part, i| {
+            if (!compat and i == 1) {
+                code[n] = 0x48;
+                n += 1;
+            }
+            @memcpy(code[n..][0..part.len], part);
+            n += part.len;
+        }
+        var ms: [2]Machine = .{ try Machine.init(t.allocator, compat), try Machine.init(t.allocator, compat) };
+        defer for (&ms) |*m| m.deinit();
+        for (&ms) |*m| {
+            m.setupStack(0x40000);
+            m.code(0x10000, code[0..n]);
+            for (0..3) |p| {
+                const data = m.mapPage(0x20000 + 0x1000 * p, if (scenario == 1 and p == 1) PTE_R else PTE_R | PTE_W);
+                for (data, 0..) |*x, i| x.* = @truncate(i *% 11 +% p);
+            }
+        }
+        for (0..6) |rep| {
+            for (&ms) |*m| {
+                m.regs.rip = 0x10000;
+                m.regs.gpr[state.RBX] = 0x20100;
+            }
+            const a = ms[0].run(400000);
+            const b = ms[1].runRef(400000);
+            errdefer std.debug.print("region register change compat={} scenario={} rep={} event={}\n", .{ compat, scenario, rep, a });
+            try expectEqMachines(&ms[0], &ms[1], a, b);
+            // Scenario 1: loop_b's page is read-only.
+            try t.expectEqual(@as(u32, if (scenario == 1) kw.KW_EV_FAULT else kw.KW_EV_BREAKPOINT), a);
+        }
+        for (0..3) |p| {
+            const pa = ms[0].slot(0x20000 + 0x1000 * p).* >> 10 << 12;
+            const pb = ms[1].slot(0x20000 + 0x1000 * p).* >> 10 << 12;
+            try t.expectEqualSlices(u8, ms[1].bytes(pb), ms[0].bytes(pa));
+        }
+        if (jc.enabled) try t.expectEqual(@as(u64, 0), jitStats(&ms[0]).fails);
     };
 }
