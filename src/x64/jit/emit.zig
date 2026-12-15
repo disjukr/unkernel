@@ -318,8 +318,34 @@ pub fn genericEffects(insn: d.Insn) Effects {
     };
 }
 
+/// What opexec.jitGeneric may touch for the scalar float ops it runs without
+/// decoding (opexec.jitScalarFp; the reference executor, when it takes
+/// them, touches no more): vector registers, a memory operand's address
+/// registers, CVTSI2SS/SD's GPR source; no flags. Null for other ops.
+pub fn nativeEffects(o: Op) ?Effects {
+    var eff: Effects = .{ .gr = 0, .gw = 0, .vr = 0, .vw = cm.vbit(o.d), .fr = false, .fw = false, .other = false };
+    switch (o.h) {
+        .vec_op => {
+            if ((o.sz & 0x3f) != @intFromEnum(O.VecKind.fp_s)) return null;
+            eff.vr = cm.vbit(o.e >> 4) | cm.vbit(o.e);
+        },
+        .vec_x => {
+            if (!O.isFpX(o)) return null;
+            eff.vr = cm.vbit(o.e >> 4);
+            if ((o.sz & 0x3f) == @intFromEnum(O.VecXKind.fcvtsi)) eff.gr = cm.xbit(o.e) else eff.vr |= cm.vbit(o.e);
+        },
+        .vec_m => {
+            if (!O.vecMemIsFp(o)) return null;
+            eff.vr = cm.vbit(@truncate(o.imm >> 32));
+            eff.gr = mem.memAddrUse(o).read;
+        },
+        else => return null,
+    }
+    return eff;
+}
+
 fn effectsOf(e: *Emit, o: Op, at: At, raw_off: u16) Effects {
-    if (o.h != .generic) return .{};
+    if (o.h != .generic) return nativeEffects(o) orelse .{};
     const first = ops(e.cpu(), at.b).ptr;
     const raw: [*]const u8 = @ptrCast(first + at.b.n);
     const insn = O.unpackGeneric(o, raw + raw_off) orelse return .{};

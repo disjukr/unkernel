@@ -102,7 +102,7 @@ pub const H = enum(u8) {
 };
 
 /// The MMX instructions compiled code runs (jit/mmx.zig); the decoded tier
-/// runs them through the reference executor.
+/// runs them as the reference executor does (opexec.execMmx).
 pub const MmxKind = enum(u7) {
     /// MOVD mm, r/m32 (0F 6E)
     movd_in,
@@ -169,12 +169,8 @@ pub fn mmxMemWrites(o: Op) bool {
     };
 }
 
-/// Only JIT builds make mmx ops: the decoded tier alone runs a generic op
-/// faster (its decode is packed).
-const mmx_ops = @import("../emu/jitcore.zig").enabled;
-
 fn mmxDecode(insn: d.Insn, next_raw: u64, off: u16) ?Dec {
-    if (!mmx_ops or insn.is_vex or insn.map != .of or insn.p_66 or insn.p_f2 or insn.p_f3 or insn.p_lock) return null;
+    if (insn.is_vex or insn.map != .of or insn.p_66 or insn.p_f2 or insn.p_f3 or insn.p_lock) return null;
     if (insn.op == 0x77) return .{ .op = .{ .h = .mmx, .sz = @intFromEnum(MmxKind.emms), .len = insn.len, .off = off }, .ends = false };
     if (!insn.has_modrm) return null;
     const w = insn.rexW();
@@ -2090,6 +2086,19 @@ pub fn vecXMemKind(k: VecXKind) bool {
     };
 }
 
+/// vec_x `o` is a scalar float kind (fpXDecode).
+pub fn isFpX(o: Op) bool {
+    return switch (@as(VecXKind, @enumFromInt(o.sz & 0x3f))) {
+        .fsqrt, .fminmax, .fcvtsi, .fcmp => true,
+        else => false,
+    };
+}
+
+/// vec_m `o` is a scalar float op: fp_s arithmetic or a scalar float vec_x.
+pub fn vecMemIsFp(o: Op) bool {
+    return if (vecMemIsX(o)) isFpX(o) else (o.sz & 0x3f) == @intFromEnum(VecKind.fp_s);
+}
+
 /// The size of vec_x `o`'s r/m operand when it is memory.
 pub fn vecXMemBytes(o: Op) u8 {
     const k: VecXKind = @enumFromInt(o.sz & 0x3f);
@@ -2115,9 +2124,12 @@ pub fn vecXMemBytes(o: Op) u8 {
 // CVTSI2SS/SD (F3/F2 0F 2A) with a register r/m, legacy and VEX.L=0 (vvvv
 // supplies the upper lanes). Memory forms of the first four come through
 // vecMemDecode.
-// The decoded tier runs them through the reference executor; compiled code
-// hands back whenever the result or the MXCSR flags could differ from the
-// wasm computation (jit/vec.zig emitFpX).
+// The decoded tier runs them itself with every MXCSR exception masked (as the
+// reference executor computes them, opexec.execFpX), else through the
+// reference executor; compiled code hands back whenever the result or the
+// MXCSR flags could differ from the wasm computation (jit/vec.zig emitFpX).
+// Without wasm SIMD, compiled code calls opexec.jitGeneric for them, which
+// runs them as the decoded tier does, without decoding them again.
 
 fn fpXDecode(insn: d.Insn, isa: u64, off: u16) ?Dec {
     if (!insn.has_modrm or !insn.isReg() or insn.map != .of) return null;

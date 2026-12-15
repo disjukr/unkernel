@@ -747,8 +747,8 @@ test "x64 jit: widening multiply feature faults and reference-only encodings" {
         }
         const block = try ms[0].cpu.lookupIn(tier.Blocks, 0x10000 | (@as(u64, @intFromBool(compat)) << 63));
         // Supported memory forms compile as vec_m (jit/vec.zig), MMX PMULUDQ
-        // as an mmx op in JIT builds (jit/mmx.zig).
-        const want: O.H = if (tc.event == kw.KW_EV_FAULT) .vec_m else if (jc.enabled and tc.code[0] == 0x0f and tc.code[1] == 0xf4) .mmx else .generic;
+        // as an mmx op (jit/mmx.zig).
+        const want: O.H = if (tc.event == kw.KW_EV_FAULT) .vec_m else if (tc.code[0] == 0x0f and tc.code[1] == 0xf4) .mmx else .generic;
         try t.expectEqual(want, ms[0].cpu.opArena(O.Op)[ms[0].cpu.opIndex(block.op)].h);
         const actual = ms[0].run(100);
         try expectEqMachines(&ms[0], &ms[1], actual, ms[1].runRef(100));

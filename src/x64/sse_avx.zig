@@ -442,7 +442,7 @@ fn execSsse3(op: u8, a: [4]u64, b: [4]u64, nbytes: usize) ?[4]u64 {
     return out;
 }
 
-fn execIntAluVec(op: u8, a: [4]u64, b: [4]u64, nbytes: usize) ?[4]u64 {
+pub fn execIntAluVec(op: u8, a: [4]u64, b: [4]u64, nbytes: usize) ?[4]u64 {
     // One function per opcode row keeps the frame of each small: the
     // whole switch in one function needs several KiB of kernel stack.
     return switch (op >> 4) {

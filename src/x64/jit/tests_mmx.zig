@@ -129,7 +129,7 @@ fn decodeBytes(bytes: []const u8, compat: bool) ?xops.Op {
     return xops.decode(insn, 0x10000, 0, 0, std.math.maxInt(u64)).op;
 }
 
-test "x64 jit mmx: MMX forms decode to mmx ops (JIT builds), others stay generic" {
+test "x64 jit mmx: MMX forms decode to mmx ops, others stay generic" {
     for ([_]bool{ false, true }) |compat| for (forms) |f| for ([_]?u4{ null, 1, 9 }) |rm| {
         if (compat and rm != null and rm.? >= 8) continue;
         if (compat and f.w) continue;
@@ -137,7 +137,7 @@ test "x64 jit mmx: MMX forms decode to mmx ops (JIT builds), others stay generic
         var buf: [16]u8 = undefined;
         const n = encode(&buf, f, rm, compat);
         const o = decodeBytes(buf[0..n], compat) orelse return error.TestUnexpectedResult;
-        const want: ?K = if (jc.enabled) f.kind else null;
+        const want: ?K = f.kind;
         if (want) |k| {
             if (o.h != .mmx or xops.mmxKind(o) != k or xops.mmxIsMem(o) != (rm == null)) {
                 std.debug.print("{x} compat={}: {s}\n", .{ buf[0..n], compat, @tagName(o.h) });
@@ -145,7 +145,7 @@ test "x64 jit mmx: MMX forms decode to mmx ops (JIT builds), others stay generic
             }
         } else try t.expect(o.h != .mmx);
     };
-    if (jc.enabled) try t.expectEqual(xops.H.mmx, decodeBytes(&.{ 0x0f, 0x77 }, false).?.h);
+    try t.expectEqual(xops.H.mmx, decodeBytes(&.{ 0x0f, 0x77 }, false).?.h);
     // prefixed (SSE) forms, LOCK, 16-bit addressing and memory immediate
     // shifts are no mmx ops
     const not_mmx = [_][]const u8{

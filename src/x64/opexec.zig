@@ -6,6 +6,8 @@ const c = @import("state.zig");
 const d = @import("decode.zig");
 const alu = @import("alu.zig");
 const so = @import("simd_ops.zig");
+const sse = @import("sse_avx.zig");
+const x87 = @import("x87.zig");
 const ops = @import("ops.zig");
 const tier = @import("tier.zig");
 const kwemu = @import("../emu/kwemu.zig");
@@ -611,8 +613,158 @@ noinline fn execVecMem(r: *Regs, op: Op, v: [4]u64) void {
     const x = ops.vecMemScratch(op);
     const saved = r.ymm[x];
     r.ymm[x] = v;
-    execVecOp(r, ops.vecMemOp(op, x));
+    if (ops.vecMemIsX(op)) execFpX(r, ops.vecMemOp(op, x)) else execVecOp(r, ops.vecMemOp(op, x));
     r.ymm[x] = saved;
+}
+
+/// Every MXCSR exception is masked: a scalar float op (fp_s arithmetic, a
+/// scalar float vec_x) can raise none, so it runs here as the reference
+/// executor computes it (sse_avx.zig execSimdChecked runs execSimd directly
+/// then). Otherwise the reference runs it and raises #XM exactly.
+inline fn fpMasked(r: *const Regs) bool {
+    return (r.mxcsr & 0x1f80) == 0x1f80;
+}
+
+/// Scalar float vec_x `op` (ops.isFpX) with s2 a register (a GPR for
+/// CVTSI2SS/SD), as sse_avx.zig execSimd: lane 0 from the operation, the rest
+/// of the low 128 bits from s1 (the destination for legacy SSE, vvvv for VEX);
+/// VEX zeroes bits 128-255. Only with every exception masked (fpMasked).
+noinline fn execFpX(r: *Regs, op: Op) void {
+    const is_vex = (op.sz & 0x80) != 0;
+    const dst: u4 = @truncate(op.d);
+    const s2: u4 = @truncate(op.e & 0xf);
+    const is_f64 = (op.imm & 1) != 0;
+    var out = r.ymm[@as(u4, @truncate(op.e >> 4))];
+    const b = r.ymm[s2];
+    switch (@as(ops.VecXKind, @enumFromInt(op.sz & 0x3f))) {
+        .fsqrt => if (is_f64) {
+            out[0] = so.f64Sqrt(r, b[0]);
+        } else setL32(&out, 0, so.f32Sqrt(r, getL32(b, 0))),
+        .fminmax => {
+            const is_max = (op.imm & 2) != 0;
+            if (is_f64) {
+                out[0] = so.f64MinMax(r, out[0], b[0], is_max);
+            } else setL32(&out, 0, so.f32MinMax(r, getL32(out, 0), getL32(b, 0), is_max));
+        },
+        .fcmp => {
+            const pred: u5 = @truncate((op.imm >> 4) & 7);
+            if (is_f64) {
+                out[0] = if (so.f64Cmp(r, out[0], b[0], pred)) 0xffff_ffff_ffff_ffff else 0;
+            } else setL32(&out, 0, if (so.f32Cmp(r, getL32(out, 0), getL32(b, 0), pred)) 0xffff_ffff else 0);
+        },
+        .fcvtsi => {
+            const g = r.gpr[s2];
+            const iv: i64 = if ((op.imm & 2) != 0) @bitCast(g) else @as(i32, @bitCast(@as(u32, @truncate(g))));
+            const neg = iv < 0;
+            const mag: u64 = if (neg) 0 -% @as(u64, @bitCast(iv)) else @bitCast(iv);
+            var fl: u32 = 0;
+            const rm = so.mxcsrRm(r.mxcsr);
+            if (is_f64) {
+                out[0] = c.fpu.F64.fromInt(neg, mag, rm, &fl);
+            } else setL32(&out, 0, c.fpu.F32.fromInt(neg, mag, rm, &fl));
+            so.mergeMxcsr(r, fl);
+        },
+        else => unreachable,
+    }
+    writeVecOut(r, dst, is_vex, false, out);
+}
+
+/// The opcode (0F map) of the MMX arithmetic, logic and count-shift kinds,
+/// for sse_avx.zig execIntAluVec.
+fn mmxOpcode(k: ops.MmxKind) u8 {
+    return switch (k) {
+        .paddq => 0xd4,
+        .psubq => 0xfb,
+        .pmuludq => 0xf4,
+        .pand => 0xdb,
+        .pandn => 0xdf,
+        .por => 0xeb,
+        .pxor => 0xef,
+        .psllq => 0xf3,
+        .psrlq => 0xd3,
+        .paddd => 0xfe,
+        .psubd => 0xfa,
+        .paddb => 0xfc,
+        .paddw => 0xfd,
+        .psubb => 0xf8,
+        .psubw => 0xf9,
+        .punpckldq => 0x62,
+        .punpckhdq => 0x6a,
+        else => unreachable,
+    };
+}
+
+/// MMX op `op` (ops.mmxDecode) as the reference executor (sse_avx.zig
+/// execMmx): a memory operand is read or written before any register
+/// changes, so a fault changes nothing; then every op but EMMS makes all
+/// tags valid and TOS 0, and EMMS empties the tags.
+noinline fn execMmx(s: c.St, op: Op) c.Error!void {
+    const r = s.r;
+    const k = ops.mmxKind(op);
+    if (k == .emms) {
+        r.fpu_tw = 0xffff;
+        return;
+    }
+    const mem = ops.mmxIsMem(op);
+    const va: u64 = if (mem) try c.checkAccessVa(s, calcEa(s, op)) else 0;
+    const dst: u3 = @truncate(op.d);
+    const rm: u3 = @truncate(op.e);
+    switch (k) {
+        .movd_in => x87.setMm(r, dst, if (mem) try c.readMem(s, u32, va) else r.gpr[op.e & 15] & 0xffff_ffff),
+        .movq_in => x87.setMm(r, dst, if (mem) try c.readMem(s, u64, va) else r.gpr[op.e & 15]),
+        .movd_out => if (mem) {
+            try c.writeMem(s, u32, va, @truncate(x87.getMm(r, dst)));
+        } else {
+            r.gpr[op.e & 15] = x87.getMm(r, dst) & 0xffff_ffff;
+        },
+        .movq_out => if (mem) {
+            try c.writeMem(s, u64, va, x87.getMm(r, dst));
+        } else {
+            r.gpr[op.e & 15] = x87.getMm(r, dst);
+        },
+        .mov_load => x87.setMm(r, dst, if (mem) try c.readMem(s, u64, va) else x87.getMm(r, rm)),
+        .mov_store => if (mem) {
+            try c.writeMem(s, u64, va, x87.getMm(r, dst));
+        } else {
+            x87.setMm(r, rm, x87.getMm(r, dst));
+        },
+        // immediate shifts of the r/m register by aux; a count past the lane
+        // width gives 0
+        .psllq_i, .psrlq_i => {
+            const a = x87.getMm(r, rm);
+            const n = op.aux;
+            x87.setMm(r, rm, if (n >= 64) 0 else if (k == .psllq_i) a << @intCast(n) else a >> @intCast(n));
+        },
+        .pslld_i, .psrld_i => {
+            const a = x87.getMm(r, rm);
+            const n = op.aux;
+            var v: u64 = 0;
+            if (n < 32) for (0..2) |i| {
+                const sh: u6 = @intCast(i * 32);
+                const x: u32 = @truncate(a >> sh);
+                v |= @as(u64, if (k == .pslld_i) x << @intCast(n) else x >> @intCast(n)) << sh;
+            };
+            x87.setMm(r, rm, v);
+        },
+        .psllw_i, .psrlw_i => {
+            const a = x87.getMm(r, rm);
+            const n = op.aux;
+            var v: u64 = 0;
+            if (n < 16) for (0..4) |i| {
+                const sh: u6 = @intCast(i * 16);
+                const x: u16 = @truncate(a >> sh);
+                v |= @as(u64, if (k == .psllw_i) x << @intCast(n) else x >> @intCast(n)) << sh;
+            };
+            x87.setMm(r, rm, v);
+        },
+        else => {
+            const b = if (mem) try c.readMem(s, u64, va) else x87.getMm(r, rm);
+            const res = sse.execIntAluVec(mmxOpcode(k), .{ x87.getMm(r, dst), 0, 0, 0 }, .{ b, 0, 0, 0 }, 8) orelse unreachable;
+            x87.setMm(r, dst, res[0]);
+        },
+    }
+    r.fpu_tw = 0;
+    c.x87SetTop(r, 0);
 }
 
 // Vector temporaries otherwise enlarge the central dispatch's Wasm frame,
@@ -1450,7 +1602,7 @@ pub fn runOps(
                 // (scalar float with an exception unmasked: the reference executor raises #XM exactly)
                 if ((o[0].sz & 0x3f) == @intFromEnum(ops.VecKind.fp_s) and (o[0].aux & 8) == 0) {
                     countFp(cpu, r, o[0].aux & 7);
-                    if ((r.mxcsr & 0x1f80) != 0x1f80) {
+                    if (!fpMasked(r)) {
                         if (genericOp(s, o, first_op, raw_base, vpage, cap)) |res| return res;
                         o += 1;
                         continue;
@@ -1458,15 +1610,25 @@ pub fn runOps(
                 }
                 execVecOp(r, o[0]);
             },
-            .vec_x, .fma, .mmx => if (genericOp(s, o, first_op, raw_base, vpage, cap)) |res| return res,
-            .vec_m => if (ops.vecMemIsX(o[0])) {
+            .vec_x => if (ops.isFpX(o[0]) and fpMasked(r)) {
+                execFpX(r, o[0]);
+            } else if (genericOp(s, o, first_op, raw_base, vpage, cap)) |res| return res,
+            .fma => if (genericOp(s, o, first_op, raw_base, vpage, cap)) |res| return res,
+            .mmx => {
+                execMmx(s, o[0]) catch |err| return accessError(s, err, o, cap);
+                if (cpu.priv.smc != 0) {
+                    r.rip = c.maskVa(r, vpage + o[0].off + o[0].len);
+                    return .{ .next = .side, .op = o, .left = cap };
+                }
+            },
+            .vec_m => if (!ops.vecMemIsFp(o[0]) and ops.vecMemIsX(o[0])) {
                 if (genericOp(s, o, first_op, raw_base, vpage, cap)) |res| return res;
             } else {
                 const op = o[0];
-                // VEX scalar float with memory: as vec_op's fp_s above
-                if ((op.sz & 0x3f) == @intFromEnum(ops.VecKind.fp_s)) {
-                    countFp(cpu, r, @as(u8, @truncate(op.imm >> 36)) & 7);
-                    if ((r.mxcsr & 0x1f80) != 0x1f80) {
+                // scalar float with memory: as vec_op's fp_s above
+                if (ops.vecMemIsFp(op)) {
+                    if (!ops.vecMemIsX(op)) countFp(cpu, r, @as(u8, @truncate(op.imm >> 36)) & 7);
+                    if (!fpMasked(r)) {
                         if (genericOp(s, o, first_op, raw_base, vpage, cap)) |res| return res;
                         o += 1;
                         continue;
@@ -1638,6 +1800,9 @@ pub fn jitGeneric(regs_ptr: u64, cpu_ptr: u64, meta: u64, pc_va: u64) callconv(.
     const b = &cpu.priv.blocks[b_idx];
     const first_op = cpu.opArena(Op) + cpu.opIndex(b.op);
     const raw_base: [*]const u8 = @ptrCast(first_op + b.n);
+    if (first_op[k].h != .generic) {
+        if (jitScalarFp(.{ .r = r, .h = &cpu.priv.hart, .m = cpu }, first_op[k], pc_va)) |res| return res;
+    }
     var insn: d.Insn = undefined;
     if (!(first_op[k].h == .generic and ops.unpackInto(first_op[k], raw_base + raw_off, &insn))) {
         var rr: RawReader = .{ .ptr = raw_base + raw_off, .len = len };
@@ -1685,6 +1850,42 @@ pub fn jitGeneric(regs_ptr: u64, cpu_ptr: u64, meta: u64, pc_va: u64) callconv(.
             return 1;
         },
     }
+}
+
+/// The scalar float ops a JIT without wasm SIMD calls jitGeneric for (fp_s
+/// vec_op, scalar float vec_x and vec_m), run as the decoded tier runs them
+/// instead of decoding them again: jitGeneric's result, or null for any
+/// other op, an unmasked MXCSR exception or an interrupt shadow (then the
+/// reference executor runs it). Their effects are jit/emit.zig nativeEffects.
+fn jitScalarFp(s: c.St, op: Op, pc_va: u64) ?u64 {
+    const r = s.r;
+    if (!fpMasked(r) or r.interrupt_shadow != 0) return null;
+    switch (op.h) {
+        .vec_op => {
+            if ((op.sz & 0x3f) != @intFromEnum(ops.VecKind.fp_s)) return null;
+            execVecOp(r, op);
+        },
+        .vec_x => {
+            if (!ops.isFpX(op)) return null;
+            execFpX(r, op);
+        },
+        .vec_m => {
+            if (!ops.vecMemIsFp(op)) return null;
+            const next_pc = c.maskVa(r, pc_va +% op.len);
+            // a fault hands back (as jitGeneric's): the decoded tier raises it
+            const va = c.checkAccessVa(s, calcEa(s, ops.vecMemAddress(op, next_pc, r.is_compat != 0))) catch {
+                s.m.finishSmc();
+                return 1;
+            };
+            const v = readVecMem(s, va, op) catch {
+                s.m.finishSmc();
+                return 1;
+            };
+            execVecMem(r, op, v);
+        },
+        else => return null,
+    }
+    return 0;
 }
 
 /// FMA from compiled code (jit/vec.zig emitFma), with the vector registers
