@@ -1580,7 +1580,9 @@ pub fn runOps(
                     _ = c.gpf(s);
                     return .{ .next = .trap, .op = o, .left = cap };
                 }
-                const v = r.ymm[@truncate(o[0].d)];
+                const full = r.ymm[@truncate(o[0].d)];
+                // sz bit 6: the second qword (MOVHPS) or 16 bytes (VEXTRACTF128)
+                const v: [4]u64 = if ((o[0].sz & 0x40) == 0) full else if ((o[0].sz & 0x3f) == 8) .{ full[1], 0, 0, 0 } else .{ full[2], full[3], 0, 0 };
                 const nsc = o[0].sz & 0x3f;
                 if (nsc == 4) {
                     c.writeMem(s, u32, va, @truncate(v[0])) catch |err| return accessError(s, err, o, cap);
@@ -1613,7 +1615,7 @@ pub fn runOps(
             .vec_x => if (ops.isFpX(o[0]) and fpMasked(r)) {
                 execFpX(r, o[0]);
             } else if (genericOp(s, o, first_op, raw_base, vpage, cap)) |res| return res,
-            .fma => if (genericOp(s, o, first_op, raw_base, vpage, cap)) |res| return res,
+            .fma, .vec_f => if (genericOp(s, o, first_op, raw_base, vpage, cap)) |res| return res,
             .mmx => {
                 execMmx(s, o[0]) catch |err| return accessError(s, err, o, cap);
                 if (cpu.priv.smc != 0) {

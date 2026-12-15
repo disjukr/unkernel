@@ -775,7 +775,8 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
                     e.vlane(cm.S.i32x4_extract_lane, 0);
                     e.mem(W.i32_store, 0, off);
                 } else {
-                    e.vlane(cm.S.i64x2_extract_lane, 0);
+                    // sz bit 6: the second qword (MOVHPS, MOVHPD)
+                    e.vlane(cm.S.i64x2_extract_lane, @intFromBool((o.sz & 0x40) != 0));
                     e.mem(W.i64_store, 0, off);
                 }
                 return;
@@ -789,7 +790,8 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
             if (atomic16) return store16Atomic(e, at, off, o.d);
             e.get(lt0);
             e.addr();
-            e.get(cm.vloLoc(o.d));
+            // sz bit 6: the high 16 bytes (VEXTRACTF128 m128)
+            e.get(if ((o.sz & 0x40) != 0) cm.vhiLoc(o.d) else cm.vloLoc(o.d));
             e.vop(cm.S.v128_store);
             e.uleb(0);
             e.uleb(off);
