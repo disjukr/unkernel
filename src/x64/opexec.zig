@@ -10,6 +10,7 @@ const sse = @import("sse_avx.zig");
 const x87 = @import("x87.zig");
 const ops = @import("ops.zig");
 const tier = @import("tier.zig");
+const intops = @import("intops.zig");
 const kwemu = @import("../emu/kwemu.zig");
 const Op = ops.Op;
 const Cpu = kwemu.Cpu;
@@ -141,7 +142,7 @@ inline fn sextVal(v: u64, bits: u8) u64 {
     };
 }
 
-inline fn readGprCode(r: *const Regs, code: u8) u64 {
+pub inline fn readGprCode(r: *const Regs, code: u8) u64 {
     if (code >= 16) return (r.gpr[code - 16] >> 8) & 0xff;
     return r.gpr[code];
 }
@@ -155,7 +156,7 @@ inline fn writeGpr8Code(r: *Regs, code: u8, val: u64) void {
     }
 }
 
-inline fn writeGprSized(r: *Regs, idx: u8, size: u8, val: u64) void {
+pub inline fn writeGprSized(r: *Regs, idx: u8, size: u8, val: u64) void {
     if (size == 8) {
         writeGpr8Code(r, idx, val);
     } else if (size == 16) {
@@ -167,7 +168,7 @@ inline fn writeGprSized(r: *Regs, idx: u8, size: u8, val: u64) void {
     }
 }
 
-inline fn calcEa(s: c.St, op: Op) u64 {
+pub inline fn calcEa(s: c.St, op: Op) u64 {
     const r = s.r;
     const base_code: u8 = op.e & 0x1f;
     const scale: u6 = @truncate((op.e >> 5) & 3);
@@ -186,7 +187,7 @@ inline fn calcEa(s: c.St, op: Op) u64 {
     return c.segmentAddress(s, ops.memSegment(op), addr);
 }
 
-inline fn readScalar(s: c.St, va: u64, size: u8) c.Error!u64 {
+pub inline fn readScalar(s: c.St, va: u64, size: u8) c.Error!u64 {
     return switch (size) {
         8 => try c.readMem(s, u8, va),
         16 => try c.readMem(s, u16, va),
@@ -195,7 +196,7 @@ inline fn readScalar(s: c.St, va: u64, size: u8) c.Error!u64 {
     };
 }
 
-inline fn writeScalar(s: c.St, va: u64, size: u8, value: u64) c.Error!void {
+pub inline fn writeScalar(s: c.St, va: u64, size: u8, value: u64) c.Error!void {
     switch (size) {
         8 => try c.writeMem(s, u8, va, @truncate(value)),
         16 => try c.writeMem(s, u16, va, @truncate(value)),
@@ -1591,7 +1592,9 @@ pub fn runOps(
                     _ = c.gpf(s);
                     return .{ .next = .trap, .op = o, .left = cap };
                 }
-                const v = r.ymm[@truncate(o[0].d)];
+                const full = r.ymm[@truncate(o[0].d)];
+                // sz bit 6: the second qword (MOVHPS) or 16 bytes (VEXTRACTF128)
+                const v: [4]u64 = if ((o[0].sz & 0x40) == 0) full else if ((o[0].sz & 0x3f) == 8) .{ full[1], 0, 0, 0 } else .{ full[2], full[3], 0, 0 };
                 const nsc = o[0].sz & 0x3f;
                 if (nsc == 4) {
                     c.writeMem(s, u32, va, @truncate(v[0])) catch |err| return accessError(s, err, o, cap);
@@ -1624,7 +1627,7 @@ pub fn runOps(
             .vec_x => if (ops.isFpX(o[0]) and fpMasked(r)) {
                 execFpX(r, o[0]);
             } else if (genericOp(s, o, first_op, raw_base, vpage, cap)) |res| return res,
-            .fma => if (genericOp(s, o, first_op, raw_base, vpage, cap)) |res| return res,
+            .fma, .vec_f => if (genericOp(s, o, first_op, raw_base, vpage, cap)) |res| return res,
             .mmx => {
                 execMmx(s, o[0]) catch |err| return accessError(s, err, o, cap);
                 if (cpu.priv.smc != 0) {
@@ -1774,6 +1777,15 @@ pub fn runOps(
             .generic => if (genericOp(s, o, first_op, raw_base, vpage, cap)) |res| return res,
             .cross => if (crossOp(s, o, first_op, raw_base, vpage, cap)) |res| return res,
             .atomic => if (genericOp(s, o, first_op, raw_base, vpage, cap)) |res| return res,
+            .muldiv_r, .muldiv_m, .shift_m, .rc_r, .sign_fill, .bt_r, .bt_m, .push_i, .leave, .movbe_m, .xchg_rr, .flag_op => {
+                const next_pc = c.maskVa(r, vpage + o[0].off + o[0].len);
+                const ex = intops.exec(s, o[0], next_pc) catch |err| return accessError(s, err, o, cap);
+                if (ex == .trap) return .{ .next = .trap, .op = o, .left = cap };
+                if (cpu.priv.smc != 0) {
+                    r.rip = next_pc;
+                    return .{ .next = .side, .op = o, .left = cap };
+                }
+            },
             .step_cross => {
                 return .{ .next = .cross, .op = o, .left = cap };
             },

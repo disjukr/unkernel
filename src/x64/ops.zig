@@ -4,6 +4,8 @@
 const std = @import("std");
 const c = @import("state.zig");
 const d = @import("decode.zig");
+const intops = @import("intops.zig");
+pub const vf = @import("ops_f.zig");
 
 pub const H = enum(u8) {
     nop = 0,
@@ -99,6 +101,22 @@ pub const H = enum(u8) {
     /// operand, the memory operand as alu_m's (aux, imm); aux the count of
     /// an immediate shift.
     mmx,
+    // Integer forms of intops.zig (jit/intx.zig), laid out there.
+    muldiv_r,
+    muldiv_m,
+    shift_m,
+    rc_r,
+    sign_fill,
+    bt_r,
+    bt_m,
+    push_i,
+    leave,
+    movbe_m,
+    xchg_rr,
+    flag_op,
+    /// An SSE/AVX float or float data-movement op (ops_f.zig), laid out as
+    /// vec_op (sz the ops_f.Kind).
+    vec_f,
 };
 
 /// The MMX instructions compiled code runs (jit/mmx.zig); the decoded tier
@@ -469,7 +487,8 @@ pub const VecXKind = enum(u8) {
     /// imm: the blend control
     pblendw = 29,
     vpblendd = 30,
-    /// imm: the mask register (xmm0 for the legacy form)
+    /// imm bits 0-3: the mask register (xmm0 for the legacy form); bits
+    /// 4-5: the element, 0 bytes, 1 dwords (BLENDVPS), 2 qwords (BLENDVPD)
     pblendvb = 31,
     /// imm bits 0-2: 0 BW, 1 BD, 2 BQ, 3 WD, 4 WQ, 5 DQ; bit 3 zero-extend
     pmovx = 32,
@@ -526,16 +545,16 @@ inline fn sextVal(v: u64, bits: u8) u64 {
     };
 }
 
-inline fn gpr8Code(reg: u4, has_rex: bool) u8 {
+pub inline fn gpr8Code(reg: u4, has_rex: bool) u8 {
     if (!has_rex and reg >= 4 and reg < 8) return 16 + (@as(u8, reg) - 4);
     return reg;
 }
 
-inline fn hasFeat(isa: u64, f: c.Feature) bool {
+pub inline fn hasFeat(isa: u64, f: c.Feature) bool {
     return (c.implemented & c.featureBit(f) != 0) and (isa & c.featureBit(f) != 0);
 }
 
-const MemEnc = struct {
+pub const MemEnc = struct {
     e: u8,
     idx_seg: u8,
     disp: u64,
@@ -572,7 +591,7 @@ pub fn memOperand(insn: d.Insn, next_raw: u64) ?Op {
     return .{ .h = .alu_m, .e = me.e, .aux = me.idx_seg, .len = insn.len, .imm = me.disp };
 }
 
-fn encodeMem(insn: d.Insn, next_raw: u64, is_lea: bool) ?MemEnc {
+pub fn encodeMem(insn: d.Insn, next_raw: u64, is_lea: bool) ?MemEnc {
     if (!insn.has_modrm or insn.isReg() or insn.addr_size == 16 or insn.p_lock) return null;
     const m = insn.mod();
     const rm = insn.modrm & 7;
@@ -765,7 +784,7 @@ fn packedSaturation(opcode: u8) u64 {
     };
 }
 
-fn vecOpEnc(d_reg: u4, s1: u4, s2: u4, is_vex: bool, l: u1, kind: VecKind, imm: u64, len: u8, off: u16) Dec {
+pub fn vecOpEnc(d_reg: u4, s1: u4, s2: u4, is_vex: bool, l: u1, kind: VecKind, imm: u64, len: u8, off: u16) Dec {
     const sz: u8 = (@as(u8, @intFromBool(is_vex)) << 7) | (@as(u8, l) << 6) | @intFromEnum(kind);
     return .{
         .op = .{
@@ -782,7 +801,7 @@ fn vecOpEnc(d_reg: u4, s1: u4, s2: u4, is_vex: bool, l: u1, kind: VecKind, imm: 
     };
 }
 
-fn vecMoveMemEnc(insn: d.Insn, next_pc: u64, bytes: u8, store: bool, off: u16) ?Dec {
+pub fn vecMoveMemEnc(insn: d.Insn, next_pc: u64, bytes: u8, store: bool, off: u16) ?Dec {
     const me = encodeMem(insn, next_pc, false) orelse return null;
     return .{
         .op = .{ .h = if (store) .store_v else .load_v, .d = insn.regField(), .e = me.e, .sz = bytes | (if (insn.is_vex) @as(u8, 0x80) else 0), .len = insn.len, .aux = me.idx_seg, .off = off, .imm = me.disp },
@@ -1927,6 +1946,8 @@ pub fn decode(insn: d.Insn, pc: u64, off: u16, raw_off: u16, isa: u64) Dec {
         }
     }
 
+    if (intops.decode(insn, next_raw, off, isa)) |dec| return dec;
+    if (vf.decode(insn, pc, off, isa)) |dec| return dec;
     if (vecXDecode(insn, isa, off)) |dec| return dec;
     if (fpXDecode(insn, isa, off)) |dec| return dec;
     if (fmaDecode(insn, pc, isa, off)) |dec| return dec;
@@ -1972,6 +1993,7 @@ fn isEndingInsn(insn: d.Insn) bool {
 //   imm bits 36-47   the vec_op's imm (and aux, its low byte)
 //   imm bits 48-55   the operand's size in bytes: 1, 2, 4, 8 (broadcasts),
 //                    16 or 32; 16 with L set loads both halves (VBROADCASTx128)
+//   imm bit 56       not a vec_op: a vec_x, or with bit 57 a vec_f
 
 pub fn vecMemKind(k: VecKind) bool {
     return switch (k) {
@@ -1986,16 +2008,21 @@ pub fn vecMemKind(k: VecKind) bool {
     };
 }
 
-/// vec_m `o` runs a vec_x (not a vec_op).
+/// vec_m `o` runs a vec_x or a vec_f (not a vec_op).
 pub fn vecMemIsX(o: Op) bool {
     return (o.imm >> 56) & 1 != 0;
+}
+
+/// vec_m `o` runs a vec_f.
+pub fn vecMemIsF(o: Op) bool {
+    return (o.imm >> 57) & 1 != 0;
 }
 
 /// The vec_op (or vec_x) that vec_m `o` runs, with s2 the register `s2`.
 pub fn vecMemOp(o: Op, s2: u4) Op {
     const param: u64 = (o.imm >> 36) & 0xfff;
     return .{
-        .h = if (vecMemIsX(o)) .vec_x else .vec_op,
+        .h = if (vecMemIsF(o)) .vec_f else if (vecMemIsX(o)) .vec_x else .vec_op,
         .d = o.d,
         .e = (@as(u8, @as(u4, @truncate(o.imm >> 32))) << 4) | s2,
         .sz = o.sz,
@@ -2011,7 +2038,7 @@ pub fn vecMemOp(o: Op, s2: u4) Op {
 /// it), nor VPBLENDVB's mask register.
 pub fn vecMemScratch(o: Op) u4 {
     const s1: u4 = @truncate(o.imm >> 32);
-    const mask: u4 = if (vecMemIsX(o) and (o.sz & 0x3f) == @intFromEnum(VecXKind.pblendvb)) @truncate(o.imm >> 36) else 0;
+    const mask: u4 = if (vecMemIsX(o) and !vecMemIsF(o) and (o.sz & 0x3f) == @intFromEnum(VecXKind.pblendvb)) @truncate(o.imm >> 36) else 0;
     var x: u4 = 1;
     while (x == o.d or x == s1 or x == mask) x += 1;
     return x;
@@ -2047,18 +2074,21 @@ fn vecMemDecode(insn: d.Insn, pc: u64, off: u16, raw_off: u16, isa: u64) ?Dec {
     reg.has_sib = false;
     reg.disp = 0;
     const dec = decode(reg, pc, off, raw_off, isa);
-    if ((dec.op.h != .vec_op and dec.op.h != .vec_x) or dec.ends) return null;
+    if ((dec.op.h != .vec_op and dec.op.h != .vec_x and dec.op.h != .vec_f) or dec.ends) return null;
     const v = dec.op;
-    const is_x = v.h == .vec_x;
+    const is_f = v.h == .vec_f;
+    const is_x = v.h == .vec_x or is_f;
     if ((v.e & 0xf) != rm or (v.e >> 4) == rm or v.d == rm) return null;
-    if (is_x) {
+    if (is_f) {
+        if (!vf.memKind(v)) return null;
+    } else if (is_x) {
         const xk: VecXKind = @enumFromInt(v.sz & 0x3f);
         if (!vecXMemKind(xk) or (xk == .pblendvb and (v.imm & 0xf) == rm)) return null;
     } else if (!vecMemKind(@enumFromInt(v.sz & 0x3f))) return null;
     // fp_s: arithmetic only (VMOVSS/VMOVSD with memory are load_v/store_v)
     if (!is_x and (v.sz & 0x3f) == @intFromEnum(VecKind.fp_s) and (v.aux & 8) != 0) return null;
     const is_vex = (v.sz & 0x80) != 0;
-    const bytes: u8 = if (is_x) vecXMemBytes(v) else switch (@as(VecKind, @enumFromInt(v.sz & 0x3f))) {
+    const bytes: u8 = if (is_f) vf.memBytes(v) else if (is_x) vecXMemBytes(v) else switch (@as(VecKind, @enumFromInt(v.sz & 0x3f))) {
         .fp_s => if ((v.aux & 4) != 0) 8 else 4,
         .vpbroadcastb => 1,
         .vpbroadcastw => 2,
@@ -2077,7 +2107,7 @@ fn vecMemDecode(insn: d.Insn, pc: u64, off: u16, raw_off: u16, isa: u64) ?Dec {
             .len = insn.len,
             .aux = me.idx_seg | (if (aligned) @as(u8, 0x80) else 0),
             .off = off,
-            .imm = disp | (@as(u64, v.e >> 4) << 32) | (v.imm << 36) | (@as(u64, bytes) << 48) | (@as(u64, @intFromBool(is_x)) << 56),
+            .imm = disp | (@as(u64, v.e >> 4) << 32) | (v.imm << 36) | (@as(u64, bytes) << 48) | (@as(u64, @intFromBool(is_x)) << 56) | (@as(u64, @intFromBool(is_f)) << 57),
         },
         .ends = false,
     };
@@ -2085,7 +2115,7 @@ fn vecMemDecode(insn: d.Insn, pc: u64, off: u16, raw_off: u16, isa: u64) ?Dec {
 
 // ---- vec_x: the further vector integer kinds --------------------------------
 
-fn vecXEnc(d_reg: u4, s1: u4, s2: u4, is_vex: bool, l: u1, kind: VecXKind, imm: u64, len: u8, off: u16) Dec {
+pub fn vecXEnc(d_reg: u4, s1: u4, s2: u4, is_vex: bool, l: u1, kind: VecXKind, imm: u64, len: u8, off: u16) Dec {
     var r = vecOpEnc(d_reg, s1, s2, is_vex, l, .vmov, imm, len, off);
     r.op.h = .vec_x;
     r.op.sz = (r.op.sz & 0xc0) | @intFromEnum(kind);
@@ -2225,6 +2255,7 @@ pub fn isFpX(o: Op) bool {
 
 /// vec_m `o` is a scalar float op: fp_s arithmetic or a scalar float vec_x.
 pub fn vecMemIsFp(o: Op) bool {
+    if (vecMemIsF(o)) return false;
     return if (vecMemIsX(o)) isFpX(o) else (o.sz & 0x3f) == @intFromEnum(VecKind.fp_s);
 }
 
