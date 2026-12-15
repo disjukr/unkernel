@@ -2796,18 +2796,89 @@ pub fn Jit(comptime I: type) type {
         /// Add the blocks of b's page that could be members (`candidate`) and have
         /// counted at least threshold >> warm_shift: most of them would get hot
         /// later, one at a time, and each would compile the region again to join
-        /// it (`findRegion`). Probes every pc of the page (A64: instructions are
-        /// 4-byte aligned); runs before the breadth-first search, so a module
-        /// that does not fit the buffer drops cold members first.
+        /// it (`findRegion`), lowest pc first. A64 probes every pc of the page
+        /// (instructions are 4-byte aligned); x86 (`pageWarmSets`) reads the
+        /// block-table sets of the page instead. Runs before the breadth-first
+        /// search, so a module that does not fit the buffer drops cold members
+        /// first.
         fn pageWarm(cpu: *Cpu, b: *const Block, rg: *Region, limit: usize) void {
             const min = cpu.priv.jit.threshold >> warm_shift;
-            const step: u64 = if (@hasDecl(I, "page_step")) I.page_step else 4;
+            if (x86_blocks) return pageWarmSets(cpu, b, rg, limit, min);
+            const step: u64 = 4;
             const base = b.pc & ~@as(u64, 0xfff);
             var pc = base;
             while (pc < base + 4096 and rg.n < limit) : (pc += step) {
                 const i = candidate(cpu, b, pc) orelse continue;
                 if (heatOf(cpu, &cpu.priv.blocks[i]) >= min) addMember(rg, i);
             }
+        }
+
+        /// Tests: the members `pageWarm` adds to a region of `b` holding
+        /// `pre`, and those the probe of every pc of the page (x86: every
+        /// byte) adds, are the same, in the same order.
+        pub fn pageWarmMatchesProbe(cpu: *Cpu, b: *const Block, pre: []const u32, limit: usize) bool {
+            if (!builtin.is_test) @compileError("tests only");
+            var rgs: [2]Region = undefined;
+            for (&rgs) |*rg| {
+                rg.n = pre.len;
+                @memcpy(rg.idx[0..pre.len], pre);
+            }
+            pageWarm(cpu, b, &rgs[0], limit);
+            const min = cpu.priv.jit.threshold >> warm_shift;
+            const step: u64 = if (x86_blocks) 1 else 4;
+            const base = b.pc & ~@as(u64, 0xfff);
+            var pc = base;
+            while (pc < base + 4096 and rgs[1].n < limit) : (pc += step) {
+                const i = candidate(cpu, b, pc) orelse continue;
+                if (heatOf(cpu, &cpu.priv.blocks[i]) >= min) addMember(&rgs[1], i);
+            }
+            return std.mem.eql(u32, rgs[0].idx[0..rgs[0].n], rgs[1].idx[0..rgs[1].n]);
+        }
+
+        /// `pageWarm` for x86, whose blocks start at any byte: probing every pc
+        /// would be 4096 lookups (4 ways each). The pcs of one page (and one
+        /// key space: x86-64, or i386 with bit 63) fall in one aligned run of
+        /// `nsets / 8` sets (`kwemu.blockSetFor`: bits 12-14 of the pc do not
+        /// move inside a page, so the set's top three bits do not; the low ten
+        /// take every value), so reading those sets' ways once finds the same
+        /// blocks; the lowest pcs are added, as the probe in pc order would.
+        fn pageWarmSets(cpu: *Cpu, b: *const Block, rg: *Region, limit: usize, min: u32) void {
+            const ways = kwemu.block_ways;
+            const run = kwemu.page_sets;
+            const first = kwemu.blockSetFor(true, b.pc) / ways & ~@as(usize, run - 1);
+            const want = limit -| rg.n;
+            if (want == 0) return;
+            var sel_pc: [max_members]u64 = undefined;
+            var sel_i: [max_members]u32 = undefined;
+            var n: usize = 0;
+            for (first * ways..(first + run) * ways) |i| {
+                const c = &cpu.priv.blocks[i];
+                if (c.pc >> 12 != b.pc >> 12) continue;
+                const set = i & ~@as(usize, ways - 1);
+                if (kwemu.blockSetFor(true, c.pc) != set) continue;
+                // `candidate` for c's pc: the first way of the set that
+                // matches it decides.
+                if (c.tgen != b.tgen or c.host >> 12 != b.host >> 12) continue;
+                var earlier = false;
+                for (cpu.priv.blocks[set..i]) |*e| {
+                    if (e.pc == c.pc and e.tgen == b.tgen and e.host >> 12 == b.host >> 12) earlier = true;
+                }
+                if (earlier) continue;
+                if (c.jx.st == never or c.jx.st >= compiled or !I.supported(I.ops(cpu, c)[0]) or selfLoop(cpu, c)) continue;
+                if (heatOf(cpu, c) < min) continue;
+                const idx: u32 = @intCast(i);
+                if (std.mem.indexOfScalar(u32, rg.idx[0..rg.n], idx) != null) continue;
+                if (n == want and c.pc >= sel_pc[n - 1]) continue;
+                var k = if (n == want) n - 1 else n;
+                while (k > 0 and sel_pc[k - 1] > c.pc) : (k -= 1) {
+                    sel_pc[k] = sel_pc[k - 1];
+                    sel_i[k] = sel_i[k - 1];
+                }
+                sel_pc[k] = c.pc;
+                sel_i[k] = idx;
+                if (n < want) n += 1;
+            }
+            for (sel_i[0..n]) |i| addMember(rg, i);
         }
 
         /// Reorder `rg.idx[0..rg.n]` in reverse post-order (RPO) over static edges so

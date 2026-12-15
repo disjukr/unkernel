@@ -54,6 +54,8 @@
  *    line by any guest on any CPU (+ ISB), as on hardware with
  *    CTR_EL0.DIC = IDC = 0. A kernel that rewrites code in place must
  *    therefore flush the page (it already must when it changes a mapping).
+ *    x86 code needs no flush or invalidation from its guest: see
+ *    kw_x64_code_written() and kw_x64_sync() (x86 user mode, below).
  *  - Several CPUs: IC IVAU on one CPU is seen by every other CPU at its
  *    next decoded-block boundary (at most 64 instructions later) or kw_run
  *    entry, through a code epoch in kwemu's static data; no kernel action
@@ -87,7 +89,7 @@
 extern "C" {
 #endif
 
-#define KW_ABI_VERSION 9
+#define KW_ABI_VERSION 10
 
 /*
  * A64 register state of one task. Fixed layout (offsets in bytes): x[0..30]
@@ -354,6 +356,39 @@ uint64_t kw_x64_load_segment(struct kw_x64_regs *regs, uint32_t segment, uint32_
  * and their enabled set, as kw_isa_supported() and kw_set_isa() for A64. */
 uint64_t kw_x64_isa_supported(void);
 uint64_t kw_x64_set_isa(struct kw_cpu *cpu, uint64_t isa);
+
+/*
+ * IA32_TSC_AUX of this CPU: what RDTSCP returns in ECX (Linux sets it to
+ * cpu | node << 12, as its vDSO's getcpu reads it). 0 after kw_cpu_init; set
+ * it once per CPU at boot. kw_host_reset keeps it.
+ */
+void kw_x64_set_tsc_aux(struct kw_cpu *cpu, uint32_t tsc_aux);
+
+/*
+ * x86 has no instruction that announces new code (A64: IC IVAU), and on
+ * x86 hardware a write by any agent is seen by the next instruction fetch.
+ * kwemu tracks its guests' stores (Decoded-code cache, above), but not the
+ * kernel's: after the kernel wrote [host, host + len) of linear memory
+ * other than through a flush (copy_to_user and the like, a page-cache
+ * write, process_vm_writev), kw_x64_code_written() makes x86 code decoded
+ * from those bytes be checked against memory again before it runs: on this
+ * CPU at once, on the others at their next decoded-block boundary (or
+ * compiled poll). Call it after the write. Cheap when the bytes hold no
+ * decoded code; harmless for A64 code (which this CPU then checks again
+ * too).
+ */
+void kw_x64_code_written(struct kw_cpu *cpu, uint64_t host, uint64_t len);
+
+/*
+ * Several CPUs (atomics build): call after kw_run returns, before the
+ * kernel acts on its event, while x86 code may be live on another CPU. A
+ * store this CPU's A64 code made into a page with x86 code another CPU
+ * decoded, through a write-TLB entry filled before that CPU decoded it
+ * (memory shared between an arm64 and an x86 task), is then seen by the x86
+ * code (kw_x64_run does this itself on return). One load while no x86 code
+ * is valid anywhere; nothing in a build without atomics.
+ */
+void kw_x64_sync(struct kw_cpu *cpu);
 
 /*
  * Optional JIT tier (-Dkwemu-jit; not part of the ABI version): hot decoded

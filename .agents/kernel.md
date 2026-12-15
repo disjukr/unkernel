@@ -117,7 +117,7 @@ kernel/build.sh patches  # kernel/tools/export-patches.sh: the patches and serie
 warns if they differed, so a header change also needs a kernel commit and
 a patch re-export.
 
-- `KW_ABI_VERSION` is 9. `tlb.c` compares it with `kw_abi_version()` at
+- `KW_ABI_VERSION` is 10. `tlb.c` compares it with `kw_abi_version()` at
   boot and panics on a mismatch. Bump it in both copies on any change to
   the layout or the semantics; the header describes the current contract
   only. A new `KW_ISA_*` bit is an ABI change; implementing an extension
@@ -161,9 +161,18 @@ a patch re-export.
 - Flushes: `flush_tlb_*` and `update_mmu_cache` call
   `kw_flush_tlb_range`/`kw_flush_tlb_all`, `switch_mm` calls `kw_set_pgd`.
   Code the kernel or the host writes (COW copies, page reuse, file data,
-  kwshm) becomes visible only after one of these or a guest IC IVAU. A
-  CPU's own guest stores into decoded code are tracked exactly and need no
-  flush (kw_emu.h, Decoded-code cache).
+  kwshm) becomes visible to A64 code only after one of these or a guest
+  IC IVAU. A CPU's own guest stores into decoded code are tracked exactly
+  and need no flush (kw_emu.h, Decoded-code cache). x86 code has no IC
+  IVAU: while an mm that ran x86 code exists (`kw_x86_mms`, counted at
+  exec and fork, x86_cpu.c), the kernel's writes into user memory call
+  `kw_x64_code_written()`: `copy_to_user`, `clear_user` and `put_user`
+  (fault.c, asm/uaccess.h), and writes through the kernel's mapping that
+  call `flush_dcache_page`/`flush_dcache_folio` after them (file writes,
+  `process_vm_writev`, a generic patch). On SMP the arm64 user loop calls
+  `kw_x64_sync()` after `kw_run()` then (memory shared between an arm64
+  and an x86 task; kwemu.md, x86 code and several CPUs). Not covered:
+  futex ops and the host's writes (kwshm, device DMA) into x86 code.
 - `kw_clear_reservation` runs before every `kw_run()` in
   `user_mode_loop()` (traps.c), as ERET clears the exclusive monitor on
   arm64, so an STXR after a syscall, a fault, an interrupt, a signal or a
@@ -207,7 +216,12 @@ a patch re-export.
   (`kw_x64_run_on()` in entry.S switches `__stack_pointer`; x86_cpu.c):
   32 KiB above an 8 KiB guard whose top word is checked after every
   `kw_x64_run()` and all of it at every slice end (a run that reached the
-  guard kills its task, one past it panics).
+  guard kills its task, one past it panics). One stack per CPU is enough
+  because nothing else runs on the CPU inside `kw_x64_run()`: kwemu calls
+  no kernel function and no suspending import there (only the JIT host's
+  `kw_host_jit_*`). A per-CPU flag (`kw_x64_stack_busy`) checks it: a
+  second entry, or a task switch (`__switch_to()`) while it is set,
+  panics.
 - uaccess (`copy_{to,from}_user`, `clear_user`, futex ops; fault.c) walks
   the user page tables in software and faults pages in;
   `get_user`/`put_user` (asm/uaccess.h) do a single load or store through
@@ -522,9 +536,14 @@ stay arm64's; what x86-64 lays out or numbers differently is in
   the handler's ABI (one set by an i386 sigaction gets the ia32 frame, as
   `SA_IA32_ABI` on x86); sigreturn takes CS and SS from the frame. The
   sigaltstack minimum is x86's 2048.
-- vDSO (mm/sigpage.c): an ELF page whose `__vdso_clock_gettime`,
-  `__vdso_gettimeofday`, `__vdso_time`, `__vdso_getcpu` and
-  `__vdso_clock_getres` make the syscall (AT_SYSINFO_EHDR); a call into
+- vDSO (mm/sigpage.c): an ELF page whose `clock_gettime`,
+  `gettimeofday`, `time`, `getcpu` and `clock_getres`, each also under
+  its `__vdso_` name, make the syscall; laid out as Linux's: every
+  symbol at version LINUX_2.6 (DT_VERDEF, DT_VERSYM; Go's runtime
+  requires them), DT_HASH and DT_GNU_HASH, soname `linux-vdso.so.1`
+  (AT_SYSINFO_EHDR; RDTSCP's
+  TSC_AUX, `cpu | node << 12` set per CPU at boot, agrees with getcpu,
+  x86_cpu.c); a call into
   the vsyscall page (0xffffffffff600000) is emulated (traps.c), through
   seccomp as on x86.
 - ELF: AT_PLATFORM `x86_64`, AT_HWCAP CPUID.1:EDX, AT_MINSIGSTKSZ of

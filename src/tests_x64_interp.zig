@@ -422,17 +422,18 @@ test "x64 REP string: huge counts yield per chunk and resume" {
             if (m.regs.rip != insn_pc) break;
             const done = before - m.regs.gpr[c.RCX];
             errdefer std.debug.print("done={}\n", .{done});
-            try t.expect(done > 0 and done * case.size <= 64 * 1024 and (!case.df or done <= ctrl.rep_chunk));
+            // (3 units an element on the per-element path)
+            try t.expect(done > 0 and done * case.size <= 64 * 1024 and (!case.df or done <= ctrl.rep_chunk / 3 + 1));
         }
         try t.expectEqual(@as(u32, 1), faults);
         // (a forward copy is a bulk one: 64 bytes a unit)
-        try t.expect(calls >= (if (case.df) count / ctrl.rep_chunk else len / (64 * ctrl.rep_chunk)));
+        try t.expect(calls >= (if (case.df) 3 * count / ctrl.rep_chunk else len / (64 * ctrl.rep_chunk)));
         try t.expectEqual(@as(u64, 0), m.regs.gpr[c.RCX]);
         for (0..n_pages) |p| {
             try t.expectEqualSlices(u8, m.mapPage(src + p * 4096, PTE_R), m.mapPage(dst + p * 4096, PTE_R | PTE_W));
         }
-        // The work is charged to the budget, an element (64 bytes of a bulk
-        // copy) per instruction, through Priv.rep_charge, which the loops
+        // The work is charged to the budget, 3 units an element (one per 64
+        // bytes of a bulk copy), through Priv.rep_charge, which the loops
         // take (it stays there when no loop takes it).
         m.regs.gpr[c.RCX] = count;
         m.regs.gpr[c.RSI] = if (case.df) src + len - case.size else src;
@@ -441,7 +442,7 @@ test "x64 REP string: huge counts yield per chunk and resume" {
         const before = m.cpu.icount + m.cpu.priv.x64.rep_charge;
         try t.expectEqual(@as(u32, kw.KW_EV_BREAKPOINT), m.run(reference, 1 << 40));
         const charged = m.cpu.icount + m.cpu.priv.x64.rep_charge - before;
-        try t.expect(charged >= (if (case.df) count else len / 64));
+        try t.expect(charged >= (if (case.df) 3 * count else len / 64));
     };
 }
 
@@ -482,6 +483,118 @@ test "x64 REP string: a pending interrupt is taken between chunks" {
     }
 }
 
+test "x64 REP string: LODS, SCAS and CMPS batches match the per-element model" {
+    // Forward REP LODS/SCAS/CMPS run on host memory a page at a time
+    // (ctrl.repScanBatch). Against a per-element model: random buffers over
+    // three pages, every element size, REPE and REPNE, random alignment and
+    // count, an end condition anywhere (or none), and a missing page.
+    const alu = @import("x64/alu.zig");
+    var prng = std.Random.DefaultPrng.init(0x5ca9);
+    const rnd = prng.random();
+    const src: u64 = 0x100000;
+    const dst: u64 = 0x200000;
+    for (0..600) |iter| {
+        const kind = rnd.uintLessThan(u8, 3); // lods, scas, cmps
+        const lg = rnd.uintLessThan(u6, 4);
+        const step: u64 = @as(u64, 1) << lg;
+        const repz = rnd.boolean();
+        const reference = rnd.boolean();
+        const missing: ?u64 = if (rnd.uintLessThan(u8, 4) == 0) rnd.uintLessThan(u64, 3) else null;
+        var code: [6]u8 = undefined;
+        var n: usize = 0;
+        code[n] = if (repz) 0xf3 else 0xf2;
+        n += 1;
+        if (lg == 1) {
+            code[n] = 0x66;
+            n += 1;
+        }
+        if (lg == 3) {
+            code[n] = 0x48;
+            n += 1;
+        }
+        code[n] = @as(u8, switch (kind) {
+            0 => 0xac,
+            1 => 0xae,
+            else => 0xa6,
+        }) + @intFromBool(lg != 0);
+        code[n + 1] = 0xcc;
+        n += 2;
+        var m = try Machine.init(false);
+        defer m.deinit();
+        errdefer std.debug.print("iter={} kind={} step={} repz={} reference={} missing={?} rcx={x} rsi={x} rdi={x}\n", .{ iter, kind, step, repz, reference, missing, m.regs.gpr[c.RCX], m.regs.gpr[c.RSI], m.regs.gpr[c.RDI] });
+        m.code(0x10000, code[0..n]);
+        var bytes: [2][3 * 4096]u8 = undefined;
+        const fill = rnd.int(u8);
+        @memset(&bytes[0], fill);
+        if (rnd.boolean()) rnd.bytes(bytes[0][rnd.uintLessThan(usize, 3 * 4096)..][0..1]);
+        bytes[1] = bytes[0];
+        for (0..rnd.uintLessThan(usize, 3)) |_| bytes[1][rnd.uintLessThan(usize, 3 * 4096)] ^= 0x10;
+        for (0..3) |p| {
+            @memcpy(m.mapPage(src + p * 4096, PTE_R | PTE_W), bytes[0][p * 4096 ..][0..4096]);
+            @memcpy(m.mapPage(dst + p * 4096, PTE_R | PTE_W), bytes[1][p * 4096 ..][0..4096]);
+        }
+        const so = rnd.uintLessThan(u64, 64);
+        const do_ = rnd.uintLessThan(u64, 64);
+        const count = rnd.uintLessThan(u64, (3 * 4096 - 64) / step);
+        const acc: u64 = @as(u64, fill) * 0x0101_0101_0101_0101;
+        // The model, element by element.
+        var mr: c.Regs = .{};
+        mr.gpr[c.RAX] = if (rnd.boolean()) acc else acc ^ 1;
+        mr.gpr[c.RCX] = count;
+        mr.gpr[c.RSI] = src + so;
+        mr.gpr[c.RDI] = dst + do_;
+        mr.rflags = 0x202;
+        m.regs = mr;
+        m.regs.rip = 0x10000;
+        const mask: u64 = if (step == 8) ~@as(u64, 0) else (@as(u64, 1) << @intCast(step * 8)) - 1;
+        var faulted = false;
+        while (mr.gpr[c.RCX] > 0) {
+            const sa = mr.gpr[c.RSI] - src;
+            const da = mr.gpr[c.RDI] - dst;
+            if (missing) |p| {
+                const hit = (kind != 1 and (sa + step - 1) / 4096 >= p and sa / 4096 <= p) or (kind != 0 and (da + step - 1) / 4096 >= p and da / 4096 <= p);
+                if (hit) {
+                    faulted = true;
+                    break;
+                }
+            }
+            const sv = std.mem.readInt(u64, bytes[0][@intCast(sa)..][0..8], .little) & mask;
+            const dv = std.mem.readInt(u64, bytes[1][@intCast(da)..][0..8], .little) & mask;
+            const size: u8 = @intCast(step * 8);
+            switch (kind) {
+                0 => c.setGpr(&mr, c.RAX, size, false, sv),
+                1 => _ = alu.subWithBorrow(&mr, mr.gpr[c.RAX] & mask, dv, 0, size),
+                else => _ = alu.subWithBorrow(&mr, sv, dv, 0, size),
+            }
+            if (kind != 1) mr.gpr[c.RSI] += step;
+            if (kind != 0) mr.gpr[c.RDI] += step;
+            mr.gpr[c.RCX] -= 1;
+            if (kind != 0 and ((mr.rflags & c.ZF != 0) != repz)) break;
+        }
+        if (missing) |p| {
+            m.unmap(src + p * 4096);
+            m.unmap(dst + p * 4096);
+        }
+        var ev: u32 = undefined;
+        var calls: u32 = 0;
+        while (true) : (calls += 1) {
+            const before = m.regs.gpr[c.RCX];
+            ev = m.run(reference, 1);
+            if (ev != kw.KW_EV_BUDGET or m.regs.rip != 0x10000) break;
+            // One call does at most a chunk (a batch may end a page past it).
+            const done_bytes = (before - m.regs.gpr[c.RCX]) * step;
+            try t.expect(done_bytes > 0 and done_bytes <= @as(u64, if (kind == 0) 64 else 16) * ctrl.rep_chunk + 4096);
+        }
+        try t.expectEqual(@as(u32, if (faulted) kw.KW_EV_FAULT else kw.KW_EV_BUDGET), ev);
+        try t.expectEqual(mr.gpr[c.RCX], m.regs.gpr[c.RCX]);
+        try t.expectEqual(mr.gpr[c.RSI], m.regs.gpr[c.RSI]);
+        try t.expectEqual(mr.gpr[c.RDI], m.regs.gpr[c.RDI]);
+        try t.expectEqual(mr.gpr[c.RAX], m.regs.gpr[c.RAX]);
+        try t.expectEqual(mr.rflags & 0x8d5, m.regs.rflags & 0x8d5);
+        if (!faulted) try t.expectEqual(@as(u64, 0x10000 + n - 1), m.regs.rip);
+    }
+}
+
 /// Runs `code` once at 0x10000 (64-bit) with RAX = `rax`, a writable page
 /// at 0x20000, a read-only one at 0x30000 and nothing at 0x40000; returns
 /// the event.
@@ -519,6 +632,269 @@ test "x64 SSE: misaligned legacy m128 operands raise #GP before #PF" {
         var m = try Machine.init(false);
         defer m.deinit();
         try t.expectEqual(case.ev, runOnce(case.code, case.rax, reference, &m));
+    };
+}
+
+test "x64 SSE: every legacy m128 form that needs alignment checks it" {
+    // The forms of sse_avx.legacyNeedsAlignment, each with a misaligned
+    // operand on a mapped page: #GP (or #UD for an encoding the CPU does not
+    // have), never a completed access, whichever path reads the operand.
+    const Row = struct { map: u8, lo: u8, hi: u8, pps: []const u2 };
+    const rows = [_]Row{
+        .{ .map = 0, .lo = 0x14, .hi = 0x15, .pps = &.{ 0, 1 } },
+        .{ .map = 0, .lo = 0x51, .hi = 0x59, .pps = &.{ 0, 1 } },
+        .{ .map = 0, .lo = 0x5c, .hi = 0x5f, .pps = &.{ 0, 1 } },
+        .{ .map = 0, .lo = 0xc2, .hi = 0xc2, .pps = &.{ 0, 1 } },
+        .{ .map = 0, .lo = 0xc6, .hi = 0xc6, .pps = &.{ 0, 1 } },
+        .{ .map = 0, .lo = 0x12, .hi = 0x12, .pps = &.{2} },
+        .{ .map = 0, .lo = 0x16, .hi = 0x16, .pps = &.{2} },
+        .{ .map = 0, .lo = 0x5a, .hi = 0x5a, .pps = &.{1} },
+        .{ .map = 0, .lo = 0x5b, .hi = 0x5b, .pps = &.{ 0, 1, 2 } },
+        .{ .map = 0, .lo = 0x60, .hi = 0x6d, .pps = &.{1} },
+        .{ .map = 0, .lo = 0x74, .hi = 0x76, .pps = &.{1} },
+        .{ .map = 0, .lo = 0xd1, .hi = 0xd5, .pps = &.{1} },
+        .{ .map = 0, .lo = 0xd8, .hi = 0xdf, .pps = &.{1} },
+        .{ .map = 0, .lo = 0xe0, .hi = 0xe5, .pps = &.{1} },
+        .{ .map = 0, .lo = 0xe8, .hi = 0xef, .pps = &.{1} },
+        .{ .map = 0, .lo = 0xf1, .hi = 0xf6, .pps = &.{1} },
+        .{ .map = 0, .lo = 0xf8, .hi = 0xfe, .pps = &.{1} },
+        .{ .map = 0, .lo = 0x70, .hi = 0x70, .pps = &.{ 1, 2, 3 } },
+        .{ .map = 0, .lo = 0x7c, .hi = 0x7d, .pps = &.{ 1, 3 } },
+        .{ .map = 0, .lo = 0xd0, .hi = 0xd0, .pps = &.{ 1, 3 } },
+        .{ .map = 0, .lo = 0xe6, .hi = 0xe6, .pps = &.{ 1, 3 } },
+        .{ .map = 1, .lo = 0x00, .hi = 0x0b, .pps = &.{1} },
+        .{ .map = 1, .lo = 0x10, .hi = 0x10, .pps = &.{1} },
+        .{ .map = 1, .lo = 0x14, .hi = 0x15, .pps = &.{1} },
+        .{ .map = 1, .lo = 0x17, .hi = 0x17, .pps = &.{1} },
+        .{ .map = 1, .lo = 0x1c, .hi = 0x1e, .pps = &.{1} },
+        .{ .map = 1, .lo = 0x28, .hi = 0x29, .pps = &.{1} },
+        .{ .map = 1, .lo = 0x2b, .hi = 0x2b, .pps = &.{1} },
+        .{ .map = 1, .lo = 0x37, .hi = 0x41, .pps = &.{1} },
+        .{ .map = 1, .lo = 0xdb, .hi = 0xdf, .pps = &.{1} },
+        .{ .map = 1, .lo = 0xc8, .hi = 0xcd, .pps = &.{0} },
+        .{ .map = 2, .lo = 0x08, .hi = 0x09, .pps = &.{1} },
+        .{ .map = 2, .lo = 0x0c, .hi = 0x0f, .pps = &.{1} },
+        .{ .map = 2, .lo = 0x40, .hi = 0x42, .pps = &.{1} },
+        .{ .map = 2, .lo = 0x44, .hi = 0x44, .pps = &.{1} },
+        .{ .map = 2, .lo = 0xdf, .hi = 0xdf, .pps = &.{1} },
+        .{ .map = 2, .lo = 0xcc, .hi = 0xcc, .pps = &.{0} },
+    };
+    var checked: u32 = 0;
+    for (rows) |row| for (row.pps) |pp| for (row.lo..@as(usize, row.hi) + 1) |op| for ([_]bool{ true, false }) |reference| {
+        var code: [8]u8 = undefined;
+        var n: usize = 0;
+        if (pp != 0) {
+            code[n] = ([_]u8{ 0, 0x66, 0xf3, 0xf2 })[pp];
+            n += 1;
+        }
+        code[n] = 0x0f;
+        n += 1;
+        if (row.map != 0) {
+            code[n] = if (row.map == 1) 0x38 else 0x3a;
+            n += 1;
+        }
+        code[n] = @intCast(op);
+        code[n + 1] = 0x08; // xmm1, [rax]
+        n += 2;
+        if (row.map == 2 or (row.map == 0 and (op == 0x70 or op == 0xc2 or op == 0xc6))) {
+            code[n] = 0;
+            n += 1;
+        }
+        errdefer std.debug.print("code={x} reference={}\n", .{ code[0..n], reference });
+        var m = try Machine.init(false);
+        defer m.deinit();
+        const ev = runOnce(code[0..n], 0x20004, reference, &m);
+        try t.expect(ev == kw.KW_EV_GPF or ev == kw.KW_EV_ILLEGAL);
+        checked += @intFromBool(ev == kw.KW_EV_GPF);
+    };
+    try t.expect(checked > 300);
+}
+
+test "x64 encodings: reserved prefixes and opcodes are #UD as on the host" {
+    // The forms up to the valid ones at the end were run on an i7-10700K
+    // (SIGILL or none), which has CLFLUSHOPT and no CLWB, PTWRITE, WAITPKG,
+    // RTM or HLE, as CPUID here reports (CLFLUSHOPT is not reported but
+    // runs as CLFLUSH). Operand: [rax] or xmm1, xmm0.
+    const Case = struct { code: []const u8, ud: bool };
+    const cases = [_]Case{
+        .{ .code = &.{ 0x66, 0x0f, 0xae, 0x30 }, .ud = true }, // clwb
+        .{ .code = &.{ 0x66, 0x0f, 0xae, 0x38 }, .ud = false }, // clflushopt
+        .{ .code = &.{ 0x0f, 0xae, 0x38 }, .ud = false }, // clflush
+        .{ .code = &.{ 0xf3, 0x0f, 0xae, 0x20 }, .ud = true }, // ptwrite
+        .{ .code = &.{ 0xf3, 0x0f, 0xae, 0x30 }, .ud = true },
+        .{ .code = &.{ 0xf3, 0x0f, 0xae, 0x38 }, .ud = true },
+        .{ .code = &.{ 0xf2, 0x0f, 0xae, 0x00 }, .ud = true }, // f2 fxsave
+        .{ .code = &.{ 0x66, 0x0f, 0xae, 0x00 }, .ud = true }, // 66 fxsave
+        .{ .code = &.{ 0x66, 0x0f, 0xae, 0x18 }, .ud = true }, // 66 stmxcsr
+        .{ .code = &.{ 0xf3, 0x0f, 0xae, 0x18 }, .ud = true },
+        .{ .code = &.{ 0xf2, 0x0f, 0xae, 0x38 }, .ud = true }, // f2 clflush
+        .{ .code = &.{ 0x66, 0x0f, 0xae, 0xe8 }, .ud = true }, // 66 lfence
+        .{ .code = &.{ 0xf3, 0x0f, 0xae, 0xe8 }, .ud = true },
+        .{ .code = &.{ 0xf2, 0x0f, 0xae, 0xe8 }, .ud = true },
+        .{ .code = &.{ 0x66, 0x0f, 0xae, 0xf0 }, .ud = true }, // tpause
+        .{ .code = &.{ 0xf3, 0x0f, 0xae, 0xf0 }, .ud = true }, // umonitor
+        .{ .code = &.{ 0xf2, 0x0f, 0xae, 0xf0 }, .ud = true }, // umwait
+        .{ .code = &.{ 0x66, 0x0f, 0xae, 0xf8 }, .ud = true },
+        .{ .code = &.{ 0xf3, 0x0f, 0xae, 0xf8 }, .ud = true },
+        .{ .code = &.{ 0xf2, 0x0f, 0xae, 0xf8 }, .ud = true },
+        .{ .code = &.{ 0x0f, 0xae, 0xe9 }, .ud = false }, // lfence
+        .{ .code = &.{ 0x0f, 0xae, 0xf1 }, .ud = false }, // mfence
+        .{ .code = &.{ 0x0f, 0xae, 0xff }, .ud = false }, // sfence
+        .{ .code = &.{ 0x0f, 0x01, 0xd6 }, .ud = true }, // xtest
+        .{ .code = &.{ 0xf3, 0x0f, 0xfe, 0xc1 }, .ud = true }, // f3 paddd
+        .{ .code = &.{ 0xf2, 0x0f, 0xfe, 0xc1 }, .ud = true },
+        .{ .code = &.{ 0xf3, 0x0f, 0xf8, 0xc1 }, .ud = true },
+        .{ .code = &.{ 0xf2, 0x0f, 0xd5, 0xc1 }, .ud = true },
+        .{ .code = &.{ 0x0f, 0x38, 0x10, 0xc1 }, .ud = true }, // pblendvb without 66
+        .{ .code = &.{ 0x0f, 0x38, 0x17, 0xc1 }, .ud = true }, // ptest without 66
+        .{ .code = &.{ 0xf3, 0x0f, 0x38, 0x10, 0xc1 }, .ud = true },
+        .{ .code = &.{ 0xf3, 0x0f, 0x54, 0xc1 }, .ud = true }, // f3 andps
+        .{ .code = &.{ 0xf3, 0x0f, 0x55, 0xc1 }, .ud = true },
+        .{ .code = &.{ 0xf3, 0x0f, 0x56, 0xc1 }, .ud = true },
+        .{ .code = &.{ 0xf3, 0x0f, 0x57, 0xc1 }, .ud = true },
+        .{ .code = &.{ 0xf2, 0x0f, 0x54, 0xc1 }, .ud = true },
+        .{ .code = &.{ 0xf2, 0x0f, 0x57, 0xc1 }, .ud = true },
+        .{ .code = &.{ 0x66, 0xf3, 0x0f, 0x54, 0xc1 }, .ud = true },
+        .{ .code = &.{ 0xc4, 0xe2, 0x79, 0x10, 0xc1 }, .ud = true }, // VEX.66.0F38 10
+        .{ .code = &.{ 0xc4, 0xe2, 0x79, 0x11, 0xc1 }, .ud = true },
+        .{ .code = &.{ 0xc4, 0xe2, 0x79, 0x12, 0xc1 }, .ud = true },
+        .{ .code = &.{ 0xc4, 0xe2, 0x79, 0x14, 0xc1 }, .ud = true },
+        .{ .code = &.{ 0xc4, 0xe2, 0x79, 0x15, 0xc1 }, .ud = true },
+        .{ .code = &.{ 0xc5, 0xe3, 0xf7, 0xcc }, .ud = true }, // VEX.F2.0F F7 (found by the fault fuzzer)
+        .{ .code = &.{ 0x66, 0x0f, 0xc7, 0x20 }, .ud = true }, // 66 xsavec
+        .{ .code = &.{ 0xf3, 0x0f, 0xc7, 0x20 }, .ud = true },
+        .{ .code = &.{ 0xf2, 0x0f, 0xc7, 0x20 }, .ud = true },
+        .{ .code = &.{ 0xf3, 0x0f, 0x74, 0xc1 }, .ud = true },
+        .{ .code = &.{ 0xf2, 0x0f, 0xf5, 0xc1 }, .ud = true },
+        .{ .code = &.{ 0xf3, 0x0f, 0x60, 0xc1 }, .ud = true },
+        .{ .code = &.{ 0xf3, 0x0f, 0x38, 0x00, 0xc1 }, .ud = true }, // f3 pshufb
+        .{ .code = &.{ 0xf2, 0x0f, 0x38, 0x00, 0xc1 }, .ud = true },
+        .{ .code = &.{ 0xf3, 0x0f, 0x38, 0x20, 0xc1 }, .ud = true },
+        .{ .code = &.{ 0x0f, 0x38, 0x20, 0xc1 }, .ud = true }, // pmovsxbw without 66
+        .{ .code = &.{ 0x0f, 0x38, 0x28, 0xc1 }, .ud = true }, // pmuldq without 66
+        // Valid forms next to them still run.
+        .{ .code = &.{ 0x66, 0x0f, 0xfe, 0xc1 }, .ud = false }, // paddd
+        .{ .code = &.{ 0x0f, 0xfe, 0xc1 }, .ud = false }, // paddd mm
+        .{ .code = &.{ 0x66, 0x0f, 0x38, 0x10, 0xc1 }, .ud = false }, // pblendvb
+        .{ .code = &.{ 0x0f, 0x38, 0x00, 0xc1 }, .ud = false }, // pshufb mm
+        .{ .code = &.{ 0x0f, 0x54, 0xc1 }, .ud = false }, // andps
+        .{ .code = &.{ 0xf3, 0x0f, 0x6f, 0xc1 }, .ud = false }, // movdqu
+        .{ .code = &.{ 0xf3, 0x0f, 0x7e, 0xc1 }, .ud = false }, // movq
+        .{ .code = &.{ 0xf2, 0x0f, 0x70, 0xc1, 0x1b }, .ud = false }, // pshuflw
+        .{ .code = &.{ 0xc4, 0xe2, 0x79, 0x00, 0xc1 }, .ud = false }, // vpshufb
+        .{ .code = &.{ 0xc4, 0xe2, 0x79, 0x17, 0xc1 }, .ud = false }, // vptest
+        .{ .code = &.{ 0xc4, 0xe2, 0x71, 0x98, 0xc2 }, .ud = false }, // vfmadd132ps
+        .{ .code = &.{ 0x66, 0x0f, 0x3a, 0x0f, 0xc1, 0x04 }, .ud = false }, // palignr
+        .{ .code = &.{ 0x0f, 0x3a, 0x0f, 0xc1, 0x04 }, .ud = false }, // palignr mm
+        .{ .code = &.{ 0x0f, 0x3a, 0x0e, 0xc1, 0x04 }, .ud = true }, // pblendw without 66
+    };
+    for (cases) |case| for ([_]bool{ true, false }) |reference| {
+        errdefer std.debug.print("code={x} reference={}\n", .{ case.code, reference });
+        var m = try Machine.init(false);
+        defer m.deinit();
+        try t.expectEqual(@as(u32, if (case.ud) kw.KW_EV_ILLEGAL else kw.KW_EV_BUDGET), runOnce(case.code, 0x20040, reference, &m));
+    };
+}
+
+test "x64 SSE: a 16- or 32-byte store into a missing page writes nothing" {
+    // The access may end one byte into the next page, past its last
+    // 8-byte half: both pages are checked before the first store.
+    const Case = struct { code: []const u8, width: u64 };
+    const cases = [_]Case{
+        .{ .code = &.{ 0x0f, 0x11, 0x02 }, .width = 16 }, // movups [rdx], xmm0
+        .{ .code = &.{ 0xf3, 0x0f, 0x7f, 0x02 }, .width = 16 }, // movdqu [rdx], xmm0
+        .{ .code = &.{ 0xc5, 0xfe, 0x7f, 0x02 }, .width = 32 }, // vmovdqu [rdx], ymm0
+        .{ .code = &.{ 0x66, 0x0f, 0xf7, 0xc1 }, .width = 16 }, // maskmovdqu xmm0, xmm1 ([rdi])
+        .{ .code = &.{ 0xc5, 0xf9, 0xf7, 0xc1 }, .width = 16 }, // vmaskmovdqu
+        .{ .code = &.{ 0x0f, 0xf7, 0xc1 }, .width = 8 }, // maskmovq mm0, mm1
+    };
+    for (cases) |case| for (1..case.width) |into| for ([_]bool{ true, false }) |reference| {
+        errdefer std.debug.print("code={x} into={} reference={}\n", .{ case.code, into, reference });
+        var m = try Machine.init(false);
+        defer m.deinit();
+        m.code(0x10000, case.code);
+        const page = m.mapPage(0x2c000, PTE_R | PTE_W);
+        @memset(page, 0x11);
+        m.regs.rip = 0x10000;
+        m.regs.gpr[c.RDX] = 0x2d000 - (case.width - into);
+        m.regs.gpr[c.RDI] = m.regs.gpr[c.RDX];
+        m.regs.ymm[0] = .{ ~@as(u64, 0), ~@as(u64, 0), ~@as(u64, 0), ~@as(u64, 0) };
+        m.regs.ymm[1] = m.regs.ymm[0];
+        // (all of mm0 and mm1 ones as well: the mask selects every byte)
+        m.regs.st[0].sig = ~@as(u64, 0);
+        m.regs.st[1].sig = ~@as(u64, 0);
+        try t.expectEqual(@as(u32, kw.KW_EV_FAULT), m.run(reference, 1));
+        try t.expectEqual(@as(u64, 0x2d000), m.cpu.ev.addr & ~@as(u64, 0xfff));
+        for (page) |b| try t.expectEqual(@as(u8, 0x11), b);
+    };
+}
+
+test "x64 XSAVE: a save area reaching a missing page writes nothing" {
+    const codes = [_][]const u8{
+        &.{ 0x0f, 0xae, 0x23 }, // xsave [rbx]
+        &.{ 0x0f, 0xc7, 0x23 }, // xsavec [rbx]
+        &.{ 0x0f, 0xae, 0x03 }, // fxsave [rbx]
+    };
+    for (codes) |code| for ([_]u64{ 0x2d000 - 576, 0x2d000 - 512, 0x2d000 - 64 }) |va| for ([_]bool{ true, false }) |reference| {
+        // (an FXSAVE area is 512 bytes, an XSAVE one with AVX 832)
+        if (va + @as(u64, if (code[2] == 0x03) 512 else 832) <= 0x2d000) continue;
+        errdefer std.debug.print("code={x} va={x} reference={}\n", .{ code, va, reference });
+        var m = try Machine.init(false);
+        defer m.deinit();
+        m.code(0x10000, code);
+        const page = m.mapPage(0x2c000, PTE_R | PTE_W);
+        @memset(page, 0);
+        m.regs.rip = 0x10000;
+        m.regs.gpr[c.RBX] = va;
+        m.regs.gpr[c.RAX] = 7; // EDX:EAX: x87, SSE, AVX
+        m.regs.gpr[c.RDX] = 0;
+        try t.expectEqual(@as(u32, kw.KW_EV_FAULT), m.run(reference, 1));
+        try t.expectEqual(@as(u64, 0x2d000), m.cpu.ev.addr & ~@as(u64, 0xfff));
+        for (page) |b| try t.expectEqual(@as(u8, 0), b);
+    };
+}
+
+test "x64 RMW: a page fault on a read-modify-write operand is a write fault" {
+    // As on hardware (checked on an i7-10700K through the page-fault error
+    // code of SIGSEGV): the read of a read-modify-write operand checks the
+    // page for writing, on a page that is not present and on a read-only
+    // one alike, even when nothing changes (a shift by 0, a failing
+    // CMPXCHG). Plain reads report a read.
+    const Case = struct { code: []const u8, rmw: bool };
+    const cases = [_]Case{
+        .{ .code = &.{ 0x01, 0x08 }, .rmw = true }, // add [rax], ecx
+        .{ .code = &.{ 0x83, 0x10, 0x01 }, .rmw = true }, // adc dword [rax], 1
+        .{ .code = &.{ 0xff, 0x00 }, .rmw = true }, // inc dword [rax]
+        .{ .code = &.{ 0xfe, 0x08 }, .rmw = true }, // dec byte [rax]
+        .{ .code = &.{ 0xf7, 0x18 }, .rmw = true }, // neg dword [rax]
+        .{ .code = &.{ 0xf7, 0x10 }, .rmw = true }, // not dword [rax]
+        .{ .code = &.{ 0xd3, 0x20 }, .rmw = true }, // shl dword [rax], cl (cl = 0)
+        .{ .code = &.{ 0x0f, 0xa4, 0x08, 0x01 }, .rmw = true }, // shld [rax], ecx, 1
+        .{ .code = &.{ 0x0f, 0xba, 0x28, 0x01 }, .rmw = true }, // bts dword [rax], 1
+        .{ .code = &.{ 0x0f, 0xc1, 0x08 }, .rmw = true }, // xadd [rax], ecx
+        .{ .code = &.{ 0x0f, 0xb1, 0x08 }, .rmw = true }, // cmpxchg [rax], ecx (fails)
+        .{ .code = &.{ 0x87, 0x08 }, .rmw = true }, // xchg [rax], ecx
+        .{ .code = &.{ 0x0f, 0xc7, 0x08 }, .rmw = true }, // cmpxchg8b [rax] (fails)
+        .{ .code = &.{ 0x39, 0x08 }, .rmw = false }, // cmp [rax], ecx
+        .{ .code = &.{ 0x0f, 0xba, 0x20, 0x01 }, .rmw = false }, // bt dword [rax], 1
+        .{ .code = &.{ 0xff, 0x30 }, .rmw = false }, // push qword [rax]
+    };
+    for (cases) |case| for ([_]u64{ 0x40000, 0x30000 }) |addr| {
+        // (the decoded tier's own ops for these are checked by the JIT tests)
+        errdefer std.debug.print("code={x} addr={x}\n", .{ case.code, addr });
+        var m = try Machine.init(false);
+        defer m.deinit();
+        m.stack(0x60000);
+        m.regs.gpr[c.RCX] = 0;
+        const ev = runOnce(case.code, addr, true, &m);
+        if (!case.rmw and addr == 0x30000) {
+            try t.expectEqual(@as(u32, kw.KW_EV_BUDGET), ev);
+            continue;
+        }
+        try t.expectEqual(@as(u32, kw.KW_EV_FAULT), ev);
+        try t.expectEqual(addr, m.cpu.ev.addr);
+        try t.expectEqual(@as(u32, if (case.rmw) kw.KW_ACCESS_WRITE else kw.KW_ACCESS_READ), m.cpu.ev.access);
+        try t.expectEqual(@as(u64, 0x10000), m.regs.rip);
     };
 }
 
@@ -740,4 +1116,217 @@ test "x64 fuzz: random instructions under safety checks" {
     const seed: u64 = if (@hasDecl(options, "x64_fuzz_seed")) options.x64_fuzz_seed else 1;
     errdefer std.debug.print("x64 fuzz: seed={d} iteration={d} compat={} tier={} bytes={x}\n", .{ fuzz.seed, fuzz.iter, fuzz.compat, fuzz.tier, fuzz.bytes });
     try fuzz.run(seed, iters);
+}
+
+fn bitsF80(bits: u80) F80 {
+    return .{ .sig = @truncate(bits), .exp = @intCast(bits >> 64) };
+}
+
+test "x64 x87: transcendental results round once, in the guest's mode" {
+    const Case = struct { op: []const u8, a: u80, b: u80 = 0x3fff_8000_0000_0000_0000, cw: u16, res: u80, sw: u16 };
+    const rne = 0x037f;
+    const rdn = 0x077f;
+    const rup = 0x0b7f;
+    const fsin = &[_]u8{ 0xd9, 0xfe };
+    const fcos = &[_]u8{ 0xd9, 0xff };
+    const fpatan = &[_]u8{ 0xd9, 0xf3 };
+    const fyl2x = &[_]u8{ 0xd9, 0xf1 };
+    const f2xm1 = &[_]u8{ 0xd9, 0xf0 };
+    const fsincos_sin = &[_]u8{ 0xd9, 0xfb, 0xdd, 0xd8 }; // fsincos; fstp st0
+    const tiny: u80 = 0x3fb9_8000_0000_0000_0000; // 2^-70
+    const cases = [_]Case{
+        // log2(1 - 2^-62): the argument is not reduced to [1, 2) and back,
+        // which cancelled (16,000 ulps off before); as on this CPU.
+        .{ .op = fyl2x, .a = 0x3ffe_ffff_ffff_ffff_fffc, .cw = rne, .res = 0xbfc1_b8aa_3b29_5c17_f0bd, .sw = 0x20 },
+        .{ .op = fyl2x, .a = 0x3fff_8000_0000_0000_0001, .cw = rne, .res = 0x3fc0_b8aa_3b29_5c17_f0bb, .sw = 0x20 },
+        // 1 * log2(1) = +0; -m * log2(1) = -0
+        .{ .op = fyl2x, .a = 0x3fff_8000_0000_0000_0000, .b = 0x8001_8000_0000_0000_0000, .cw = rne, .res = 0x8000_0000_0000_0000_0000, .sw = 0 },
+        // inf * log2(denormal): #D, as on this CPU
+        .{ .op = fyl2x, .a = 1, .b = 0x7fff_8000_0000_0000_0000, .cw = rne, .res = 0xffff_8000_0000_0000_0000, .sw = 0x02 },
+        // sin, cos and atan of a tiny x: the exact result lies just below x
+        // (or 1), so nearest rounds up (C1) and down-rounding goes one below
+        // (this CPU returns x and 1 there).
+        .{ .op = fsin, .a = tiny, .cw = rne, .res = tiny, .sw = 0x220 },
+        .{ .op = fsin, .a = tiny, .cw = rdn, .res = 0x3fb8_ffff_ffff_ffff_ffff, .sw = 0x20 },
+        .{ .op = fcos, .a = tiny, .cw = rne, .res = 0x3fff_8000_0000_0000_0000, .sw = 0x220 },
+        .{ .op = fcos, .a = tiny, .cw = rdn, .res = 0x3ffe_ffff_ffff_ffff_ffff, .sw = 0x20 },
+        .{ .op = fsincos_sin, .a = tiny, .cw = rdn, .res = 0x3fb8_ffff_ffff_ffff_ffff, .sw = 0x20 },
+        .{ .op = fpatan, .a = 0x3fff_8000_0000_0000_0000, .b = tiny, .cw = rne, .res = tiny, .sw = 0x220 },
+        .{ .op = fpatan, .a = 0x3fff_8000_0000_0000_0000, .b = tiny, .cw = rdn, .res = 0x3fb8_ffff_ffff_ffff_ffff, .sw = 0x20 },
+        // atan(min denormal): inexact and tiny, so #U too (as on this CPU)
+        .{ .op = fpatan, .a = 0x3fff_8000_0000_0000_0000, .b = 1, .cw = rne, .res = 1, .sw = 0x232 },
+        // sin of the 80-bit pi: reduced exactly by the hardware's 68-bit pi,
+        // r = -2^-64, whose sine is just above it; as on this CPU.
+        .{ .op = fsin, .a = 0x4000_c90f_daa2_2168_c235, .cw = rne, .res = 0xbfbf_8000_0000_0000_0000, .sw = 0x220 },
+        .{ .op = fsin, .a = 0x4000_c90f_daa2_2168_c235, .cw = rup, .res = 0xbfbe_ffff_ffff_ffff_ffff, .sw = 0x20 },
+        // 2^1 - 1 and 2^-1 - 1 are exact; beyond |x| = 1 the operand comes
+        // back, as on this CPU.
+        .{ .op = f2xm1, .a = 0x3fff_8000_0000_0000_0000, .cw = rup, .res = 0x3fff_8000_0000_0000_0000, .sw = 0x20 },
+        .{ .op = f2xm1, .a = 0xbfff_8000_0000_0000_0000, .cw = rdn, .res = 0xbffe_8000_0000_0000_0000, .sw = 0x20 },
+        .{ .op = f2xm1, .a = 0x4000_8000_0000_0000_0000, .cw = rne, .res = 0x4000_8000_0000_0000_0000, .sw = 0x20 },
+    };
+    for (cases) |k| {
+        errdefer std.debug.print("op={x} a={x} b={x} cw={x}\n", .{ k.op, k.a, k.b, k.cw });
+        const r = try x87Run(bitsF80(k.a), bitsF80(k.b), k.op, k.cw);
+        try t.expectEqual(bitsF80(k.res), r.res);
+        try t.expectEqual(k.sw, r.sw & 0x027f);
+    }
+    // A sweep of sin, cos and log2 over consecutive arguments is monotonic
+    // (the series and the argument reductions switch inside it).
+    for ([_]struct { op: []const u8, start: u80, rising: bool }{
+        .{ .op = fsin, .start = 0x3ffe_c90f_daa2_2168_c000, .rising = true }, // pi/4
+        .{ .op = fcos, .start = 0x3ffe_ffff_ffff_ffff_ff00, .rising = false }, // 0.5 - 2^-56: reduction starts at 0.5
+        .{ .op = fyl2x, .start = 0x3fff_b504_f333_f9de_6400, .rising = true }, // sqrt(2)
+        .{ .op = fyl2x, .start = 0x3ffe_ffff_ffff_ffff_ff80, .rising = true }, // 1
+    }) |sweep| {
+        var prev: ?F80 = null;
+        var arg = sweep.start;
+        var i: u32 = 0;
+        while (i < 256) : (i += 1) {
+            // the next 80-bit value (the integer bit stays set across binades)
+            arg = if (@as(u64, @truncate(arg)) == ~@as(u64, 0)) ((arg >> 64) + 1) << 64 | (1 << 63) else arg + 1;
+            const r = try x87Run(bitsF80(arg), one, sweep.op, 0);
+            if (prev) |p| {
+                const before: i128 = if (p.exp >> 15 != 0) -@as(i128, (@as(u80, p.exp & 0x7fff) << 64) | p.sig) else (@as(u80, p.exp) << 64) | p.sig;
+                const now: i128 = if (r.res.exp >> 15 != 0) -@as(i128, (@as(u80, r.res.exp & 0x7fff) << 64) | r.res.sig) else (@as(u80, r.res.exp) << 64) | r.res.sig;
+                errdefer std.debug.print("sweep op={x} at {x}: {x}:{x} after {x}:{x}\n", .{ sweep.op, arg, r.res.exp, r.res.sig, p.exp, p.sig });
+                try t.expect(if (sweep.rising) now >= before else now <= before);
+            }
+            prev = r.res;
+        }
+    }
+}
+
+// Fault injection: every data page starts without its accessed and dirty
+// bits, so the first access of an instruction to each page faults (a read
+// or a write to a page without A, a write to one without D). Each such
+// fault must leave every register and every byte of memory as they were
+// before the instruction; then the page gets the bit it lacked and the
+// instruction runs again, until it completes or stops for another reason.
+// This reaches each page an instruction touches, in its order of access,
+// for reads, writes and the write half of read-modify-writes.
+const inject = struct {
+    const max_granted = 8;
+    var snapshot: [max_granted][4096]u8 = undefined;
+    var granted: [max_granted]u64 = undefined;
+    var faults: u64 = 0;
+    var failures: u64 = 0;
+    var write_faults: u64 = 0;
+    const max_shown = 40;
+
+    fn controlled(va: u64) bool {
+        const page = va & ~@as(u64, 0xfff);
+        return (page >= fuzz.data_va and page < fuzz.data_va + fuzz.data_pages * 4096) or page == fuzz.ro_va or page == 0;
+    }
+
+    /// REP string instructions commit each element's progress, so a fault
+    /// after the first element changes RCX/RSI/RDI and memory (as on
+    /// hardware); the REP unit tests check those.
+    fn repString(bytes: []const u8) bool {
+        var rep = false;
+        for (bytes) |b| switch (b) {
+            0xf2, 0xf3 => rep = true,
+            0x26, 0x2e, 0x36, 0x3e, 0x64, 0x65, 0x66, 0x67, 0xf0, 0x40...0x4f => {},
+            0xa4...0xa7, 0xaa...0xaf => return rep,
+            else => return false,
+        };
+        return false;
+    }
+
+    /// AVX2 gathers (VEX.0F38 90-93): a fault leaves the elements gathered
+    /// before it in the destination and their mask bits cleared, as on
+    /// hardware, so only memory must be unchanged.
+    fn gather(bytes: []const u8) bool {
+        for (bytes, 0..) |b, i| switch (b) {
+            0x26, 0x2e, 0x36, 0x3e, 0x64, 0x65, 0x66, 0x67, 0xf0, 0xf2, 0xf3 => {},
+            0xc4 => return i + 3 < bytes.len and (bytes[i + 1] & 0x1f) == 2 and bytes[i + 3] >= 0x90 and bytes[i + 3] <= 0x93,
+            else => return false,
+        };
+        return false;
+    }
+
+    fn diffRegs(a: *const c.Regs, b: *const c.Regs) void {
+        inline for (std.meta.fields(c.Regs)) |f| {
+            if (!std.mem.eql(u8, std.mem.asBytes(&@field(a, f.name)), std.mem.asBytes(&@field(b, f.name))))
+                std.debug.print("  {s}: before {any} after {any}\n", .{ f.name, @field(a, f.name), @field(b, f.name) });
+        }
+    }
+
+    fn run(first_seed: u64, iters: u64) !void {
+        var m = try Machine.init(false);
+        defer m.deinit();
+        const code = m.mapPage(fuzz.code_va, PTE_R | PTE_W | PTE_X);
+        _ = m.mapPage(fuzz.code_va - 4096, PTE_R | PTE_W | PTE_X);
+        var data: [fuzz.data_pages][]u8 = undefined;
+        for (0..fuzz.data_pages) |i| data[i] = m.mapPage(fuzz.data_va + i * 4096, PTE_R | PTE_W);
+        _ = m.mapPage(fuzz.ro_va, PTE_R);
+        _ = m.mapPage(0, PTE_R | PTE_W);
+        var prng = std.Random.DefaultPrng.init(first_seed ^ 0x5eed_fa17);
+        const rnd = prng.random();
+        fuzz.seed = first_seed;
+        var it: u64 = 0;
+        while (it < iters) : (it += 1) {
+            fuzz.iter = it;
+            fuzz.compat = rnd.uintLessThan(u8, 4) == 0;
+            var r0 = fuzz.randomRegs(rnd, fuzz.compat);
+            fuzz.bytes = fuzz.instruction(rnd, fuzz.compat);
+            if (repString(&fuzz.bytes)) continue;
+            const off: u64 = if (rnd.uintLessThan(u8, 8) == 0) 4096 - 1 - rnd.uintLessThan(u64, 15) else 0x100;
+            const n: usize = @intCast(@min(16, 4096 - off));
+            @memcpy(code[@intCast(off)..][0..n], fuzz.bytes[0..n]);
+            rnd.bytes(data[rnd.uintLessThan(usize, fuzz.data_pages)][0..256]);
+            r0.rip = fuzz.code_va + off;
+            fuzz.tier = rnd.boolean();
+            for (0..fuzz.data_pages) |i| m.slot(fuzz.data_va + i * 4096).* &= ~(PTE_A | PTE_D);
+            m.slot(fuzz.ro_va).* &= ~PTE_A;
+            m.slot(0).* &= ~(PTE_A | PTE_D);
+            m.cpu.flushAll();
+            var n_granted: usize = 0;
+            while (true) {
+                m.regs = r0;
+                m.cpu.irq_pending = null;
+                const ev = m.run(!fuzz.tier, 1);
+                if (ev != kw.KW_EV_FAULT or !controlled(m.cpu.ev.addr)) break;
+                const pte = m.slot(m.cpu.ev.addr & ~@as(u64, 0xfff));
+                const writing = m.cpu.ev.access == kw.KW_ACCESS_WRITE;
+                const bit: u64 = if (pte.* & PTE_A == 0) PTE_A else if (writing and pte.* & PTE_W != 0 and pte.* & PTE_D == 0) PTE_D else break;
+                faults += 1;
+                if (bit == PTE_D) write_faults += 1;
+                // Precise: nothing changed.
+                const same_regs = std.mem.eql(u8, std.mem.asBytes(&m.regs), std.mem.asBytes(&r0));
+                var same_mem = true;
+                for (granted[0..n_granted], snapshot[0..n_granted]) |va, *snap| {
+                    const page = m.mapPage(va, 0);
+                    if (!std.mem.eql(u8, page, snap)) same_mem = false;
+                    @memcpy(page, snap);
+                }
+                if (!same_mem or (!same_regs and !gather(&fuzz.bytes))) {
+                    failures += 1;
+                    if (failures <= max_shown) {
+                        std.debug.print("x64 fault injection: imprecise fault at {x} ({s}, {s} bit), registers {s}, memory {s}; iteration={d} compat={} tier={} bytes={x}\n", .{ m.cpu.ev.addr, if (writing) "write" else "read", if (bit == PTE_A) "A" else "D", if (same_regs) "same" else "changed", if (same_mem) "same" else "changed", it, fuzz.compat, fuzz.tier, fuzz.bytes });
+                        diffRegs(&r0, &m.regs);
+                    }
+                    break;
+                }
+                if (bit == PTE_D) {
+                    if (n_granted == max_granted) break;
+                    granted[n_granted] = m.cpu.ev.addr & ~@as(u64, 0xfff);
+                    @memcpy(&snapshot[n_granted], m.mapPage(granted[n_granted], 0));
+                    n_granted += 1;
+                }
+                pte.* |= bit;
+                m.cpu.flushAll();
+            }
+        }
+    }
+};
+
+test "x64 fuzz: a fault at any memory access leaves the state unchanged" {
+    const iters: u64 = if (@hasDecl(options, "x64_fuzz") and options.x64_fuzz != 0) options.x64_fuzz else 20_000;
+    const seed: u64 = if (@hasDecl(options, "x64_fuzz_seed")) options.x64_fuzz_seed else 1;
+    errdefer std.debug.print("x64 fuzz (faults): seed={d} iteration={d} compat={} tier={} bytes={x}\n", .{ fuzz.seed, fuzz.iter, fuzz.compat, fuzz.tier, fuzz.bytes });
+    try inject.run(seed, iters);
+    try t.expectEqual(@as(u64, 0), inject.failures);
+    // (the generator reaches memory often enough to inject thousands)
+    try t.expect(inject.faults > iters / 20 and inject.write_faults > iters / 200);
 }

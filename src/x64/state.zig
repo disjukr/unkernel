@@ -436,8 +436,10 @@ pub inline fn writeMem128(s: St, va: u64, v: [2]u64) Error!void {
     try checkSegmentAccess(s, va, 16, true);
     const mva = try checkAccessRange(s, va, 16);
     const mva2 = maskVa(s.r, mva +% 8);
+    // Both pages before either store (the last byte's: the halves need not
+    // be aligned, so the first can cross too).
     try s.m.probe(mva, .write);
-    try s.m.probe(mva2, .write);
+    try s.m.probe(maskVa(s.r, mva +% 15), .write);
     try s.m.store(u64, mva, v[0]);
     try s.m.store(u64, mva2, v[1]);
 }
@@ -455,7 +457,8 @@ const Stripe16 = extern struct {
     seq: u32 align(64) = 0,
     _pad: [60]u8 = @splat(0),
 };
-var stripes16: [64]Stripe16 = @splat(.{});
+/// `pub` for compiled code (jit/mem.zig load16Atomic, store16Atomic).
+pub var stripes16: [64]Stripe16 = @splat(.{});
 
 inline fn stripe16(host: u64) *u32 {
     return &stripes16[@intCast((host >> 4) & 63)].seq;
@@ -521,10 +524,9 @@ pub inline fn readMem256(s: St, va: u64) Error![4]u64 {
 pub inline fn writeMem256(s: St, va: u64, v: [4]u64) Error!void {
     try checkSegmentAccess(s, va, 32, true);
     const mva = try checkAccessRange(s, va, 32);
+    // Both pages (32 bytes span at most two) before any store.
     try s.m.probe(mva, .write);
-    try s.m.probe(maskVa(s.r, mva +% 8), .write);
-    try s.m.probe(maskVa(s.r, mva +% 16), .write);
-    try s.m.probe(maskVa(s.r, mva +% 24), .write);
+    try s.m.probe(maskVa(s.r, mva +% 31), .write);
     try s.m.store(u64, mva, v[0]);
     try s.m.store(u64, maskVa(s.r, mva +% 8), v[1]);
     try s.m.store(u64, maskVa(s.r, mva +% 16), v[2]);

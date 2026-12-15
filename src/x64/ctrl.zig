@@ -139,6 +139,13 @@ fn loadSegment(s: c.St, index: u3, selector: u16, ss_shadow: ?bool) c.Exit {
 /// (`Priv.rep_charge`): each one ends a block (its shadow, or the jump of a
 /// chained one), so a run of them is far slower than other code, while the
 /// kernel's time slices count instructions.
+///
+/// A charge, like the REP string units (rep_chunk), and not an exit to
+/// the run loop when an interrupt is pending: kwemu has no clock, and on a
+/// single CPU the kernel sees its timer only between runs, so nothing is
+/// pending inside a run that the CPU could act on. Only the budget bounds
+/// a run's wall time. It must apply to every SS load, not only to chained
+/// ones: `mov ss; nop` repeated is unchained and as slow per instruction.
 pub const ss_load_charge: u32 = 63;
 
 /// The end of a completed SS load. A chained one is the first boundary an
@@ -429,11 +436,7 @@ pub fn execGrp5(s: c.St, insn: d.Insn, next_rip: u64) c.Error!c.Exit {
             if (!insn.isReg() and insn.p_lock and c.smp) {
                 return alu.execLockIncDec(s, insn, next_rip, sz, sub == 1);
             }
-            const old_cf = s.r.rflags & c.CF;
-            const v = try alu.readRm(s, insn, next_rip, sz);
-            const res = if (sub == 0) alu.addWithCarry(s.r, v, 1, 0, sz) else alu.subWithBorrow(s.r, v, 1, 0, sz);
-            s.r.rflags = (s.r.rflags & ~c.CF) | old_cf;
-            try alu.writeRm(s, insn, next_rip, sz, res);
+            try alu.execIncDecRm(s, insn, next_rip, sz, sub == 1);
             return .next;
         },
         2 => {
@@ -496,9 +499,129 @@ fn writeStringValue(s: c.St, va: u64, size: u8, value: u64) c.Error!void {
     }
 }
 
-/// Work a REP string instruction does in one call, in units of one
-/// element (or 64 bytes of a bulk copy or fill: 64 KiB per call).
+/// Work a REP string instruction does in one call before it returns to
+/// the run loop, in units of about one ordinary instruction's time (as
+/// measured with the native harness): an element of LODS, STOS or SCAS is
+/// 2 units and one of MOVS or CMPS 3 on the per-element path, and 16
+/// bytes scanned or compared (SCAS, CMPS) or 64 bytes loaded, copied or
+/// filled (LODS, MOVS, STOS) one unit on the host-memory paths. The same
+/// units are charged to the budget (`repCharge`), so a REP instruction
+/// ends a time slice about as soon as other code would.
 pub const rep_chunk: u32 = 1024;
+
+const Scan = enum { lods, scas, cmps };
+
+/// Budget units of `bytes` done by a host-memory batch (rep_chunk).
+inline fn batchUnits(comptime kind: Scan, bytes: u64) u64 {
+    return if (kind == .lods) (bytes + 63) / 64 else (bytes + 15) / 16;
+}
+
+/// Whether the elements at `va` may be accessed as a batch: #AC needs the
+/// per-element path when it applies to a misaligned element.
+inline fn batchAligned(s: c.St, va: u64, step: u64) bool {
+    return step == 1 or (s.r.rflags & 0x40000) == 0 or (va & (step - 1)) == 0;
+}
+
+/// Elements from `va` within its page, the segment and the address size,
+/// at most `n`; `seg_bytes` from stringBatchBytes.
+inline fn batchElements(insn: d.Insn, va: u64, reg: u64, addr_mask: u64, seg_bytes: u64, step: u64, n: u64) u64 {
+    const address_bytes = if (insn.addr_size == 64) @as(u64, 4096) else addr_mask - reg + 1;
+    return @min(n, @min(@as(u64, 4096) - (va & 0xfff), @min(seg_bytes, address_bytes)) / step);
+}
+
+/// The first index where `a` and `b` differ, 32 bytes at a time.
+fn firstDiff(a: []const u8, b: []const u8) ?usize {
+    const V = @Vector(32, u8);
+    var i: usize = 0;
+    while (i + 32 <= a.len) : (i += 32) {
+        const x: V = a[i..][0..32].*;
+        const y: V = b[i..][0..32].*;
+        if (@reduce(.Or, x != y)) break;
+    }
+    while (i < a.len) : (i += 1) if (a[i] != b[i]) return i;
+    return null;
+}
+
+inline fn hostElement(host: u64, i: u64, step: u64) u64 {
+    const p: [*]const u8 = @ptrFromInt(@as(usize, @intCast(host + i * step)));
+    return switch (step) {
+        1 => p[0],
+        2 => std.mem.readInt(u16, p[0..2], .little),
+        4 => std.mem.readInt(u32, p[0..4], .little),
+        else => std.mem.readInt(u64, p[0..8], .little),
+    };
+}
+
+/// One batch of a forward REP LODS, SCAS or CMPS on host memory: the
+/// whole elements left in the current page of each operand (and within
+/// its segment and the address size). Commits RCX, RSI, RDI and RAX or
+/// the flags for the elements done and returns their number; 0 when the
+/// next element needs the per-element path (it crosses a page or a bound,
+/// or #AC applies). A fault comes before anything is committed, at the
+/// first element's address, as the per-element path's would. `stop`: a
+/// SCAS or CMPS ended on its condition.
+noinline fn repScanBatch(s: c.St, insn: d.Insn, comptime kind: Scan, cnt: u64, source_segment: u8, stop: *bool) c.Error!u64 {
+    const size: u8 = if ((insn.op & 1) == 0) 8 else insn.op_size;
+    const step: u64 = size >> 3;
+    const addr_mask: u64 = if (insn.addr_size == 64) 0xffff_ffff_ffff_ffff else if (insn.addr_size == 32) 0xffff_ffff else 0xffff;
+    const rsi = c.getAddrReg(s.r, c.RSI, insn.addr_size);
+    const rdi = c.getAddrReg(s.r, c.RDI, insn.addr_size);
+    var n = cnt;
+    var src_va: u64 = 0;
+    var dst_va: u64 = 0;
+    if (kind != .scas) {
+        src_va = c.maskVa(s.r, (rsi & addr_mask) +% c.segBase(s.r, source_segment));
+        if (!batchAligned(s, src_va, step)) return 0;
+        n = batchElements(insn, src_va, rsi, addr_mask, try stringBatchBytes(s, source_segment, src_va, false), step, n);
+    }
+    if (kind != .lods) {
+        dst_va = c.maskVa(s.r, (rdi & addr_mask) +% c.segBase(s.r, 1));
+        if (!batchAligned(s, dst_va, step)) return 0;
+        n = batchElements(insn, dst_va, rdi, addr_mask, try stringBatchBytes(s, 1, dst_va, false), step, n);
+    }
+    if (n <= 1) return 0;
+    const src: u64 = if (kind != .scas) @intFromPtr(try s.m.readPtr(u8, src_va)) else 0;
+    const dst: u64 = if (kind != .lods) @intFromPtr(try s.m.readPtr(u8, dst_va)) else 0;
+    const repz = insn.p_f3;
+    var k = n;
+    switch (kind) {
+        .lods => c.setGpr(s.r, c.RAX, size, false, hostElement(src, n - 1, step)),
+        .scas => {
+            const acc = c.getGpr(s.r, c.RAX, size, false);
+            if (step == 1) {
+                const bytes = @as([*]const u8, @ptrFromInt(@as(usize, @intCast(dst))))[0..@intCast(n)];
+                const al: u8 = @truncate(acc);
+                const hit = if (repz) std.mem.indexOfNone(u8, bytes, &.{al}) else std.mem.indexOfScalar(u8, bytes, al);
+                if (hit) |i| k = i + 1;
+            } else for (0..@intCast(n)) |i| {
+                if ((hostElement(dst, i, step) == acc) != repz) {
+                    k = i + 1;
+                    break;
+                }
+            }
+            _ = alu.subWithBorrow(s.r, acc, hostElement(dst, k - 1, step), 0, size);
+            stop.* = (s.r.rflags & c.ZF != 0) != repz;
+        },
+        .cmps => {
+            if (step == 1 and repz) {
+                const a = @as([*]const u8, @ptrFromInt(@as(usize, @intCast(src))))[0..@intCast(n)];
+                const b = @as([*]const u8, @ptrFromInt(@as(usize, @intCast(dst))))[0..@intCast(n)];
+                if (firstDiff(a, b)) |i| k = i + 1;
+            } else for (0..@intCast(n)) |i| {
+                if ((hostElement(src, i, step) == hostElement(dst, i, step)) != repz) {
+                    k = i + 1;
+                    break;
+                }
+            }
+            _ = alu.subWithBorrow(s.r, hostElement(src, k - 1, step), hostElement(dst, k - 1, step), 0, size);
+            stop.* = (s.r.rflags & c.ZF != 0) != repz;
+        },
+    }
+    c.setAddrReg(s.r, c.RCX, insn.addr_size, cnt - k);
+    if (kind != .scas) c.setAddrReg(s.r, c.RSI, insn.addr_size, (rsi +% k * step) & addr_mask);
+    if (kind != .lods) c.setAddrReg(s.r, c.RDI, insn.addr_size, (rdi +% k * step) & addr_mask);
+    return k;
+}
 
 /// Adds the work of a REP string instruction beyond the one instruction
 /// its loop charges to the budget (`Priv.rep_charge`).
@@ -548,7 +671,7 @@ pub fn execString(s: c.St, insn: d.Insn, next_rip: u64) c.Error!c.Exit {
                     const dest_bytes = try stringBatchBytes(s, 1, dst_va, true);
                     const address_bytes = if (insn.addr_size == 64) @as(u64, 4096) else @min(addr_mask - rsi + 1, addr_mask - rdi + 1);
                     const n_items = @min(n_bytes, @min(address_bytes, @min(source_bytes, dest_bytes))) / step;
-                    if (n_items > 1) {
+                    if (n_items > 1 and batchAligned(s, src_va, step) and batchAligned(s, dst_va, step)) {
                         const batch = @min(cnt, n_items);
                         const sh = s.m.readFast(src_va, 1);
                         const dh = s.m.writeFast(dst_va, 1);
@@ -578,7 +701,7 @@ pub fn execString(s: c.St, insn: d.Insn, next_rip: u64) c.Error!c.Exit {
                     c.setAddrReg(s.r, c.RSI, insn.addr_size, rsi);
                     c.setAddrReg(s.r, c.RDI, insn.addr_size, rdi);
                     c.setAddrReg(s.r, c.RCX, insn.addr_size, cnt);
-                    units += 1;
+                    units += 3;
                     if (cnt > 0 and units >= rep_chunk) return repYield(s, insn, next_rip);
                 }
                 c.setAddrReg(s.r, c.RSI, insn.addr_size, rsi);
@@ -597,7 +720,7 @@ pub fn execString(s: c.St, insn: d.Insn, next_rip: u64) c.Error!c.Exit {
                 c.setAddrReg(s.r, c.RSI, insn.addr_size, rsi);
                 c.setAddrReg(s.r, c.RDI, insn.addr_size, rdi);
                 if (has_rep) c.setAddrReg(s.r, c.RCX, insn.addr_size, cnt);
-                units += 1;
+                units += 3;
                 if (has_rep and cnt > 0 and units >= rep_chunk) return repYield(s, insn, next_rip);
             }
         },
@@ -629,7 +752,7 @@ pub fn execString(s: c.St, insn: d.Insn, next_rip: u64) c.Error!c.Exit {
                     cnt -= 1;
                     c.setAddrReg(s.r, c.RDI, insn.addr_size, rdi);
                     c.setAddrReg(s.r, c.RCX, insn.addr_size, cnt);
-                    units += 1;
+                    units += 2;
                     if (cnt > 0 and units >= rep_chunk) return repYield(s, insn, next_rip);
                 }
                 c.setAddrReg(s.r, c.RDI, insn.addr_size, rdi);
@@ -643,12 +766,23 @@ pub fn execString(s: c.St, insn: d.Insn, next_rip: u64) c.Error!c.Exit {
                 cnt -= 1;
                 c.setAddrReg(s.r, c.RDI, insn.addr_size, rdi);
                 if (has_rep) c.setAddrReg(s.r, c.RCX, insn.addr_size, cnt);
-                units += 1;
+                units += 2;
                 if (has_rep and cnt > 0 and units >= rep_chunk) return repYield(s, insn, next_rip);
             }
         },
         0xac, 0xad => {
             while (cnt > 0) {
+                if (has_rep and !df_neg) {
+                    var stop = false;
+                    const k = try repScanBatch(s, insn, .lods, cnt, source_segment, &stop);
+                    if (k != 0) {
+                        cnt -= k;
+                        rsi = c.getAddrReg(s.r, c.RSI, insn.addr_size);
+                        units += batchUnits(.lods, k * step);
+                        if (cnt > 0 and units >= rep_chunk) return repYield(s, insn, next_rip);
+                        continue;
+                    }
+                }
                 const src_va = c.maskVa(s.r, (rsi & addr_mask) +% base_src);
                 const sv = try readStringValue(s, source_segment, src_va, size);
                 c.setGpr(s.r, c.RAX, size, false, sv);
@@ -656,12 +790,25 @@ pub fn execString(s: c.St, insn: d.Insn, next_rip: u64) c.Error!c.Exit {
                 cnt -= 1;
                 c.setAddrReg(s.r, c.RSI, insn.addr_size, rsi);
                 if (has_rep) c.setAddrReg(s.r, c.RCX, insn.addr_size, cnt);
-                units += 1;
+                units += 2;
                 if (has_rep and cnt > 0 and units >= rep_chunk) return repYield(s, insn, next_rip);
             }
         },
         0xa6, 0xa7 => {
             while (cnt > 0) {
+                if (has_rep and !df_neg) {
+                    var stop = false;
+                    const k = try repScanBatch(s, insn, .cmps, cnt, source_segment, &stop);
+                    if (k != 0) {
+                        cnt -= k;
+                        rsi = c.getAddrReg(s.r, c.RSI, insn.addr_size);
+                        rdi = c.getAddrReg(s.r, c.RDI, insn.addr_size);
+                        units += batchUnits(.cmps, k * step);
+                        if (stop) break;
+                        if (cnt > 0 and units >= rep_chunk) return repYield(s, insn, next_rip);
+                        continue;
+                    }
+                }
                 const src_va = c.maskVa(s.r, (rsi & addr_mask) +% base_src);
                 const dst_va = c.maskVa(s.r, (rdi & addr_mask) +% base_dst);
                 const sv = try readStringValue(s, source_segment, src_va, size);
@@ -674,13 +821,25 @@ pub fn execString(s: c.St, insn: d.Insn, next_rip: u64) c.Error!c.Exit {
                 c.setAddrReg(s.r, c.RDI, insn.addr_size, rdi);
                 if (has_rep) c.setAddrReg(s.r, c.RCX, insn.addr_size, cnt);
                 if (has_rep and (((s.r.rflags & c.ZF) != 0) != is_repz)) break;
-                units += 1;
+                units += 3;
                 if (has_rep and cnt > 0 and units >= rep_chunk) return repYield(s, insn, next_rip);
             }
         },
         0xae, 0xaf => {
             const acc = c.getGpr(s.r, c.RAX, size, false);
             while (cnt > 0) {
+                if (has_rep and !df_neg) {
+                    var stop = false;
+                    const k = try repScanBatch(s, insn, .scas, cnt, source_segment, &stop);
+                    if (k != 0) {
+                        cnt -= k;
+                        rdi = c.getAddrReg(s.r, c.RDI, insn.addr_size);
+                        units += batchUnits(.scas, k * step);
+                        if (stop) break;
+                        if (cnt > 0 and units >= rep_chunk) return repYield(s, insn, next_rip);
+                        continue;
+                    }
+                }
                 const dst_va = c.maskVa(s.r, (rdi & addr_mask) +% base_dst);
                 const dv = try readStringValue(s, 1, dst_va, size);
                 _ = alu.subWithBorrow(s.r, acc, dv, 0, size);
@@ -689,7 +848,7 @@ pub fn execString(s: c.St, insn: d.Insn, next_rip: u64) c.Error!c.Exit {
                 c.setAddrReg(s.r, c.RDI, insn.addr_size, rdi);
                 if (has_rep) c.setAddrReg(s.r, c.RCX, insn.addr_size, cnt);
                 if (has_rep and (((s.r.rflags & c.ZF) != 0) != is_repz)) break;
-                units += 1;
+                units += 2;
                 if (has_rep and cnt > 0 and units >= rep_chunk) return repYield(s, insn, next_rip);
             }
         },
@@ -722,7 +881,7 @@ pub fn execXchgRm(s: c.St, insn: d.Insn, next_rip: u64) c.Error!c.Exit {
         c.setGpr(s.r, insn.regField(), size, insn.has_rex, old);
         return .next;
     }
-    const old = try alu.readRm(s, insn, next_rip, size);
+    const old = try alu.readRmForWrite(s, insn, next_rip, size);
     try alu.writeRm(s, insn, next_rip, size, reg_val);
     c.setGpr(s.r, insn.regField(), size, insn.has_rex, old);
     return .next;
@@ -751,11 +910,14 @@ pub fn execCmpxchg(s: c.St, insn: d.Insn, next_rip: u64) c.Error!c.Exit {
             return .next;
         }
     }
-    const dst = try alu.readRm(s, insn, next_rip, size);
+    // A memory destination is always written: back with its own value
+    // when the comparison fails (so a read-only page faults either way).
+    const dst = try alu.readRmForWrite(s, insn, next_rip, size);
     _ = alu.subWithBorrow(s.r, acc, dst, 0, size);
     if ((s.r.rflags & c.ZF) != 0) {
         try alu.writeRm(s, insn, next_rip, size, new_val);
     } else {
+        if (!insn.isReg()) try alu.writeRm(s, insn, next_rip, size, dst);
         c.setGpr(s.r, c.RAX, size, false, dst);
     }
     return .next;
@@ -782,7 +944,7 @@ pub fn execXadd(s: c.St, insn: d.Insn, next_rip: u64) c.Error!c.Exit {
             return .next;
         }
     }
-    const dst = try alu.readRm(s, insn, next_rip, size);
+    const dst = try alu.readRmForWrite(s, insn, next_rip, size);
     const sum = alu.addWithCarry(s.r, dst, reg_val, 0, size);
     try alu.writeRm(s, insn, next_rip, size, sum);
     c.setGpr(s.r, insn.regField(), size, insn.has_rex, dst);
@@ -797,13 +959,19 @@ pub fn execGrp9(s: c.St, insn: d.Insn, next_rip: u64) c.Error!c.Exit {
             if (!c.has(s, .rdrand)) return c.ill(s, insn.rawWord());
             return c.entropy(s, next_rip, insn.rmField(), size);
         } else if (sub == 7) {
+            // F3: RDPID, the TSC_AUX that RDTSCP reports (not in CPUID).
+            if (insn.p_f3) {
+                s.r.gpr[insn.rmField()] = s.m.x64TscAux();
+                return .next;
+            }
             if (!c.has(s, .rdseed)) return c.ill(s, insn.rawWord());
             return c.entropy(s, next_rip, insn.rmField(), size);
         }
         return c.ill(s, insn.rawWord());
     }
     if (sub == 4) {
-        if (!c.has(s, .xsavec)) return c.ill(s, insn.rawWord());
+        // (XSAVEC takes no prefix; F3 /4 and 66 /4 are not defined)
+        if (!c.has(s, .xsavec) or insn.p_66 or insn.p_f2 or insn.p_f3) return c.ill(s, insn.rawWord());
         const va = try d.effectiveAddress(s, insn, next_rip);
         if ((va & 63) != 0) return c.gpf(s);
         try execXsavec(s, va, insn.rexW());
@@ -853,13 +1021,17 @@ pub fn execGrp9(s: c.St, insn: d.Insn, next_rip: u64) c.Error!c.Exit {
             s.r.rflags |= c.ZF;
         }
     } else {
+        // A locked read-modify-write: write access is checked first, also
+        // when the comparison fails.
+        try c.checkSegmentAccess(s, va, 8, true);
+        const mva = try c.checkAccessRange(s, va, 8);
+        try s.m.probe(mva, .write);
+        try s.m.probe(c.maskVa(s.r, mva +% 7), .write);
         const lo = try c.readMem(s, u32, va);
         const hi = try c.readMem(s, u32, va +% 4);
         const eax: u32 = @truncate(s.r.gpr[c.RAX]);
         const edx: u32 = @truncate(s.r.gpr[c.RDX]);
         if (lo == eax and hi == edx) {
-            try s.m.probe(va, .write);
-            try s.m.probe(va +% 4, .write);
             try c.writeMem(s, u32, va, @truncate(s.r.gpr[c.RBX]));
             try c.writeMem(s, u32, va +% 4, @truncate(s.r.gpr[c.RCX]));
             s.r.rflags |= c.ZF;
@@ -903,7 +1075,7 @@ var tsc_last: u64 align(64) = 0;
 /// reads so far, so it is not time. CPUs do not agree on their counts: on
 /// SMP every read also passes the last value any CPU returned, so the TSC
 /// never goes back when a thread moves to another CPU. RDTSCP reports
-/// TSC_AUX = 0: kwemu does not know which CPU it runs as.
+/// the CPU's TSC_AUX (kw_x64_set_tsc_aux).
 pub fn execRdtsc(s: c.St, is_rdtscp: bool) c.Exit {
     var t = s.m.icount *% 10 +% s.priv().tsc_off;
     s.priv().tsc_off +%= 1;
@@ -916,7 +1088,7 @@ pub fn execRdtsc(s: c.St, is_rdtscp: bool) c.Exit {
     }
     s.r.gpr[c.RAX] = t & 0xffff_ffff;
     s.r.gpr[c.RDX] = t >> 32;
-    if (is_rdtscp) s.r.gpr[c.RCX] = 0;
+    if (is_rdtscp) s.r.gpr[c.RCX] = s.m.x64TscAux();
     return .next;
 }
 
@@ -1014,7 +1186,7 @@ pub fn exec0f01(s: c.St, insn: d.Insn, next_rip: u64) c.Error!c.Exit {
     const group = (insn.modrm >> 3) & 7;
     if (group == 6 or (!insn.isReg() and (group == 2 or group == 3 or group == 7))) return c.gpf(s);
     if (insn.modrm == 0xf9) return execRdtsc(s, true);
-    if (insn.modrm == 0xd6) return c.gpf(s);
+    // (XTEST needs RTM or HLE, which CPUID does not report: #UD)
     return c.ill(s, insn.rawWord());
 }
 
@@ -1158,12 +1330,18 @@ pub fn execGrp15(s: c.St, insn: d.Insn, next_rip: u64) c.Error!c.Exit {
             }
             return .next;
         }
-        if (sub >= 5) {
+        // LFENCE, MFENCE, SFENCE take no prefix (66, F2 and F3 forms are
+        // TPAUSE, UMWAIT, UMONITOR and the like, which CPUID does not report).
+        if (sub >= 5 and !insn.p_66 and !insn.p_f2 and !insn.p_f3) {
             if (c.smp) _ = @atomicRmw(u32, &s.h.fence_word, .Add, 0, .seq_cst);
             return .next;
         }
         return c.ill(s, insn.rawWord());
     }
+    // The memory forms take no prefix, but for 66 /7 (CLFLUSHOPT, run as
+    // CLFLUSH). 66 /6 (CLWB) and F3 /4 (PTWRITE) are #UD: CPUID reports
+    // neither.
+    if (insn.p_f2 or insn.p_f3 or (insn.p_66 and sub != 7)) return c.ill(s, insn.rawWord());
     if ((sub == 4 or sub == 5) and !c.has(s, .xsave)) return c.ill(s, insn.rawWord());
     if (sub == 6 and !c.has(s, .xsaveopt)) return c.ill(s, insn.rawWord());
     const va = try d.effectiveAddress(s, insn, next_rip);
@@ -1189,7 +1367,8 @@ pub fn execGrp15(s: c.St, insn: d.Insn, next_rip: u64) c.Error!c.Exit {
             if (!c.has(s, .xsaveopt)) return c.ill(s, insn.rawWord());
             try xsave(s, va, true, insn.rexW());
         },
-        7 => return .next,
+        // CLFLUSH: the permission checks and faults of a byte load.
+        7 => _ = try c.readMem(s, u8, va),
     }
     return .next;
 }
@@ -1296,10 +1475,22 @@ fn saveComponents(s: c.St, va: u64, is_64: bool, rfbm: u64, compact: bool) c.Err
     }
 }
 
+/// The save area of XSAVE/XSAVEC (legacy area, header and, when requested,
+/// the AVX state) is checked for writing, both pages, before the first
+/// store: a fault leaves memory unchanged.
+fn xsaveCheck(s: c.St, va: u64, rfbm: u64) c.Error!void {
+    const size: u64 = if ((rfbm & 4) != 0) 832 else 576;
+    try c.checkSegmentAccess(s, va, size, true);
+    const mva = try c.checkAccessRange(s, va, size);
+    try s.m.probe(mva, .write);
+    try s.m.probe(c.maskVa(s.r, mva +% (size - 1)), .write);
+}
+
 fn xsave(s: c.St, va: u64, is_opt: bool, is_64: bool) c.Error!void {
     _ = is_opt;
     const rfbm = requestedState(s);
     const old_bv = try c.readMem(s, u64, va +% 512);
+    try xsaveCheck(s, va, rfbm);
     try saveComponents(s, va, is_64, rfbm, false);
     // Conservatively track every requested component as in use. Unrequested
     // XSTATE_BV bits and all other header bytes belong to the caller.
@@ -1308,6 +1499,7 @@ fn xsave(s: c.St, va: u64, is_opt: bool, is_64: bool) c.Error!void {
 
 pub fn execXsavec(s: c.St, va: u64, is_64: bool) c.Error!void {
     const rfbm = requestedState(s);
+    try xsaveCheck(s, va, rfbm);
     try saveComponents(s, va, is_64, rfbm, true);
     try c.writeMem(s, u64, va +% 512, rfbm);
     try c.writeMem(s, u64, va +% 520, rfbm | (@as(u64, 1) << 63));

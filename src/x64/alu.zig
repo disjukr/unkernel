@@ -43,7 +43,10 @@ pub fn readRm(s: c.St, insn: d.Insn, next_rip: u64, size: u8) c.Error!u64 {
     };
 }
 
-fn readRmForWrite(s: c.St, insn: d.Insn, next_rip: u64, size: u8) c.Error!u64 {
+/// The read of a read-modify-write operand: a page fault on it is a write
+/// fault (c.rmwReadError), as on hardware, which checks the page for
+/// writing before it reads.
+pub fn readRmForWrite(s: c.St, insn: d.Insn, next_rip: u64, size: u8) c.Error!u64 {
     return readRm(s, insn, next_rip, size) catch |err| return c.rmwReadError(s, err);
 }
 
@@ -515,7 +518,8 @@ pub fn execShift(s: c.St, insn: d.Insn, next_rip: u64) c.Error!c.Exit {
     const mask_cnt: u8 = if (size == 64) 63 else 31;
     const count = raw_cnt & mask_cnt;
     const kind: u3 = @truncate((insn.modrm >> 3) & 7);
-    const old_val = try readRm(s, insn, next_rip, size);
+    // (a write access even with a count of 0)
+    const old_val = try readRmForWrite(s, insn, next_rip, size);
     if (count == 0) {
         try writeRm(s, insn, next_rip, size, old_val);
         return .next;
@@ -629,7 +633,7 @@ pub fn execShldShrd(s: c.St, insn: d.Insn, next_rip: u64) c.Error!c.Exit {
     const size = insn.op_size;
     const raw_cnt: u8 = if (is_cl) @truncate(s.r.gpr[c.RCX] & 0xff) else @truncate(insn.imm);
     const count = raw_cnt & (if (size == 64) @as(u8, 63) else @as(u8, 31));
-    const dst = try readRm(s, insn, next_rip, size);
+    const dst = try readRmForWrite(s, insn, next_rip, size);
     if (count == 0) {
         try writeRm(s, insn, next_rip, size, dst);
         return .next;
@@ -758,7 +762,7 @@ pub fn execGrp3(s: c.St, insn: d.Insn, next_rip: u64) c.Error!c.Exit {
         }
         return .next;
     }
-    const val = try readRm(s, insn, next_rip, size);
+    const val = if (sub == 2 or sub == 3) try readRmForWrite(s, insn, next_rip, size) else try readRm(s, insn, next_rip, size);
     switch (sub) {
         0, 1 => {
             const imm = if (size == 8) insn.imm & 0xff else if (size == 16) insn.imm & 0xffff else sextVal(insn.imm, 32);
@@ -894,12 +898,17 @@ pub fn execGrp4(s: c.St, insn: d.Insn, next_rip: u64) c.Error!c.Exit {
     if (insn.p_lock and !insn.isReg() and c.smp) {
         return execLockIncDec(s, insn, next_rip, 8, sub == 1);
     }
-    const old_cf = s.r.rflags & c.CF;
-    const v = try readRm(s, insn, next_rip, 8);
-    const res = if (sub == 0) addWithCarry(s.r, v, 1, 0, 8) else subWithBorrow(s.r, v, 1, 0, 8);
-    s.r.rflags = (s.r.rflags & ~c.CF) | old_cf;
-    try writeRm(s, insn, next_rip, 8, res);
+    try execIncDecRm(s, insn, next_rip, 8, sub == 1);
     return .next;
+}
+
+/// INC or DEC of a register or memory operand (FE /0-1, FF /0-1).
+pub fn execIncDecRm(s: c.St, insn: d.Insn, next_rip: u64, size: u8, is_dec: bool) c.Error!void {
+    const old_cf = s.r.rflags & c.CF;
+    const v = try readRmForWrite(s, insn, next_rip, size);
+    const res = if (is_dec) subWithBorrow(s.r, v, 1, 0, size) else addWithCarry(s.r, v, 1, 0, size);
+    s.r.rflags = (s.r.rflags & ~c.CF) | old_cf;
+    try writeRm(s, insn, next_rip, size, res);
 }
 
 pub fn execBitTest(s: c.St, insn: d.Insn, next_rip: u64) c.Error!c.Exit {
@@ -947,11 +956,7 @@ pub fn execBitTest(s: c.St, insn: d.Insn, next_rip: u64) c.Error!c.Exit {
             if ((old & mask) != 0) s.r.rflags |= c.CF else s.r.rflags &= ~c.CF;
             return .next;
         }
-        val = switch (size) {
-            16 => try c.readMem(s, u16, mem_va),
-            32 => try c.readMem(s, u32, mem_va),
-            else => try c.readMem(s, u64, mem_va),
-        };
+        val = readVaSized(s, mem_va, size) catch |err| return if (kind == 4) err else c.rmwReadError(s, err);
     }
     const mask = @as(u64, 1) << bit_in_word;
     const cf = (val & mask) != 0;
@@ -1440,6 +1445,48 @@ pub fn execArpl(s: c.St, insn: d.Insn, next_rip: u64) c.Error!c.Exit {
     return .next;
 }
 
+fn readStackSized(s: c.St, offset: u64, size: u8) c.Error!u64 {
+    const va = c.segmentAddress(s, 3, offset);
+    return switch (size) {
+        16 => try c.readMem(s, u16, va),
+        32 => try c.readMem(s, u32, va),
+        else => try c.readMem(s, u64, va),
+    };
+}
+
+fn writeStackSized(s: c.St, offset: u64, size: u8, v: u64) c.Error!void {
+    const va = c.segmentAddress(s, 3, offset);
+    switch (size) {
+        16 => try c.writeMem(s, u16, va, @truncate(v)),
+        32 => try c.writeMem(s, u32, va, @truncate(v)),
+        else => try c.writeMem(s, u64, va, v),
+    }
+}
+
+/// ENTER's frame copy (a nesting level above 0), out of line: its 31
+/// slots would otherwise sit in every ENTER and LEAVE's frame. All reads
+/// and the last write check come before the first store. Returns the new
+/// stack pointer before the allocation.
+noinline fn enterNested(s: c.St, sz: u8, nest: u6, old_bp: u64, frame_tmp: u64, low: u64) c.Error!u64 {
+    const step: u64 = sz >> 3;
+    var frames: [31]u64 = undefined;
+    var bp = old_bp;
+    for (frames[0 .. nest - 1]) |*fv| {
+        bp -%= step;
+        fv.* = try readStackSized(s, c.maskVa(s.r, bp), sz);
+    }
+    try s.m.probe(try c.checkAccessRange(s, low, step), .write);
+    var sp = frame_tmp;
+    try writeStackSized(s, sp, sz, old_bp);
+    for (frames[0 .. nest - 1]) |fv| {
+        sp = c.maskVa(s.r, sp -% step);
+        try writeStackSized(s, sp, sz, fv);
+    }
+    sp = c.maskVa(s.r, sp -% step);
+    try writeStackSized(s, sp, sz, frame_tmp);
+    return sp;
+}
+
 pub fn execEnterLeave(s: c.St, insn: d.Insn) c.Error!c.Exit {
     const sz: u8 = if (insn.p_66) 16 else if (insn.is_compat) 32 else 64;
     const step: u64 = sz >> 3;
@@ -1455,39 +1502,22 @@ pub fn execEnterLeave(s: c.St, insn: d.Insn) c.Error!c.Exit {
     } else {
         const alloc_sz: u64 = insn.imm & 0xffff;
         const nest: u6 = @intCast(insn.imm2 & 31);
-        var sp = if (insn.is_compat) s.r.gpr[c.RSP] & 0xffff_ffff else s.r.gpr[c.RSP];
-        sp -%= step;
+        const sp0 = if (insn.is_compat) s.r.gpr[c.RSP] & 0xffff_ffff else s.r.gpr[c.RSP];
         const old_bp = c.getGpr(s.r, c.RBP, sz, false);
-        switch (sz) {
-            16 => try c.writeMem(s, u16, c.segmentAddress(s, 3, sp), @truncate(old_bp)),
-            32 => try c.writeMem(s, u32, c.segmentAddress(s, 3, sp), @truncate(old_bp)),
-            else => try c.writeMem(s, u64, c.segmentAddress(s, 3, sp), old_bp),
-        }
-        const frame_tmp = sp;
-        if (nest > 0) {
-            var bp = old_bp;
-            var k: u6 = 1;
-            while (k < nest) : (k += 1) {
-                bp -%= step;
-                const fv: u64 = switch (sz) {
-                    16 => try c.readMem(s, u16, c.segmentAddress(s, 3, bp)),
-                    32 => try c.readMem(s, u32, c.segmentAddress(s, 3, bp)),
-                    else => try c.readMem(s, u64, c.segmentAddress(s, 3, bp)),
-                };
-                sp -%= step;
-                switch (sz) {
-                    16 => try c.writeMem(s, u16, c.segmentAddress(s, 3, sp), @truncate(fv)),
-                    32 => try c.writeMem(s, u32, c.segmentAddress(s, 3, sp), @truncate(fv)),
-                    else => try c.writeMem(s, u64, c.segmentAddress(s, 3, sp), fv),
-                }
-            }
-            sp -%= step;
-            switch (sz) {
-                16 => try c.writeMem(s, u16, c.segmentAddress(s, 3, sp), @truncate(frame_tmp)),
-                32 => try c.writeMem(s, u32, c.segmentAddress(s, 3, sp), @truncate(frame_tmp)),
-                else => try c.writeMem(s, u64, c.segmentAddress(s, 3, sp), frame_tmp),
-            }
-        }
+        const frame_tmp = c.maskVa(s.r, sp0 -% step);
+        // All reads and write checks come before the first store, so a
+        // fault leaves memory as it was (the stores are at most 33 slots).
+        const slots: u64 = if (nest == 0) 1 else @as(u64, nest) + 1;
+        const low = c.segmentAddress(s, 3, c.maskVa(s.r, sp0 -% slots * step));
+        try c.checkSegmentAccess(s, low, slots * step, true);
+        const high = c.segmentAddress(s, 3, frame_tmp);
+        try s.m.probe(try c.checkAccessRange(s, high, step), .write);
+        try s.m.probe(c.maskVa(s.r, high +% (step - 1)), .write);
+        const sp = if (nest == 0) blk: {
+            try s.m.probe(try c.checkAccessRange(s, low, step), .write);
+            try writeStackSized(s, frame_tmp, sz, old_bp);
+            break :blk frame_tmp;
+        } else try enterNested(s, sz, nest, old_bp, frame_tmp, low);
         c.setGpr(s.r, c.RBP, sz, false, frame_tmp);
         c.setGpr(s.r, c.RSP, if (insn.is_compat) 32 else 64, false, sp -% alloc_sz);
     }

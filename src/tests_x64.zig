@@ -173,4 +173,5 @@ test {
     _ = @import("tests_x64_interp.zig");
     _ = @import("x64/jit/emit.zig");
     _ = @import("x64/jit/tests.zig");
+    _ = @import("x64/jit/tests_vec.zig");
 }

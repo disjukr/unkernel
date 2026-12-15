@@ -6533,6 +6533,8 @@ static void js_smc_check(void)
 	      done_rw, done_rm, done_ne, jx.calls, jx.stale, jx.wrong, jx.ran_noexec, jx.faults, mv_now_ms() - t0);
 }
 
+static void js_kw_check(void);
+
 static void jit_smp_checks(void)
 {
 	mv.online = sysconf(_SC_NPROCESSORS_ONLN);
@@ -6547,6 +6549,7 @@ static void jit_smp_checks(void)
 	js_store_check();
 	js_mig_check();
 	js_smc_check();
+	js_kw_check();
 	mv_setaff(0, mv.all);
 }
 
@@ -6598,6 +6601,701 @@ static void wait_cpus(void)
 		usleep(50 * 1000);
 	CHECK(online == present, "cpus: %ld of %ld present CPUs online after %ld ms", online, present, mv_now_ms() - t0);
 }
+
+/*
+ * Code the kernel writes. x86 code is seen by the next instruction fetch
+ * after any write; arm64 code after IC IVAU (__builtin___clear_cache), so
+ * the arm64 build flushes after each write. A function made hot (compiled)
+ * is rewritten through each way the kernel writes user memory, and through
+ * mapping changes, and must then run its new bytes (kw_emu.h,
+ * kw_x64_code_written()).
+ */
+#define CW_LEN 20
+#define CW_PASSES 64
+
+/* f(x, n) = x + n * v, n > 0: x86-64 (20 bytes) or arm64 (16 bytes). */
+static void cw_gen_isa(int x86, void *at, int v)
+{
+	uint32_t c[5];
+
+	if (x86) {
+		c[0] = 0x90f88948u;	/* mov rax, rdi; nop */
+		c[1] = 0xc0814890u;	/* nop; add rax, imm32 */
+		c[2] = (uint32_t)v;
+		c[3] = 0x75ceff48u;	/* dec rsi; jnz */
+		c[4] = 0x9090c3f4u;	/*   -12; ret */
+	} else {
+		c[0] = 0x91000000u | ((uint32_t)v << 10);	/* add x0, x0, #v */
+		c[1] = 0xd1000421u;	/* sub x1, x1, #1 */
+		c[2] = 0xb5ffffc1u;	/* cbnz x1, -8 */
+		c[3] = 0xd65f03c0u;	/* ret */
+		c[4] = 0xd503201fu;	/* nop */
+	}
+	memcpy(at, c, CW_LEN);
+}
+
+/* The v of the code at `at`, as a data read sees it. */
+static int cw_imm_isa(int x86, const void *at)
+{
+	uint32_t c[3];
+
+	memcpy(c, at, sizeof(c));
+	return x86 ? (int32_t)c[2] : (int)((c[0] >> 10) & 0xfff);
+}
+
+/* Store a new v into the code with one aligned store. */
+static void cw_set_isa(int x86, void *at, int v)
+{
+	uint32_t *p = at;
+
+	if (x86)
+		__atomic_store_n(&p[2], (uint32_t)v, __ATOMIC_RELAXED);
+	else
+		__atomic_store_n(&p[0], 0x91000000u | ((uint32_t)v << 10), __ATOMIC_RELAXED);
+}
+
+#ifdef __x86_64__
+#define CW_X86 1
+#else
+#define CW_X86 0
+#endif
+
+static void cw_flush(void *p)
+{
+	if (!CW_X86)
+		__builtin___clear_cache((char *)p, (char *)p + CW_LEN);
+}
+
+static unsigned long cw_call(void *fn)
+{
+	return ((unsigned long (*)(unsigned long, unsigned long))fn)(0, CW_PASSES);
+}
+
+/* Call fn until it is compiled; 1 if every call returned what its bytes say. */
+static int cw_hot(void *fn)
+{
+	int bad = 0;
+
+	for (int i = 0; i < 4000; i++)
+		bad += cw_call(fn) != (unsigned long)CW_PASSES * cw_imm_isa(CW_X86, fn);
+	return !bad;
+}
+
+enum { CW_PIPE, CW_RECV, CW_PVM, CW_PROCMEM, CW_PWRITE, CW_WRITE, CW_ALIAS, CW_ZERO, CW_GETCPU, CW_N };
+static const char *const cw_names[CW_N] = {
+	"read() from a pipe", "recv() from a socket", "process_vm_writev()", "/proc/self/mem",
+	"pwrite() to the mapped file", "write() to the mapped file", "a store through another mapping",
+	"read() from /dev/zero (clear_user)", "getcpu() (put_user)",
+};
+
+/*
+ * Write the code of version v (or, for CW_ZERO and CW_GETCPU, which only
+ * the x86 build runs, what they write into its immediate) at `code`, which
+ * maps offset 0 of memfd `fd` shared and writable, as does `alias`. 0 if a
+ * call failed.
+ */
+static int cw_write(int how, void *code, void *alias, int fd, int v)
+{
+	unsigned char buf[CW_LEN];
+	int p[2], ok = 0;
+
+	cw_gen_isa(CW_X86, buf, v);
+	switch (how) {
+	case CW_PIPE:
+		if (pipe(p))
+			return 0;
+		ok = write(p[1], buf, CW_LEN) == CW_LEN && read(p[0], code, CW_LEN) == CW_LEN;
+		close(p[0]), close(p[1]);
+		break;
+	case CW_RECV:
+		if (socketpair(AF_UNIX, SOCK_STREAM, 0, p))
+			return 0;
+		ok = send(p[1], buf, CW_LEN, 0) == CW_LEN && recv(p[0], code, CW_LEN, MSG_WAITALL) == CW_LEN;
+		close(p[0]), close(p[1]);
+		break;
+	case CW_PVM: {
+		struct iovec l = { buf, CW_LEN }, r = { code, CW_LEN };
+
+		ok = syscall(SYS_process_vm_writev, (long)getpid(), &l, 1L, &r, 1L, 0L) == CW_LEN;
+		break;
+	}
+	case CW_PROCMEM: {
+		int m = open("/proc/self/mem", O_RDWR);
+
+		ok = m >= 0 && pwrite(m, buf, CW_LEN, (off_t)(uintptr_t)code) == CW_LEN;
+		if (m >= 0)
+			close(m);
+		break;
+	}
+	case CW_PWRITE:
+		ok = pwrite(fd, buf, CW_LEN, 0) == CW_LEN;
+		break;
+	case CW_WRITE:
+		ok = lseek(fd, 0, SEEK_SET) == 0 && write(fd, buf, CW_LEN) == CW_LEN;
+		break;
+	case CW_ALIAS:
+		for (int i = 0; i < CW_LEN; i += 4)
+			__atomic_store_n((uint32_t *)((char *)alias + i), *(uint32_t *)(buf + i), __ATOMIC_RELAXED);
+		ok = 1;
+		break;
+	case CW_ZERO: {	/* /dev/zero's read is clear_user() */
+		int z = open("/dev/zero", O_RDONLY);
+
+		if (z < 0 && !mknod("/tmp/kwtest-zero", S_IFCHR | 0600, makedev(1, 5))) {
+			z = open("/tmp/kwtest-zero", O_RDONLY);
+			unlink("/tmp/kwtest-zero");
+		}
+		ok = z >= 0 && read(z, (char *)code + 8, 4) == 4;
+		if (z >= 0)
+			close(z);
+		break;
+	}
+	case CW_GETCPU:
+		ok = !syscall(SYS_getcpu, (char *)code + 8, NULL, NULL);
+		break;
+	}
+	cw_flush(code);
+	return ok;
+}
+
+static int cw_memfd(int pages)
+{
+	int fd = syscall(__NR_memfd_create, "kwtest-code", 0);
+
+	if (fd >= 0 && ftruncate(fd, pages * 4096)) {
+		close(fd);
+		fd = -1;
+	}
+	return fd;
+}
+
+/* Fork: the child's COW copy of hot code changes, the parent's does not. */
+static int cw_fork_check(void)
+{
+	char *a = mmap(NULL, 4096, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	int status = -1, ok;
+	pid_t pid;
+
+	if (a == MAP_FAILED)
+		return 0;
+	cw_gen_isa(CW_X86, a, 5);
+	cw_flush(a);
+	ok = cw_hot(a);
+	pid = fork();
+	if (pid == 0) {
+		cw_set_isa(CW_X86, a, 6);
+		cw_flush(a);
+		_exit(cw_call(a) == CW_PASSES * 6UL ? 0 : 1);
+	}
+	waitpid(pid, &status, 0);
+	ok = ok && WIFEXITED(status) && !WEXITSTATUS(status) && cw_call(a) == CW_PASSES * 5UL;
+	/* And the parent's write after the fork is its own. */
+	pid = fork();
+	if (pid == 0) {
+		usleep(20000);
+		_exit(cw_call(a) == CW_PASSES * 5UL ? 0 : 1);
+	}
+	cw_set_isa(CW_X86, a, 7);
+	cw_flush(a);
+	ok = ok && cw_call(a) == CW_PASSES * 7UL;
+	waitpid(pid, &status, 0);
+	munmap(a, 4096);
+	return ok && WIFEXITED(status) && !WEXITSTATUS(status);
+}
+
+/* Mapping changes under hot code; 0 on the first wrong result. */
+static int cw_mapping_checks(char *what, size_t len)
+{
+	int fd = cw_memfd(1), fd2 = cw_memfd(1), ok = 1;
+	char *a = MAP_FAILED, *p = MAP_FAILED;
+
+	snprintf(what, len, "setup");
+	if (fd < 0 || fd2 < 0)
+		goto out;
+	a = mmap(NULL, 4096, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	if (a == MAP_FAILED)
+		goto out;
+	/* mprotect(): rewritten while not executable, executable again. */
+	snprintf(what, len, "mprotect");
+	cw_gen_isa(CW_X86, a, 11);
+	cw_flush(a);
+	ok = cw_hot(a) && !mprotect(a, 4096, PROT_READ | PROT_WRITE);
+	cw_set_isa(CW_X86, a, 12);
+	ok = ok && !mprotect(a, 4096, PROT_READ | PROT_EXEC);
+	cw_flush(a);
+	if (!ok || cw_call(a) != CW_PASSES * 12UL)
+		goto bad;
+	/* munmap() and mmap(MAP_FIXED) of other code at the same address. */
+	snprintf(what, len, "munmap + mmap MAP_FIXED");
+	{
+		char buf[CW_LEN];
+
+		cw_gen_isa(CW_X86, buf, 13);
+		if (pwrite(fd2, buf, CW_LEN, 0) != CW_LEN || munmap(a, 4096) ||
+		    mmap(a, 4096, PROT_READ | PROT_EXEC, MAP_SHARED | MAP_FIXED, fd2, 0) != a)
+			goto bad;
+		cw_flush(a);
+		if (cw_call(a) != CW_PASSES * 13UL)
+			goto bad;
+	}
+	/* MADV_DONTNEED drops a private copy: the file's code again. */
+	snprintf(what, len, "MADV_DONTNEED of a private copy");
+	{
+		char buf[CW_LEN];
+
+		cw_gen_isa(CW_X86, buf, 14);
+		if (pwrite(fd, buf, CW_LEN, 0) != CW_LEN)
+			goto bad;
+		p = mmap(NULL, 4096, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE, fd, 0);
+		if (p == MAP_FAILED)
+			goto bad;
+		cw_flush(p);
+		if (!cw_hot(p))
+			goto bad;
+		cw_set_isa(CW_X86, p, 15);	/* COW: a private copy */
+		cw_flush(p);
+		if (!cw_hot(p) || cw_imm_isa(CW_X86, p) != 15 || madvise(p, 4096, MADV_DONTNEED))
+			goto bad;
+		cw_flush(p);
+		if (cw_call(p) != CW_PASSES * 14UL)
+			goto bad;
+		/* Mapping the file's page again: a write to the file shows. */
+		snprintf(what, len, "pwrite() after MADV_DONTNEED");
+		cw_gen_isa(CW_X86, buf, 16);
+		if (!cw_hot(p) || pwrite(fd, buf, CW_LEN, 0) != CW_LEN)
+			goto bad;
+		cw_flush(p);
+		if (cw_call(p) != CW_PASSES * 16UL)
+			goto bad;
+	}
+	snprintf(what, len, "fork");
+	if (!cw_fork_check())
+		goto bad;
+	goto out;
+bad:
+	ok = 0;
+out:
+	if (a != MAP_FAILED)
+		munmap(a, 4096);
+	if (p != MAP_FAILED)
+		munmap(p, 4096);
+	if (fd >= 0)
+		close(fd);
+	if (fd2 >= 0)
+		close(fd2);
+	return ok;
+}
+
+static void code_written_checks(void)
+{
+	int fd = cw_memfd(1), v = 1, how, bad = -1, n = 0;
+	char *code = MAP_FAILED, *alias = MAP_FAILED, what[64];
+
+	if (fd >= 0) {
+		code = mmap(NULL, 4096, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_SHARED, fd, 0);
+		alias = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+	}
+	if (code == MAP_FAILED || alias == MAP_FAILED) {
+		CHECK(0, "code written by the kernel: no shared code mapping");
+		return;
+	}
+	cw_gen_isa(CW_X86, code, v);
+	cw_flush(code);
+	for (how = 0; how < CW_N && bad < 0; how++) {
+		if (!CW_X86 && (how == CW_ZERO || how == CW_GETCPU))
+			continue;
+		if (!cw_hot(code)) {
+			bad = how;
+			break;
+		}
+		if (!cw_write(how, code, alias, fd, ++v) ||
+		    cw_call(code) != (unsigned long)CW_PASSES * cw_imm_isa(CW_X86, code) ||
+		    (how != CW_ZERO && how != CW_GETCPU && cw_imm_isa(CW_X86, code) != v))
+			bad = how;
+		n++;
+		/* Back to a running version after the partial writes. */
+		cw_gen_isa(CW_X86, code, v);
+		cw_flush(code);
+	}
+	munmap(code, 4096);
+	munmap(alias, 4096);
+	close(fd);
+	CHECK(bad < 0, "code written by the kernel: %d ways, hot code ran the new bytes%s%s", n,
+	      bad < 0 ? "" : "; not after ", bad < 0 ? "" : cw_names[bad]);
+	CHECK(cw_mapping_checks(what, sizeof(what)), "code changed by mappings (mprotect, mmap MAP_FIXED, MADV_DONTNEED, fork): %s",
+	      what);
+}
+
+/*
+ * The same with the code running on CPU 1 (js_run_fn()) while CPU 0
+ * writes it through the kernel's ways: every call after a version is
+ * published must run it or a later one. A kernel copy is not one store,
+ * so a call may run a mix of the old and new bytes: the versions (1 to
+ * 57) differ in one byte of the code only, where any mix is between them.
+ */
+static void js_kw_check(void)
+{
+	const int per = 8;
+	struct sigaction sa = { .sa_handler = js_on_segv, .sa_flags = SA_NODEFER };
+	int fd = cw_memfd(1), ok = 1, how, done = 0;
+	char *code = MAP_FAILED, *alias = MAP_FAILED;
+	unsigned long v = 1;
+	pthread_t th;
+	long t0 = mv_now_ms();
+
+	if (fd >= 0) {
+		code = mmap(NULL, 4096, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_SHARED, fd, 0);
+		alias = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+	}
+	if (code == MAP_FAILED || alias == MAP_FAILED) {
+		CHECK(0, "jit: code written by the kernel on another CPU: no shared code mapping");
+		return;
+	}
+	memset(&jx, 0, sizeof(jx));
+	cw_gen_isa(CW_X86, code, v);
+	cw_flush(code);
+	jx.fn = (uint32_t *)code;
+	jx.published = v;
+	sigaction(SIGSEGV, &sa, NULL);
+	mv_setaff(0, 1);
+	if (pthread_create(&th, NULL, js_run_fn, NULL)) {
+		CHECK(0, "jit: code written by the kernel on another CPU: no thread");
+		return;
+	}
+	for (how = 0; how <= CW_ALIAS && ok; how++) {
+		for (int i = 0; i < per && ok; i++, done++) {
+			ok = js_wait_calls(i ? 200 : 2500) && cw_write(how, code, alias, fd, ++v);
+			__atomic_store_n(&jx.published, v, __ATOMIC_RELEASE);
+		}
+	}
+	__atomic_store_n(&jx.stop, 1, __ATOMIC_RELEASE);
+	pthread_join(th, NULL);
+	signal(SIGSEGV, SIG_DFL);
+	mv_setaff(0, mv.all);
+	munmap(code, 4096);
+	munmap(alias, 4096);
+	close(fd);
+	CHECK(ok && !jx.stale && !jx.wrong && !jx.faults && done == per * (CW_ALIAS + 1),
+	      "jit: code run on CPU 1, written on CPU 0 through the kernel (%d of %d ways x %d); %lu calls: %lu stale, %lu wrong, %lu faults; %ld ms",
+	      done / per, CW_ALIAS + 1, per, jx.calls, jx.stale, jx.wrong, jx.faults, mv_now_ms() - t0);
+}
+
+#ifdef __x86_64__
+int sched_getcpu(void);	/* musl, without _GNU_SOURCE */
+
+/*
+ * RDTSCP's (and, when CPUID has it, RDPID's) TSC_AUX is cpu | node << 12, as the vDSO's getcpu (sched_getcpu())
+ * and the getcpu syscall report it, on each CPU.
+ */
+static void tsc_aux_checks(void)
+{
+	long n = sysconf(_SC_NPROCESSORS_ONLN);
+	unsigned long all = mv_getaff(0);
+	int bad = 0, cpus = 0, has_rdpid;
+	unsigned a7, b7, c7 = 0, d7;
+
+	/* RDPID only where CPUID.7.0:ECX[22] says so (kwemu runs it without). */
+	__asm__ volatile("cpuid" : "=a"(a7), "=b"(b7), "=c"(c7), "=d"(d7) : "a"(7), "c"(0));
+	(void)a7, (void)b7, (void)d7;
+	has_rdpid = !!(c7 & (1u << 22));
+	if (n > 63)
+		n = 63;
+	for (int cpu = 0; cpu < n; cpu++) {
+		unsigned lo, hi, aux = ~0u;
+		unsigned long pid = ~0ul;
+
+		if (mv_setaff(0, 1UL << cpu))
+			continue;
+		cpus++;
+		__asm__ volatile("rdtscp" : "=a"(lo), "=d"(hi), "=c"(aux));
+		(void)lo, (void)hi;
+		if (has_rdpid)
+			__asm__ volatile(".byte 0xf3, 0x0f, 0xc7, 0xf8" : "=a"(pid));	/* rdpid rax */
+		else
+			pid = cpu;
+		if (aux != (unsigned)cpu || pid != (unsigned long)cpu || sched_getcpu() != cpu || mv_cpu() != cpu) {
+			printf("     CPU %d: TSC_AUX %#x, RDPID %#lx, sched_getcpu() %d, getcpu %d\n", cpu, aux, pid, sched_getcpu(), mv_cpu());
+			bad++;
+		}
+	}
+	if (all)
+		mv_setaff(0, all);
+	CHECK(cpus == n && !bad, "RDTSCP%s: TSC_AUX is the CPU on %d of %ld CPUs, as sched_getcpu() and getcpu",
+	      has_rdpid ? " and RDPID" : "", cpus - bad, n);
+}
+
+/*
+ * The x86-64 vDSO as Go's runtime and glibc read it: LINUX_2.6 in
+ * DT_VERDEF (after the base definition), each function under its __vdso_
+ * name and its plain one at that version (DT_VERSYM), found through both
+ * DT_HASH and DT_GNU_HASH, and callable.
+ */
+static void vdso_x86_checks(void)
+{
+	static const char *const names[] = {
+		"__vdso_clock_gettime", "clock_gettime", "__vdso_gettimeofday", "gettimeofday",
+		"__vdso_time", "time", "__vdso_getcpu", "getcpu", "__vdso_clock_getres", "clock_getres",
+	};
+	unsigned long base = getauxval(AT_SYSINFO_EHDR), load = 0;
+	const Elf64_Ehdr *eh = (const void *)base;
+	const Elf64_Dyn *dyn = 0;
+	const Elf64_Sym *sym = 0;
+	const Elf64_Verdef *vd = 0;
+	const uint16_t *versym = 0;
+	const uint32_t *hash = 0, *gnu = 0;
+	const char *str = 0, *soname = "-";
+	unsigned long soname_off = ~0ul;
+	int ver = -1, found = 0, bad = 0;
+
+	if (!base) {
+		CHECK(0, "x86-64 vDSO: AT_SYSINFO_EHDR");
+		return;
+	}
+	for (int i = 0; i < eh->e_phnum; i++) {
+		const Elf64_Phdr *ph = (const void *)(base + eh->e_phoff + i * eh->e_phentsize);
+
+		if (ph->p_type == PT_LOAD && !load)
+			load = base + ph->p_offset - ph->p_vaddr;
+		if (ph->p_type == PT_DYNAMIC)
+			dyn = (const void *)(base + ph->p_offset);
+	}
+	for (; dyn && dyn->d_tag != DT_NULL; dyn++) {
+		unsigned long v = load + dyn->d_un.d_ptr;
+
+		switch (dyn->d_tag) {
+		case DT_STRTAB: str = (const void *)v; break;
+		case DT_SYMTAB: sym = (const void *)v; break;
+		case DT_HASH: hash = (const void *)v; break;
+		case DT_GNU_HASH: gnu = (const void *)v; break;
+		case DT_VERSYM: versym = (const void *)v; break;
+		case DT_VERDEF: vd = (const void *)v; break;
+		case DT_SONAME: soname_off = dyn->d_un.d_val; break;
+		}
+	}
+	if (str && soname_off != ~0ul)
+		soname = str + soname_off;
+	/* runtime.vdsoFindVersion */
+	for (const Elf64_Verdef *d = vd; d && str; d = (const void *)((const char *)d + d->vd_next)) {
+		const Elf64_Verdaux *a = (const void *)((const char *)d + d->vd_aux);
+
+		if (!(d->vd_flags & VER_FLG_BASE) && d->vd_hash == 0x3ae75f6 &&
+		    !strcmp(str + a->vda_name, "LINUX_2.6"))
+			ver = d->vd_ndx & 0x7fff;
+		if (!d->vd_next)
+			break;
+	}
+	for (unsigned i = 0; i < sizeof(names) / sizeof(*names) && sym && hash && gnu && versym; i++) {
+		uint32_t h = 5381, idx_h = 0, idx_g = 0;
+
+		for (const char *c = names[i]; *c; c++)
+			h = h * 33 + (uint8_t)*c;
+		/* DT_HASH: walk every chain from its bucket. */
+		for (uint32_t b = 0; b < hash[0] && !idx_h; b++)
+			for (uint32_t k = hash[2 + b]; k; k = hash[2 + hash[0] + k])
+				if (!strcmp(str + sym[k].st_name, names[i])) {
+					idx_h = k;
+					break;
+				}
+		/* DT_GNU_HASH: bucket, then the chain until its end bit. */
+		{
+			uint32_t nb = gnu[0], off = gnu[1], nbloom = gnu[2];
+			const uint32_t *bucket = gnu + 4 + 2 * nbloom, *chain = bucket + nb;
+
+			for (uint32_t k = bucket[h % nb]; k >= off; k++) {
+				if ((chain[k - off] | 1) == (h | 1) && !strcmp(str + sym[k].st_name, names[i])) {
+					idx_g = k;
+					break;
+				}
+				if (chain[k - off] & 1)
+					break;
+			}
+		}
+		if (idx_h && idx_h == idx_g && (versym[idx_h] & 0x7fff) == ver &&
+		    ELF64_ST_TYPE(sym[idx_h].st_info) == STT_FUNC && sym[idx_h].st_value)
+			found++;
+		else {
+			printf("     %s: DT_HASH %u, DT_GNU_HASH %u, version %d\n", names[i], idx_h, idx_g,
+			       idx_h ? versym[idx_h] & 0x7fff : -1);
+			bad++;
+		}
+		if (!strcmp(names[i], "__vdso_clock_gettime") && idx_h) {
+			int (*f)(clockid_t, struct timespec *) = (void *)(load + sym[idx_h].st_value);
+			struct timespec a, b;
+
+			clock_gettime(CLOCK_REALTIME, &a);
+			if (f(CLOCK_REALTIME, &b) || b.tv_sec < a.tv_sec || b.tv_sec > a.tv_sec + 5)
+				bad++;
+		}
+		if (!strcmp(names[i], "__vdso_getcpu") && idx_h) {
+			long (*f)(unsigned *, unsigned *, void *) = (void *)(load + sym[idx_h].st_value);
+			unsigned cpu = ~0u;
+
+			if (f(&cpu, 0, 0) || cpu >= 64)
+				bad++;
+		}
+	}
+	CHECK(ver == 2 && found == (int)(sizeof(names) / sizeof(*names)) && !bad && !strcmp(soname, "linux-vdso.so.1"),
+	      "x86-64 vDSO: LINUX_2.6 is version %d, %d of %zu functions found by DT_HASH and DT_GNU_HASH at it, soname %s",
+	      ver, found, sizeof(names) / sizeof(*names), soname);
+}
+#endif
+
+/*
+ * Memory shared between an arm64 and an x86 task: the arm64 kwtest makes
+ * code in a memfd that the x86 one runs, rewriting it while the other runs
+ * it (on another CPU when there are two), and the reverse. Each call after
+ * a version is published runs it or a later one. The x86 side is
+ * kwtest-x86_64 xshare run|write FD (xshare_main()); page 1 of the memfd
+ * holds struct xs_ctl.
+ */
+struct xs_ctl {
+	unsigned long published, calls, stale, wrong, stop, ready;
+};
+
+#define XS_REWRITES 150
+
+/* Run the code (the other ISA's task writes it); returns the failures. */
+static int xs_run(char *code, struct xs_ctl *c)
+{
+	while (!__atomic_load_n(&c->stop, __ATOMIC_ACQUIRE)) {
+		unsigned long p0 = __atomic_load_n(&c->published, __ATOMIC_ACQUIRE), r, p1;
+
+		cw_flush(code);	/* arm64: the consumer's IC IVAU */
+		r = cw_call(code);
+		p1 = __atomic_load_n(&c->published, __ATOMIC_ACQUIRE);
+		if (r < CW_PASSES * p0)
+			c->stale++;
+		else if (r > CW_PASSES * (p1 + 1))
+			c->wrong++;
+		__atomic_fetch_add(&c->calls, 1, __ATOMIC_RELEASE);
+	}
+	return c->stale || c->wrong;
+}
+
+/* Wait for `n` more calls by the runner; 0 on a timeout. */
+static int xs_wait(struct xs_ctl *c, unsigned long n)
+{
+	unsigned long c0 = __atomic_load_n(&c->calls, __ATOMIC_ACQUIRE);
+	long end = mv_now_ms() + 10000;
+
+	while (__atomic_load_n(&c->calls, __ATOMIC_ACQUIRE) - c0 < n) {
+		if (mv_now_ms() > end)
+			return 0;
+		sched_yield();
+	}
+	return 1;
+}
+
+/* Write the runner's code (of ISA x86 or not) XS_REWRITES times. */
+static int xs_write(int x86, char *code, struct xs_ctl *c)
+{
+	unsigned long v = __atomic_load_n(&c->published, __ATOMIC_ACQUIRE);
+
+	if (!xs_wait(c, 2500))
+		return 0;
+	for (int i = 0; i < XS_REWRITES; i++) {
+		cw_set_isa(x86, code, ++v);
+		__atomic_store_n(&c->published, v, __ATOMIC_RELEASE);
+		if (!xs_wait(c, 50))
+			return 0;
+	}
+	return 1;
+}
+
+/* kwtest-x86_64 xshare run|write FD */
+static int xshare_main(const char *mode, const char *fdarg)
+{
+	int fd = atoi(fdarg);
+	char *m = mmap(NULL, 2 * 4096, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_SHARED, fd, 0);
+	struct xs_ctl *c = (struct xs_ctl *)(m + 4096);
+
+	if (m == MAP_FAILED)
+		return 2;
+	__atomic_store_n(&c->ready, 1, __ATOMIC_RELEASE);
+	if (!strcmp(mode, "run"))
+		return xs_run(m, c) ? 1 : 0;
+	return xs_write(!CW_X86, m, c) ? 0 : 1;
+}
+
+#ifdef __aarch64__
+static void xshare_checks(void)
+{
+	const char *other = "/usr/bin/kwtest-x86_64";
+	long online = sysconf(_SC_NPROCESSORS_ONLN);
+	unsigned long all = mv_getaff(0);
+
+	if (access(other, X_OK)) {
+		printf("ok   code shared with an x86 task: no %s (skipped)\n", other);
+		return;
+	}
+	for (int x86_runs = 1; x86_runs >= 0; x86_runs--) {
+		int fd = cw_memfd(2), status = -1, ok;
+		char *m = fd < 0 ? MAP_FAILED : mmap(NULL, 2 * 4096, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_SHARED, fd, 0);
+		struct xs_ctl *c = (struct xs_ctl *)(m + 4096);
+		char fdarg[16];
+		pid_t pid;
+
+		if (m == MAP_FAILED) {
+			CHECK(0, "code shared with an x86 task: no memfd mapping");
+			return;
+		}
+		cw_gen_isa(x86_runs, m, 1);
+		c->published = 1;
+		snprintf(fdarg, sizeof(fdarg), "%d", fd);
+		pid = fork();
+		if (pid == 0) {
+			if (online > 1)
+				mv_setaff(0, 2);
+			execl(other, "kwtest", "xshare", x86_runs ? "run" : "write", fdarg, (char *)NULL);
+			_exit(errno == ENOEXEC ? 126 : 127);
+		}
+		if (online > 1)
+			mv_setaff(0, 1);
+		if (x86_runs) {
+			ok = xs_write(1, m, c);
+			__atomic_store_n(&c->stop, 1, __ATOMIC_RELEASE);
+			waitpid(pid, &status, 0);
+		} else {
+			long end = mv_now_ms() + 10000;
+
+			while (!__atomic_load_n(&c->ready, __ATOMIC_ACQUIRE) && mv_now_ms() < end)
+				sched_yield();
+			/* The runner: stopped once the writer exits. */
+			pid_t w;
+
+			ok = 1;
+			for (;;) {
+				unsigned long p0 = __atomic_load_n(&c->published, __ATOMIC_ACQUIRE), r, p1;
+
+				w = waitpid(pid, &status, WNOHANG);
+				if (w)
+					break;
+				cw_flush(m);
+				r = cw_call(m);
+				p1 = __atomic_load_n(&c->published, __ATOMIC_ACQUIRE);
+				if (r < CW_PASSES * p0)
+					c->stale++;
+				else if (r > CW_PASSES * (p1 + 1))
+					c->wrong++;
+				__atomic_fetch_add(&c->calls, 1, __ATOMIC_RELEASE);
+			}
+		}
+		if (all)
+			mv_setaff(0, all);
+		if (WIFEXITED(status) && WEXITSTATUS(status) == 126) {
+			printf("ok   code shared with an x86 task: a kernel without x86 tasks (skipped)\n");
+			munmap(m, 2 * 4096);
+			close(fd);
+			return;
+		}
+		CHECK(ok && WIFEXITED(status) && !WEXITSTATUS(status) && !c->stale && !c->wrong && c->published == 1 + XS_REWRITES,
+		      "code shared with an x86 task (%s runs it%s): %lu versions, %lu calls, %lu stale, %lu wrong; status %#x",
+		      x86_runs ? "x86" : "arm64", online > 1 ? ", on another CPU" : "", c->published, c->calls, c->stale, c->wrong, status);
+		munmap(m, 2 * 4096);
+		close(fd);
+	}
+}
+#endif
 #endif
 
 static void *hot_thread(void *arg)
@@ -6616,6 +7314,10 @@ int main(int argc, char **argv)
 
 	if (argc > 1 && !strcmp(argv[1], "child"))
 		return 7;	/* exec'd by the execve test */
+#if defined(__aarch64__) || defined(__x86_64__)
+	if (argc > 3 && !strcmp(argv[1], "xshare"))
+		return xshare_main(argv[2], argv[3]);	/* exec'd by xshare_checks() */
+#endif
 	if (argc > 1 && !strcmp(argv[1], "cpu")) {
 		unsigned cpu = 99;
 
@@ -6669,6 +7371,11 @@ int main(int argc, char **argv)
 		excl_smp_checks();
 		move_checks();
 		jit_smp_checks();
+#ifdef __x86_64__
+		tsc_aux_checks();
+#else
+		xshare_checks();
+#endif
 		goto done;
 	}
 #endif
@@ -6812,6 +7519,13 @@ int main(int argc, char **argv)
 	excl_smp_checks();
 	move_checks();
 	jit_smp_checks();
+	code_written_checks();
+#ifdef __x86_64__
+	tsc_aux_checks();
+	vdso_x86_checks();
+#else
+	xshare_checks();
+#endif
 #endif
 
 done:

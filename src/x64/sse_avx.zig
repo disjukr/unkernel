@@ -112,6 +112,18 @@ inline fn setLane8(v: *[4]u64, i: usize, val: u8) void {
     v[i >> 3] = (v[i >> 3] & ~(@as(u64, 0xff) << sh)) | (@as(u64, val) << sh);
 }
 
+/// MASKMOVQ / MASKMOVDQU: the bytes they store (`mask`, one bit a byte
+/// from `va`) are checked for writing, both pages, before the first.
+fn maskStoreCheck(s: c.St, va: u64, mask: u32) c.Error!void {
+    if (mask == 0) return;
+    const first: u64 = @ctz(mask);
+    const len: u64 = 32 - @as(u64, @clz(mask)) - first;
+    try c.checkSegmentAccess(s, va +% first, len, true);
+    const mva = try c.checkAccessRange(s, va +% first, len);
+    try s.m.probe(mva, .write);
+    try s.m.probe(c.maskVa(s.r, mva +% (len - 1)), .write);
+}
+
 pub fn execLegacy(s: c.St, insn: d.Insn, next_rip: u64) c.Error!c.Exit {
     const pp: u2 = if (insn.p_f2) 3 else if (insn.p_f3) 2 else if (insn.p_66) 1 else 0;
     if (insn.map == .of and insn.op == 0x77 and !insn.p_66 and !insn.p_f2 and !insn.p_f3) {
@@ -317,6 +329,9 @@ fn execMmxInner(s: c.St, insn: d.Insn, next_rip: u64) c.Error!c.Exit {
             const a = x87.getMm(r, dst_idx);
             const b = x87.getMm(r, src_idx);
             const va = c.segmentAddress(s, d.dataSegment(insn), c.getAddrReg(r, c.RDI, insn.addr_size));
+            var mask: u32 = 0;
+            for (0..8) |i| mask |= @as(u32, @intCast((b >> @intCast(i * 8 + 7)) & 1)) << @intCast(i);
+            try maskStoreCheck(s, va, mask);
             for (0..8) |i| {
                 const byte_b: u8 = @truncate(b >> @intCast(i * 8));
                 if ((byte_b & 0x80) != 0) {
@@ -1562,6 +1577,9 @@ fn execSimd(s: c.St, insn: d.Insn, next_rip: u64, is_vex: bool, l: u1, pp: u2, v
                 const a = c.getYmm(r, dst);
                 const b = c.getYmm(r, insn.rmField());
                 const va = c.segmentAddress(s, d.dataSegment(insn), c.getAddrReg(r, c.RDI, insn.addr_size));
+                var mask: u32 = 0;
+                for (0..16) |i| mask |= @as(u32, getLane8(b, i) >> 7) << @intCast(i);
+                try maskStoreCheck(s, va, mask);
                 for (0..16) |i| {
                     if ((getLane8(b, i) & 0x80) != 0) try c.writeMem(s, u8, va +% i, getLane8(a, i));
                 }

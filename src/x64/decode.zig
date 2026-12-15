@@ -714,6 +714,7 @@ fn validVexForm(insn: Insn) bool {
             0x52, 0x53 => pp == 2 or (pp == 0 and unused),
             0x5b => pp != 3 and unused,
             0xd6 => pp == 1 and unused and short,
+            0xf7 => pp == 1 and unused and short and insn.isReg(),
             0x6f, 0x7f => (pp == 1 or pp == 2) and unused,
             0x6e => pp == 1 and unused and short,
             0x7e => (pp == 1 or pp == 2) and unused and short,
@@ -735,6 +736,8 @@ fn validVexForm(insn: Insn) bool {
             else => true,
         },
         .of38 => switch (insn.op) {
+            // (VEX.0F38 opcodes that exist; the rest are #UD)
+            0x10...0x12, 0x14, 0x15, 0x1b, 0x1f, 0x26, 0x27, 0x42...0x44, 0x48...0x57, 0x5b...0x77, 0x7a...0x8b, 0x8d, 0x8f, 0x94, 0x95, 0xa0...0xa5, 0xb0...0xb5, 0xc0...0xda, 0xe0...0xf1, 0xf4, 0xf8...0xff => false,
             0xf2 => pp == 0 and short,
             0xf3 => pp == 0 and short and switch ((insn.modrm >> 3) & 7) {
                 1, 2, 3 => true,
@@ -773,6 +776,35 @@ fn validVexForm(insn: Insn) bool {
 
 // Constraints shared by the reference executor and decoded/JIT specialization.
 // An optimized handler must not turn an architecturally invalid form into an op.
+/// Mandatory prefixes of legacy SSE forms: an opcode whose forms are
+/// defined for no prefix and 66 only (the MMX and SSE2 integer ops, the
+/// packed logic ops, ...), for 66 only, or for no prefix only is #UD with
+/// any other (F2 before F3 before 66, as execLegacy picks).
+fn validLegacyPrefix(insn: Insn) bool {
+    const pp: u2 = if (insn.p_f2) 3 else if (insn.p_f3) 2 else if (insn.p_66) 1 else 0;
+    return switch (insn.map) {
+        .of => switch (insn.op) {
+            0x14, 0x15, 0x28, 0x29, 0x2b, 0x2e, 0x2f, 0x50, 0x54...0x57, 0xc6 => pp <= 1,
+            0x60...0x6b, 0x6e, 0x71...0x76, 0xd1...0xd5, 0xd7...0xdf, 0xe0...0xe5, 0xe7...0xef, 0xf1...0xfe => pp <= 1,
+            0x6c, 0x6d => pp == 1,
+            else => true,
+        },
+        .of38 => switch (insn.op) {
+            0x00...0x0b, 0x1c...0x1e => pp <= 1,
+            0x10, 0x14, 0x15, 0x17, 0x20...0x25, 0x28...0x2b, 0x30...0x35, 0x37...0x41, 0xdb...0xdf => pp == 1,
+            0xc8...0xcd => pp == 0,
+            else => true,
+        },
+        .of3a => switch (insn.op) {
+            0x0f => pp <= 1,
+            0xcc => pp == 0,
+            0x08...0x0e, 0x14...0x17, 0x20...0x22, 0x40...0x42, 0x44, 0x60...0x63, 0xdf => pp == 1,
+            else => true,
+        },
+        else => true,
+    };
+}
+
 pub fn validEncoding(insn: Insn) bool {
     if (insn.p_lock) {
         if (!insn.has_modrm or insn.isReg()) return false;
@@ -794,6 +826,7 @@ pub fn validEncoding(insn: Insn) bool {
             else => false,
         };
     }
+    if (!insn.is_vex and !validLegacyPrefix(insn)) return false;
     if (insn.is_vex) {
         if (!validVexForm(insn)) return false;
         if (insn.map == .of and insn.op == 0xae) {

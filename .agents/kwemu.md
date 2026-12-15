@@ -167,11 +167,31 @@ block is shaped is the ISA's (a64/tier.md).
   write-TLB entry is replaced or flushed, at kw_x64_run's exit and at
   the x86 run loop's checks; an entry of a newly published page is
   flagged and the code epoch moves, since a store may have gone through
-  it. arm64 pays one plain load per write-TLB fill while no x86 block
-  is valid anywhere, and nothing in UP builds. Not covered: an arm64
-  task's stores into x86 code through shared memory are seen only through
-  flagged entries, and a compiled x86 loop catches up only when it leaves
-  for `run`.
+  it. A CPU whose decode published a page reads the block's bytes again
+  after publishing (`xsRecheck`): a store through an old entry that raced
+  with the decode moves the code epoch then, and every exit sync starts
+  with a full barrier, so that either the exit sees the publication or the
+  recheck sees the store. arm64 tasks catch up the same way: the SMP
+  kernel calls kw_x64_sync after each kw_run while an x86 mm exists, so an
+  arm64 task's store into x86 code through shared memory is seen at the
+  latest when it next leaves kw_run (a system call, an interrupt), as an
+  x86 writer's at its next block end. arm64 pays one plain load per
+  write-TLB fill while no x86 block is valid anywhere, and nothing in UP
+  builds. The table's words are read with plain loads (`xsMarked`,
+  `xsLive`): a reader that misses a publication read the mark epoch before
+  it (fills check it first, seq_cst), so its next sync flags the entry;
+  a release seen late only costs a flagged entry. The unit test "the
+  shared x86 page table under CPUs that run, write and drop x86 code at
+  once" (jit_isa_tests.zig: four reader and two writer threads, ten pages
+  in one bin, so its overflow count too) checks that no published version
+  is missed and that every reference comes back.
+- **Kernel writes into x86 code**. The kernel's writes into user memory
+  (copy_to_user, clear_user, put_user, page-cache and process_vm_writev
+  writes through flush_dcache_page/folio) call kw_x64_code_written while an
+  mm that ran x86 code exists (kernel.md, kwemu contract): it drops the
+  calling CPU's marks of the written chunks, as a store would, and moves
+  the code epoch if another CPU published the page. A64 code still needs
+  IC IVAU after such a write, as on arm64.
 - **FP** (`fpu.zig`). All five rounding modes and flags exact. RNE uses
   host-float fast paths with exact inexact detection. f64 FMA uses Boldo
   & Melquiond's emulated FMA (Dekker product, TwoSum, round to odd),
@@ -280,7 +300,8 @@ region left from.
   stale code in the block's slot qualify),
   the blocks of that page that could be members and have
   counted at least a quarter of the threshold (`pageWarm`, which probes
-  every pc of the page; without it most of them got hot later, one at a
+  every pc of an A64 page and reads the block-table sets of an x86 one,
+  lowest pc first either way; without it most of them got hot later, one at a
   time, and each compiled the region again to join it), then
   breadth-first the decoded, valid, not-yet-compiled
   blocks reachable through side exits, branch targets and call return

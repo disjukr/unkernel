@@ -23,7 +23,7 @@ const builtin = @import("builtin");
 const core = @import("../cpu/core.zig");
 const c = @import("kw_h");
 
-pub const abi_version: u32 = 9;
+pub const abi_version: u32 = 10;
 pub const cpu_size: usize = 9 << 20;
 
 pub const Event = extern struct {
@@ -133,6 +133,14 @@ const ppn_mask: u64 = (1 << 44) - 1;
 /// cutting 3-way conflict thrashing that drops region members).
 pub const block_ways = 4;
 const nsets = 8192;
+/// The block-table sets of one page of x86 pcs: an aligned run of this many
+/// (`blockSetFor`; jitcore.zig pageWarmSets).
+pub const page_sets = 4096 >> block_pc_shift;
+comptime {
+    // pc >> block_pc_hi_shift is the same for every pc of a page, and
+    // blockSetFor's other terms change only the bits below page_sets.
+    std.debug.assert(block_pc_hi_shift >= 12 and page_sets >= 4 and page_sets <= nsets);
+}
 const nblocks = block_ways * nsets;
 /// Op arena (16 bytes per op, 6.45 MiB). With 128K ops, node's startup
 /// filled it every ~2M instructions (about 270 resets per `npx --version`,
@@ -485,6 +493,9 @@ const Priv = extern struct {
     x64: x64_state.Priv,
     /// Several CPUs: this CPU's part of the shared x86 page table.
     xs: XShared,
+    /// IA32_TSC_AUX (kw_x64_set_tsc_aux): what RDTSCP returns in ECX. After
+    /// the fields compiled code reaches, so it moves none of them.
+    tsc_aux: u64,
     /// The JIT's emission state while it emits a module (-Dkwemu-jit; empty
     /// otherwise): off the kernel stack. Stays the last field.
     emit: jc.EmitArea,
@@ -934,28 +945,44 @@ pub const Cpu = extern struct {
     /// page that gets its first marked chunk take the slow path from now on
     /// (its write-TLB entries are found through the reverse map, `WRmap`).
     /// x86 with several CPUs: and hold this CPU's reference to the page in
-    /// the shared table (`xsHold`).
-    fn markCode(self: *Cpu, comptime x86: bool, page: u64, mask: u64) void {
+    /// the shared table (`xsHold`); true if that published the page (its
+    /// first reference: the caller checks the block's bytes again).
+    fn markCode(self: *Cpu, comptime x86: bool, page: u64, mask: u64) bool {
         if (x86 and x64_multi_cpu) {
             const first = self.markChunks(page, mask);
             if (first) self.rmapFlag(page);
-            self.xsHold(page);
+            const announced = self.xsHold(page);
             if (first and rmap_check) self.rmapCheck();
-            return;
+            return announced;
         }
-        if (!self.markChunks(page, mask)) return;
+        if (!self.markChunks(page, mask)) return false;
         self.rmapFlag(page);
         if (rmap_check) self.rmapCheck();
+        return false;
+    }
+
+    /// lookupSlow: x86 block `b` was decoded or revalidated and its page
+    /// published only then (`markCode` true). A store by another CPU between
+    /// the reads of the decode and the publication went through a write-TLB
+    /// entry that the publication did not flag, and that CPU need not catch
+    /// up before it drops the entry: read the bytes again now that the page
+    /// is published (the publication's read-modify-writes order this after
+    /// it). A difference moves the code epoch, so this CPU (at its next
+    /// check, after running the block once, as concurrent cross-modifying
+    /// code may) and every other one check their blocks again.
+    fn xsRecheck(self: *Cpu, comptime D: type, b: *const Block) void {
+        if (!x64_multi_cpu) return;
+        if (!D.validate(self, b)) _ = @atomicRmw(u64, &x64_code_epoch.v, .Add, 1, .seq_cst);
     }
 
     // ---- x86 code shared between CPUs (see `x64_code_epoch`) --------------------
 
     /// This CPU has valid x86 code in `page` (its mark was just set): hold a
     /// reference in the shared table. A page's first reference is
-    /// announced in the ring (`xsAnnounce`).
-    fn xsHold(self: *Cpu, page: u64) void {
+    /// announced in the ring (`xsAnnounce`); true then.
+    fn xsHold(self: *Cpu, page: u64) bool {
         const m = self.markOf(page) orelse unreachable;
-        if (m.key & mark_pub != 0) return;
+        if (m.key & mark_pub != 0) return false;
         m.key |= mark_pub;
         self.priv.xs.pubs += 1;
         _ = @atomicRmw(u64, &xs_refs.v, .Add, 1, .seq_cst);
@@ -982,6 +1009,7 @@ pub const Cpu = extern struct {
             break :blk if (@atomicRmw(u64, &bin[0], .Add, 1, .seq_cst) == 0) xs_pn_all else null;
         };
         if (first) |p| self.xsAnnounce(p);
+        return first != null;
     }
 
     /// Give back the reference mark `m` holds.
@@ -1074,12 +1102,60 @@ pub const Cpu = extern struct {
         self.x64Sync();
     }
 
-    /// kw_x64_run returns (src/x64/run.zig): catch up before the kernel acts
-    /// on what the task did (a futex wake-up of a thread that runs the code
-    /// it wrote).
+    /// kw_x64_run returns (src/x64/run.zig), and kw_x64_sync after kw_run:
+    /// catch up before the kernel acts on what the task did (a futex wake-up
+    /// of a thread that runs the code it wrote).
     pub fn x64Leave(self: *Cpu) void {
         if (!x64_multi_cpu) return;
+        // A full barrier first: a store of this CPU still buffered in the
+        // host is then seen by any CPU that publishes its page after this
+        // CPU's check (it reads the bytes again, `xsRecheck`), or this
+        // check sees that publication.
+        _ = @atomicRmw(u32, &self.priv.hart.fence_word, .Add, 0, .seq_cst);
         if (xsLive() and xsMarkEpoch() != self.priv.xs.synced) self.x64Sync();
+    }
+
+    /// kw_x64_code_written: the kernel wrote [host, host + len) other than
+    /// through a guest store (copy_to_user, a page-cache write,
+    /// process_vm_writev), after the write. x86 code expects any write to
+    /// be seen by the next fetch, so the blocks decoded from those bytes
+    /// must be checked again before they run: this CPU's through its marks,
+    /// as a store into them (`codeStore`), the other CPUs' through the
+    /// shared table and the code epoch. Cheap when no decoded code is there:
+    /// a mark-set probe per page, and with several CPUs one plain load
+    /// while no x86 block is valid anywhere.
+    pub fn x64CodeWritten(self: *Cpu, host: u64, len: u64) void {
+        if (len == 0) return;
+        const end = host +% len;
+        var page = host & ~page_mask;
+        var shared = false;
+        const live = x64_multi_cpu and xsLive();
+        while (true) : (page +%= page_size) {
+            const lo = if (page < host) host - page else 0;
+            const hi = if (end -% page < page_size) end -% page else page_size;
+            if (self.markOf(page)) |m| {
+                const bits = chunkMask(lo, hi - lo);
+                if (m.mask & bits != 0) {
+                    gx(self, Gx.cs_hits, 1);
+                    m.mask &= ~bits;
+                    self.unmarkPage(page);
+                    if (x64_multi_cpu and m.mask == 0 and m.key & mark_pub != 0) self.xsLetGo(m);
+                }
+            }
+            if (live and !shared) shared = xsMarked(page >> page_shift);
+            if (end -% page <= page_size) break;
+        }
+        // After the write (the caller's contract), so a CPU that sees the
+        // epoch move reads the new bytes when it revalidates.
+        if (x64_multi_cpu and shared) _ = @atomicRmw(u64, &x64_code_epoch.v, .Add, 1, .seq_cst);
+    }
+
+    /// kw_x64_set_tsc_aux / RDTSCP (src/x64/ctrl.zig).
+    pub fn setX64TscAux(self: *Cpu, v: u32) void {
+        self.priv.tsc_aux = v;
+    }
+    pub inline fn x64TscAux(self: *const Cpu) u32 {
+        return @truncate(self.priv.tsc_aux);
     }
 
     /// A write-TLB fill of host address `host` while x86 code is valid on
@@ -1346,7 +1422,9 @@ pub const Cpu = extern struct {
             } else if (bs[i].tgen != 0 and bs[i].tgen == self.execGen(keyVa(bs[i].pc))) {
                 const page = bs[i].host & ~page_mask;
                 _ = self.markChunks(page, bs[i].mask);
-                if (xs_keep and blockSetFor(false, bs[i].pc) != i & ~@as(usize, block_ways - 1)) self.xsHold(page);
+                // Valid before the reset (its reference was held or given
+                // back just now, so no store went unseen): no recheck.
+                if (xs_keep and blockSetFor(false, bs[i].pc) != i & ~@as(usize, block_ways - 1)) _ = self.xsHold(page);
             }
         }
         if (xs_keep) {
@@ -1615,7 +1693,7 @@ pub const Cpu = extern struct {
         for (ways) |*b| {
             if (b.pc == pc and b.host == host and b.op != op_gone and D.validate(self, b)) {
                 b.tgen = gen;
-                self.markCode(isX86(D), host & ~page_mask, b.mask);
+                if (self.markCode(isX86(D), host & ~page_mask, b.mask)) self.xsRecheck(D, b);
                 count(self, "revalidated", 1);
                 return b;
             }
@@ -1643,7 +1721,7 @@ pub const Cpu = extern struct {
         b.tgen = gen;
         b.jx = if (jc.enabled) jc.newBlock(self) else .{};
         if (jc.enabled and heat != jc.never) b.jx.st = heat;
-        self.markCode(isX86(D), host & ~page_mask, b.mask);
+        if (self.markCode(isX86(D), host & ~page_mask, b.mask)) self.xsRecheck(D, b);
         return b;
     }
 

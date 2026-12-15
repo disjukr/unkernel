@@ -96,20 +96,13 @@ fn checkTarget(e: *Emit, at: At, local: u32) void {
 
 /// A direct target: canonical in 64-bit mode; in compatibility mode within
 /// the CS limit (state.validBranchTarget), which far transfers can change
-/// between runs of the same code.
+/// between runs of the same code: mem.csGuard, on the main path.
 fn checkFixedTarget(e: *Emit, at: At, target: u64) void {
     if (!e.x.is_compat) {
         if (!state.canonical(target)) e.handBack(at.k, at.pc);
         return;
     }
-    e.k64(target);
-    e.get(jc.l_x);
-    e.addr();
-    e.mem(W.i64_load32_u, 2, @offsetOf(state.Regs, "seg_limit") + 4);
-    e.op(W.i64_gt_u);
-    e.open(W.@"if", W.void_t);
-    e.handBack(at.k, at.pc);
-    e.close();
+    mem.csGuard(e, at);
 }
 
 fn directExit(e: *Emit, pc: u64) void {
@@ -123,9 +116,10 @@ fn directExit(e: *Emit, pc: u64) void {
 pub fn emit(e: *Emit, o: Op, at: At) void {
     switch (o.h) {
         .jcc_side => {
+            mem.csGuard(e, at);
             alu.cond(e, @truncate(o.d));
             e.open(W.@"if", W.void_t);
-            checkFixedTarget(e, at, o.imm);
+            if (!e.x.is_compat) checkFixedTarget(e, at, o.imm);
             const tgt_key = keyOf(at.b, o.imm);
             if (e.rg) |rg| {
                 e.regionSide(rg, tgt_key, at.k, at.b);
@@ -136,7 +130,9 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
             e.close();
         },
         .jcc_exit => {
-            if (e.x.is_compat or !state.canonical(o.imm)) {
+            if (e.x.is_compat) {
+                mem.csGuard(e, at);
+            } else if (!state.canonical(o.imm)) {
                 alu.cond(e, @truncate(o.d));
                 e.open(W.@"if", W.void_t);
                 checkFixedTarget(e, at, o.imm);
@@ -335,7 +331,13 @@ fn indirectTargets(e: *Emit, rg: *Region, ret: bool) void {
         ordered[pos] = i;
         n += 1;
     }
-    if (n != 0) targetTree(e, rg, ordered[0..n]);
+    if (n == 0) return;
+    // Every leaf transfers to its member with the flags deferred
+    // (`syncTransfer`): do that once here, for all of them; the path that
+    // leaves the region (no member matched) syncs from the state before.
+    const saved = jit.syncIndirect(e);
+    targetTree(e, rg, ordered[0..n]);
+    e.x.alu = saved;
 }
 
 fn targetTree(e: *Emit, rg: *Region, members: []const usize) void {

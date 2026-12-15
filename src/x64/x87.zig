@@ -945,21 +945,82 @@ fn fscale80Controlled(x: F80, s: F80, _: u8, rm: u32, sw: *u16, control: u16) F8
     return roundPack80Controlled(ux.s, ux.e + n, ux.sig, 0, 64, rm, sw, control);
 }
 
-fn exp2Frac80(x: F80) F80 {
-    var sw: u16 = 0;
-    const z = mul80(x, const_ln2, 64, c.fpu.RNE, &sw);
-    var term = const_one;
-    var sum = const_one;
-    var k: i64 = 1;
-    while (k <= 28) : (k += 1) {
-        const kd = fromSignedInt(k);
-        term = div80(mul80(term, z, 64, c.fpu.RNE, &sw), kd, 64, c.fpu.RNE, &sw);
-        sum = add80(sum, term, false, 64, c.fpu.RNE, &sw);
+// The transcendental instructions evaluate in binary128 (113 bits) and round
+// once to the 80-bit result, in the guest's rounding mode with C1, #P and #U
+// as for a single rounding; precision control does not apply to them.
+
+/// A value (hi + lo) * 2^e of binary128 parts. lo holds what hi's 113 bits
+/// leave out, or only its sign (`wide_tiny`): that decides the rounding when
+/// hi lies on an 80-bit rounding boundary, as sin x and atan x do just
+/// below a tiny x, and cos x just below 1.
+const Wide2 = struct {
+    hi: f128,
+    lo: f128 = 0,
+    e: i32 = 0,
+
+    fn neg(self: Wide2) Wide2 {
+        return .{ .hi = -self.hi, .lo = -self.lo, .e = self.e };
     }
-    return sum;
+};
+
+/// A correction too small for binary128's range: only its sign matters.
+const wide_tiny: f128 = 0x1p-200;
+
+const wide_ln2: f128 = 0.693147180559945309417232121458176568075500134360255254120680009493;
+const wide_pi: f128 = 3.141592653589793238462643383279502884197169399375105820974944592308;
+const wide_sqrt2: f128 = 1.414213562373095048801688724209698078569671875376948073176679737990;
+
+// Binary128 intermediates keep guard bits beyond the 80-bit result; the
+// final result follows the guest x87 CW.
+fn wide80(x: F80) f128 {
+    var exponent: u128 = x.exp & 0x7fff;
+    if (exponent == 0 and (x.sig >> 63) != 0) exponent = 1;
+    const fraction: u128 = if (exponent == 0) x.sig else x.sig & 0x7fff_ffff_ffff_ffff;
+    const bits = (@as(u128, x.exp >> 15) << 127) | (exponent << 112) | (fraction << 49);
+    return @bitCast(bits);
+}
+
+/// The significand of a nonzero finite x in [1, 2) as binary128 (exact).
+fn wideSig(x: F80) f128 {
+    const ux = unpack80(x);
+    return wide80(.{ .sig = ux.sig, .exp = bias80 });
+}
+
+fn roundWide80(value: f128, exponent_adjust: i32, control: u16, sw: *u16) F80 {
+    return roundWide2(.{ .hi = value, .e = exponent_adjust }, control, sw);
+}
+
+fn roundWide2(v: Wide2, control: u16, sw: *u16) F80 {
+    @setFloatMode(.strict);
+    // hi = hi + lo rounded, lo its exact error (TwoSum); a lone hi keeps
+    // the sign of a zero
+    const hi = if (v.lo == 0) v.hi else v.hi + v.lo;
+    const b = hi - v.hi;
+    const lo = if (v.lo == 0) 0 else (v.hi - (hi - b)) + (v.lo - b);
+    const raw: u128 = @bitCast(hi);
+    const sign = (raw >> 127) != 0;
+    const exponent: i32 = @intCast((raw >> 112) & 0x7fff);
+    var significand = raw & ((@as(u128, 1) << 112) - 1);
+    if (exponent == 0x7fff) return .{ .sig = 0x8000_0000_0000_0000 | @as(u64, @truncate(significand >> 49)), .exp = mkExp(sign, 0x7fff) };
+    if (exponent != 0) significand |= @as(u128, 1) << 112;
+    var sig_hi: u64 = @truncate(significand >> 49);
+    var sig_lo: u64 = @truncate(significand << 15);
+    if (lo != 0 and significand != 0) {
+        // Below binary128's last place: just beyond hi or just short of it.
+        // sig_lo's low 15 bits are zero, so this changes no rounding but
+        // one that hi lies on.
+        if ((lo < 0) == sign) {
+            sig_lo |= 1;
+        } else {
+            if (sig_lo == 0) sig_hi -%= 1;
+            sig_lo -%= 1;
+        }
+    }
+    return roundPack80Controlled(sign, (if (exponent == 0) @as(i32, 1) else exponent) + v.e, sig_hi, sig_lo, 64, rcToFpu(control), sw, control);
 }
 
 fn f2xm180(x: F80, sw: *u16, control: u16) F80 {
+    @setFloatMode(.strict);
     if (isUnsupported(x)) {
         sw.* |= 1;
         return qnan80;
@@ -971,133 +1032,91 @@ fn f2xm180(x: F80, sw: *u16, control: u16) F80 {
     if (isZero(x)) return x;
     // 2^-inf - 1 = -1 and 2^+inf - 1 = +inf, both exact.
     if (isInf(x)) return if (signOf(x)) F80{ .sig = const_one.sig, .exp = const_one.exp | 0x8000 } else x;
-    if ((x.exp & 0x7fff) < bias80 or ((x.exp & 0x7fff) == bias80 and x.sig == 0x8000_0000_0000_0000)) {
-        @setFloatMode(.strict);
-        if (isDenormal(x)) sw.* |= 2;
-        sw.* |= 0x20;
-        const z = wide80(x) * wide_ln2;
-        var term = z;
-        var sum = z;
-        var n: u32 = 2;
-        while (n <= 100) : (n += 1) {
-            term *= z / @as(f128, @floatFromInt(n));
-            const next = sum + term;
-            if (next == sum) break;
-            sum = next;
-        }
-        return roundWide80(sum, 0, control, sw);
+    if (isDenormal(x)) sw.* |= 2;
+    sw.* |= 0x20;
+    const ux = unpack80(x);
+    if (ux.e >= bias80) {
+        // 2^1 - 1 = 1 and 2^-1 - 1 = -0.5, exact (#P as on Intel CPUs).
+        // Beyond the domain, |x| > 1, the result is undefined; Intel CPUs
+        // return the operand.
+        sw.* &= ~@as(u16, 0x200);
+        if (ux.e == bias80 and ux.sig == 0x8000_0000_0000_0000) return if (ux.s) F80{ .sig = const_one.sig, .exp = 0xbffe } else const_one;
+        return x;
     }
-    const z = mul80(x, const_ln2, 64, c.fpu.RNE, sw);
-    var term = z;
-    var sum = z;
-    var k: i64 = 2;
-    while (k <= 28) : (k += 1) {
-        const kd = fromSignedInt(k);
-        term = div80(mul80(term, z, 64, c.fpu.RNE, sw), kd, 64, c.fpu.RNE, sw);
-        sum = add80(sum, term, false, 64, c.fpu.RNE, sw);
+    // 2^x - 1 = x ln2 (1 + z/2! + z^2/3! + ...), z = x ln2, |z| < 0.7
+    const xn = wide80(.{ .sig = ux.sig, .exp = mkExp(ux.s, bias80) });
+    const z = ldexpWide(xn, ux.e - bias80) * wide_ln2;
+    var term: f128 = 1;
+    var sum: f128 = 1;
+    var n: u32 = 2;
+    while (n <= 60) : (n += 1) {
+        term *= z / @as(f128, @floatFromInt(n));
+        if (@abs(term) < 0x1p-120) break;
+        sum += term;
+    }
+    return roundWide80(xn * wide_ln2 * sum, ux.e - bias80, control, sw);
+}
+
+/// ln((1 + u) / (1 - u)) / 2 - u = u^3/3 + u^5/5 + ..., for |u| < 0.18.
+fn atanhTail(u: f128) f128 {
+    @setFloatMode(.strict);
+    const square = u * u;
+    var power = u;
+    var sum: f128 = 0;
+    var n: u32 = 3;
+    while (n <= 99) : (n += 2) {
+        power *= square;
+        const term = power / @as(f128, @floatFromInt(n));
+        if (@abs(term) <= @abs(u) * 0x1p-120) break;
+        sum += term;
     }
     return sum;
 }
 
-fn log2Pos80(x: F80, sw: *u16) F80 {
-    const ux = unpack80(x);
-    var k: i64 = ux.e - bias80;
-    var m: F80 = .{ .sig = ux.sig, .exp = bias80 };
-    const sqrt2_sig: u64 = 0xb504_f333_f9de_6484;
-    if (m.sig > sqrt2_sig) {
-        m.exp = bias80 - 1;
+/// log2(m * 2^k) for m in [1, 2): m is first moved to [sqrt(1/2), sqrt(2)),
+/// so that m - 1 is exact and a result near zero keeps its precision.
+fn log2Wide(m_in: f128, k_in: i32) f128 {
+    @setFloatMode(.strict);
+    var m = m_in;
+    var k = k_in;
+    if (m > wide_sqrt2) {
+        m *= 0.5;
         k += 1;
     }
-    const num = add80(m, const_one, true, 64, c.fpu.RNE, sw);
-    const den = add80(m, const_one, false, 64, c.fpu.RNE, sw);
-    const u = div80(num, den, 64, c.fpu.RNE, sw);
-    const usq = mul80(u, u, 64, c.fpu.RNE, sw);
-    var term = u;
-    var sum = u;
-    var j: i64 = 3;
-    while (j <= 39) : (j += 2) {
-        term = mul80(term, usq, 64, c.fpu.RNE, sw);
-        sum = add80(sum, div80(term, fromSignedInt(j), 64, c.fpu.RNE, sw), false, 64, c.fpu.RNE, sw);
-    }
-    const ln_m = mul80(sum, fromSignedInt(2), 64, c.fpu.RNE, sw);
-    const log2_m = mul80(ln_m, const_l2e, 64, c.fpu.RNE, sw);
-    return add80(fromSignedInt(k), log2_m, false, 64, c.fpu.RNE, sw);
+    const u = (m - 1) / (m + 1);
+    return @as(f128, @floatFromInt(k)) + (2 * (u + atanhTail(u))) / wide_ln2;
 }
 
-// Binary128 intermediates retain guard bits for log1p without first rounding
-// 1+x to an 80-bit value. The final result still follows the guest x87 CW.
-fn wide80(x: F80) f128 {
-    var exponent: u128 = x.exp & 0x7fff;
-    if (exponent == 0 and (x.sig >> 63) != 0) exponent = 1;
-    const fraction: u128 = if (exponent == 0) x.sig else x.sig & 0x7fff_ffff_ffff_ffff;
-    const bits = (@as(u128, x.exp >> 15) << 127) | (exponent << 112) | (fraction << 49);
-    return @bitCast(bits);
-}
-
-fn roundWide80(value: f128, exponent_adjust: i32, control: u16, sw: *u16) F80 {
-    const raw: u128 = @bitCast(value);
-    const sign = (raw >> 127) != 0;
-    const exponent: i32 = @intCast((raw >> 112) & 0x7fff);
-    var significand = raw & ((@as(u128, 1) << 112) - 1);
-    if (exponent == 0x7fff) return .{ .sig = 0x8000_0000_0000_0000 | @as(u64, @truncate(significand >> 49)), .exp = mkExp(sign, 0x7fff) };
-    if (exponent != 0) significand |= @as(u128, 1) << 112;
-    return roundPack80Controlled(sign, (if (exponent == 0) @as(i32, 1) else exponent) + exponent_adjust, @truncate(significand >> 49), @truncate(significand << 15), 64, rcToFpu(control), sw, control);
-}
-
+/// y * log2(1 + x) for 0 < |x| < 0.5, without forming 1 + x: log2(1 + x) =
+/// x (2 / (2 + x)) (1 + u^2/3 + u^4/5 + ...) / ln2 with u = x / (2 + x).
 fn log1pProduct80(y: F80, x: F80, sw: *u16, control: u16) F80 {
     @setFloatMode(.strict);
     if (isDenormal(x) or isDenormal(y)) sw.* |= 2;
     if (isZero(y)) return .{ .sig = 0, .exp = mkExp(signOf(y) != signOf(x), 0) };
     if (isInf(y)) return .{ .sig = 0x8000_0000_0000_0000, .exp = mkExp(signOf(y) != signOf(x), 0x7fff) };
-    const argument = wide80(x);
-    const u = argument / (2 + argument);
-    const square = u * u;
-    var term = u;
-    var sum = u;
-    var n: u32 = 3;
-    while (n <= 99) : (n += 2) {
-        term *= square;
-        const next = sum + term / @as(f128, @floatFromInt(n));
-        if (next == sum) break;
-        sum = next;
-    }
-    const ln2: f128 = 0.693147180559945309417232121458176568075500134360255254120680009493;
-    const uy = unpack80(y);
-    const normalized_y = F80{ .sig = uy.sig, .exp = mkExp(uy.s, bias80) };
-    sw.* |= 0x20;
-    const result = wide80(normalized_y) * ((2 * sum) / ln2);
-    return roundWide80(result, uy.e - bias80, control, sw);
-}
-
-const wide_ln2: f128 = 0.693147180559945309417232121458176568075500134360255254120680009493;
-const wide_pi: f128 = 3.141592653589793238462643383279502884197169399375105820974944592308;
-
-fn log2Wide80(x: F80) f128 {
-    @setFloatMode(.strict);
     const ux = unpack80(x);
-    const m = wide80(.{ .sig = ux.sig, .exp = bias80 });
-    const u = (m - 1) / (m + 1);
-    const square = u * u;
-    var term = u;
-    var sum = u;
-    var n: u32 = 3;
-    while (n <= 200) : (n += 2) {
-        term *= square;
-        const next = sum + term / @as(f128, @floatFromInt(n));
-        if (next == sum) break;
-        sum = next;
-    }
-    return @as(f128, @floatFromInt(ux.e - bias80)) + (2 * sum) / wide_ln2;
+    const uy = unpack80(y);
+    const xn = wide80(.{ .sig = ux.sig, .exp = mkExp(ux.s, bias80) });
+    const yn = wide80(.{ .sig = uy.sig, .exp = mkExp(uy.s, bias80) });
+    const argument = ldexpWide(xn, ux.e - bias80);
+    const denominator = 2 + argument;
+    const u = argument / denominator;
+    const factor = (2 / denominator) * (1 + (if (u == 0) 0 else atanhTail(u) / u)) / wide_ln2;
+    sw.* |= 0x20;
+    return tinyResult(roundWide80(yn * xn * factor, (uy.e - bias80) + (ux.e - bias80), control, sw), sw);
 }
 
 fn fyl2x80(y: F80, x: F80, plus1: bool, sw: *u16, control: u16) F80 {
+    @setFloatMode(.strict);
     if (isUnsupported(y) or isUnsupported(x)) {
         sw.* |= 1;
         return qnan80;
     }
     if (isNan(y) or isNan(x)) return propagateNan80(y, x, sw);
     if (plus1 and !isZero(x) and (x.exp & 0x7fff) < bias80 - 1) return log1pProduct80(y, x, sw, control);
-    const xp = if (plus1) add80(x, const_one, false, 64, c.fpu.RNE, sw) else x;
+    // The special cases of 1 + x (|x| >= 0.5 here) need only its class.
+    var dummy: u16 = 0;
+    const xp = if (plus1) add80(x, const_one, false, 64, c.fpu.RNE, &dummy) else x;
     if (signOf(xp) and !isZero(xp)) {
         sw.* |= 0x01;
         return qnan80;
@@ -1120,79 +1139,67 @@ fn fyl2x80(y: F80, x: F80, plus1: bool, sw: *u16, control: u16) F80 {
         return .{ .sig = 0x8000_0000_0000_0000, .exp = mkExp(signOf(y), 0x7fff) };
     }
     if (plus1 and isZero(x)) return mul80(y, x, 64, c.fpu.RNE, sw);
-    if (!isInf(y)) {
-        @setFloatMode(.strict);
-        if (isDenormal(y) or isDenormal(x)) sw.* |= 2;
-        const logarithm = log2Wide80(xp);
-        if (isZero(y)) return .{ .sig = 0, .exp = mkExp(signOf(y) != (logarithm < 0), 0) };
-        if (logarithm != 0) sw.* |= 0x20;
-        const uy = unpack80(y);
-        const normalized = wide80(.{ .sig = uy.sig, .exp = mkExp(uy.s, bias80) });
-        return roundWide80(normalized * logarithm, uy.e - bias80, control, sw);
+    if (isInf(y)) {
+        // Only the sign of the logarithm (or its being zero) matters, so
+        // its rounding flags are not reported.
+        if (isDenormal(x)) sw.* |= 2;
+        const sign_of_log: F80 = if (plus1)
+            (if (signOf(x)) F80{ .sig = const_one.sig, .exp = 0xbfff } else const_one)
+        else if (x.exp == const_one.exp and x.sig == const_one.sig)
+            zero80_pos
+        else if ((x.exp & 0x7fff) < bias80)
+            F80{ .sig = const_one.sig, .exp = 0xbfff }
+        else
+            const_one;
+        return mul80(y, sign_of_log, 64, c.fpu.RNE, sw);
     }
-    // y is infinite: only its product with the logarithm's sign (or zero)
-    // matters, so the logarithm's own rounding flags are not reported.
-    var log_sw: u16 = 0;
-    return mul80(y, log2Pos80(xp, &log_sw), 64, c.fpu.RNE, sw);
+    if (isDenormal(y) or isDenormal(x)) sw.* |= 2;
+    const logarithm = if (plus1) blk: {
+        // 1 + x for |x| >= 0.5 (beyond FYL2XP1's domain): exact in binary128
+        // up to 2^49.
+        const parts = std.math.frexp(wide80(x) + 1);
+        break :blk log2Wide(parts.significand * 2, parts.exponent - 1);
+    } else log2Wide(wideSig(x), unpack80(x).e - bias80);
+    if (isZero(y)) return .{ .sig = 0, .exp = mkExp(signOf(y) != (logarithm < 0), 0) };
+    if (logarithm != 0) sw.* |= 0x20;
+    const uy = unpack80(y);
+    const normalized = wide80(.{ .sig = uy.sig, .exp = mkExp(uy.s, bias80) });
+    return tinyResult(roundWide80(normalized * logarithm, uy.e - bias80, control, sw), sw);
 }
 
-fn atanUnit80(z: F80, sw: *u16) F80 {
-    const tan_pi8: F80 = .{ .sig = 0xd413_cccf_e779_9211, .exp = 0x3ffd };
-    var dummy: u16 = 0;
-    const cmp = cmp80(z, tan_pi8, false, &dummy);
-    if (!cmp.c0 and !cmp.c3) {
-        const num = add80(z, const_one, true, 64, c.fpu.RNE, sw);
-        const den = add80(z, const_one, false, 64, c.fpu.RNE, sw);
-        const u = div80(num, den, 64, c.fpu.RNE, sw);
-        const pi4: F80 = .{ .sig = const_pi.sig, .exp = const_pi.exp - 2 };
-        return add80(pi4, atanUnit80(u, sw), false, 64, c.fpu.RNE, sw);
-    }
-    const z2 = mul80(z, z, 64, c.fpu.RNE, sw);
-    var term = z;
-    var sum = z;
-    var k: i64 = 3;
-    var neg = true;
-    while (k <= 45) : (k += 2) {
-        term = mul80(term, z2, 64, c.fpu.RNE, sw);
-        sum = add80(sum, div80(term, fromSignedInt(k), 64, c.fpu.RNE, sw), neg, 64, c.fpu.RNE, sw);
-        neg = !neg;
-    }
-    return sum;
-}
-
+/// atan(z) for z >= 0 (or infinite): atan(z) = pi/2 - atan(1/z); atan(z) =
+/// pi/4 + atan((z-1)/(z+1)), whose argument is in (-0.43, 0] for z in
+/// (0.4, 1]: one pass of each reduction, then the odd series.
 fn atanWide(z_in: f128) f128 {
     @setFloatMode(.strict);
-    // atan(-z) = -atan(z); atan(z) = pi/2 - atan(1/z); atan(z) = pi/4 +
-    // atan((z-1)/(z+1)), whose argument is in (-0.43, 0] for z in (0.4, 1]:
-    // one pass of each reduction, then the odd series (no recursion: the
-    // last map is an involution around tan(pi/8)).
-    const negative = z_in < 0;
-    var z = if (negative) -z_in else z_in;
+    var z = z_in;
     const inverted = z > 1;
     if (inverted) z = 1 / z;
     const shifted = z > 0.4;
     if (shifted) z = (z - 1) / (z + 1);
-    var sum = atanSeries(z);
+    var sum = z + z * atanTail(z * z);
     if (shifted) sum = wide_pi / 4 + sum;
     if (inverted) sum = wide_pi / 2 - sum;
-    return if (negative) -sum else sum;
+    return sum;
 }
 
-fn atanSeries(z: f128) f128 {
+/// atan(z) / z - 1 = -z^2/3 + z^4/5 - ..., for z^2 = square < 0.25.
+fn atanTail(square: f128) f128 {
     @setFloatMode(.strict);
-    var term = z;
-    var sum = z;
+    var power: f128 = 1;
+    var sum: f128 = 0;
     var n: u32 = 3;
     while (n <= 201) : (n += 2) {
-        term *= -z * z;
-        const next = sum + term / @as(f128, @floatFromInt(n));
-        if (next == sum) break;
-        sum = next;
+        power *= -square;
+        const term = power / @as(f128, @floatFromInt(n));
+        if (@abs(term) < 0x1p-120) break;
+        sum += term;
     }
     return sum;
 }
 
 fn fpatan80(y: F80, x: F80, sw: *u16, control: u16) F80 {
+    @setFloatMode(.strict);
     if (isUnsupported(y) or isUnsupported(x)) {
         sw.* |= 1;
         return qnan80;
@@ -1216,20 +1223,31 @@ fn fpatan80(y: F80, x: F80, sw: *u16, control: u16) F80 {
     if (isZero(x) or isInf(y)) {
         return roundWide80(if (sy) -wide_pi / 2 else wide_pi / 2, 0, control, sw);
     }
-    const ax: F80 = .{ .sig = x.sig, .exp = x.exp & 0x7fff };
-    const ay: F80 = .{ .sig = y.sig, .exp = y.exp & 0x7fff };
-    @setFloatMode(.strict);
     sw.* |= 0x20;
-    const uy = unpack80(y);
-    const ux = unpack80(x);
-    if (!sx and uy.e - ux.e < -100) {
-        const numerator = wide80(.{ .sig = uy.sig, .exp = mkExp(sy, bias80) });
-        const denominator = wide80(.{ .sig = ux.sig, .exp = bias80 });
-        return roundWide80(numerator / denominator, uy.e - ux.e, control, sw);
+    // |y / x| = (qn + ql) * 2^qe with qn in [1, 2) and ql its division error
+    const yn = wideSig(y);
+    const xn = wideSig(x);
+    var qn = yn / xn;
+    var ql = @mulAdd(f128, -qn, xn, yn) / xn;
+    var qe = unpack80(y).e - unpack80(x).e;
+    if (qn < 1) {
+        qn *= 2;
+        ql *= 2;
+        qe -= 1;
     }
-    const angle = atanWide(wide80(ay) / wide80(ax));
-    const result = if (sx) wide_pi - angle else angle;
-    return roundWide80(if (sy) -result else result, 0, control, sw);
+    var result: Wide2 = undefined;
+    if (!sx and qe < -1) {
+        // atan(q) = q (1 + tail(q^2)), q < 0.5: scaled, so that a tiny q
+        // keeps both its precision and the direction of its rounding.
+        const square = ldexpWide(qn * qn, 2 * qe);
+        var tail = atanTail(square);
+        if (tail == 0) tail = -wide_tiny;
+        result = .{ .hi = qn, .lo = qn * tail + ql / (1 + square), .e = qe };
+    } else {
+        const angle = atanWide(ldexpWide(qn, qe) + ldexpWide(ql, qe));
+        result = .{ .hi = if (sx) wide_pi - angle else angle };
+    }
+    return tinyResult(roundWide2(if (sy) result.neg() else result, control, sw), sw);
 }
 
 /// Sine and tangent are always inexact (sincos80 sets #P), so a denormal
@@ -1239,20 +1257,88 @@ fn tinyResult(v: F80, sw: *u16) F80 {
     return v;
 }
 
-fn sincos80(x_in: F80, sw: *u16) ?struct { s: f128, c: f128 } {
+/// x * 2^e, out of line: inlined, each use adds its temporaries to the
+/// caller's frame.
+noinline fn ldexpWide(x: f128, e: i32) f128 {
+    return std.math.ldexp(x, e);
+}
+
+/// The reduced argument of sincos80: |x| = q pi/2 + r, r = +-(rn + rl) * 2^re
+/// with rn in [1, 2) and |r| <= pi/4.
+const Reduced = struct { rn: f128, rl: f128 = 0, re: i32, negative: bool = false, quadrant: u2 = 0 };
+
+/// For a finite nonzero x with |x| < 2^63; out of line to keep its 256-bit
+/// arithmetic off sincos80's frame.
+noinline fn reduceTrig(sig: u64, e: i32) Reduced {
+    @setFloatMode(.strict);
+    if (e - bias80 < -1) return .{ .rn = wide80(.{ .sig = sig, .exp = bias80 }), .re = e - bias80 };
+    // Intel's internal Pi is 0xc90fdaa22168c234c / 2^66: the reduction
+    // is exact against it (fixed point, 192 fraction bits), as the
+    // hardware's is, so arguments near multiples of pi/2 give its
+    // results.
+    const half_pi: u256 = @as(u256, 0x3243f6a8885a308d3) << 127;
+    const fixed = @as(u256, sig) << @as(u8, @intCast(e - bias80 + 129));
+    const quotient = (fixed + half_pi / 2) / half_pi;
+    const multiple = quotient * half_pi;
+    const negative = fixed < multiple;
+    const magnitude = if (negative) multiple - fixed else fixed - multiple;
+    // Not zero: the 66-bit odd multiplier cannot divide a 64-bit
+    // significand. Should it be, the result is that of a tiny r.
+    if (magnitude == 0) return .{ .rn = 1, .re = -16600, .negative = negative, .quadrant = @truncate(quotient) };
+    const p: u32 = 255 - @as(u32, @clz(magnitude));
+    var r: Reduced = .{ .rn = undefined, .re = @as(i32, @intCast(p)) - 192, .negative = negative, .quadrant = @truncate(quotient) };
+    if (p >= 112) {
+        const shift: u8 = @intCast(p - 112);
+        r.rn = @as(f128, @floatFromInt(@as(u128, @truncate(magnitude >> shift)))) * 0x1p-112;
+        const rest = magnitude & ((@as(u256, 1) << shift) - 1);
+        const drop: u8 = if (shift > 120) shift - 120 else 0;
+        r.rl = ldexpWide(@as(f128, @floatFromInt(@as(u128, @truncate(rest >> drop)))), @as(i32, drop) - @as(i32, @intCast(p)));
+    } else {
+        r.rn = ldexpWide(@as(f128, @floatFromInt(@as(u128, @truncate(magnitude)))), -@as(i32, @intCast(p)));
+    }
+    return r;
+}
+
+/// sin(r) / r = 1 + ts and cos(r) = 1 + tc for square = r^2, ts and tc
+/// the series without their first term; a tail below binary128's range
+/// keeps only its sign.
+noinline fn trigSeries(square: f128) struct { ts: f128, tc: f128 } {
+    @setFloatMode(.strict);
+    var ts: f128 = 0;
+    var tc: f128 = 0;
+    var sin_term: f128 = 1;
+    var cos_term: f128 = 1;
+    var k: u32 = 1;
+    while (k <= 32) : (k += 1) {
+        sin_term *= -square / @as(f128, @floatFromInt((2 * k) * (2 * k + 1)));
+        cos_term *= -square / @as(f128, @floatFromInt((2 * k - 1) * (2 * k)));
+        ts += sin_term;
+        tc += cos_term;
+        if (@abs(cos_term) < 0x1p-125) break;
+    }
+    return .{ .ts = if (ts == 0) -wide_tiny else ts, .tc = if (tc == 0) -wide_tiny else tc };
+}
+
+/// The two results an instruction wants: FPTAN's tangent, FSINCOS's sine and
+/// cosine, FSIN's sine, FCOS's cosine (in `a`).
+const Trig = struct { a: Wide2, b: Wide2 = .{ .hi = 0 } };
+
+noinline fn sincos80(x_in: F80, op: u8, sw: *u16) ?Trig {
     @setFloatMode(.strict);
     if (isUnsupported(x_in)) {
         sw.* |= 1;
-        return .{ .s = wide80(qnan80), .c = wide80(qnan80) };
+        const n: Wide2 = .{ .hi = wide80(qnan80) };
+        return .{ .a = n, .b = n };
     }
     if (isNan(x_in)) {
         if (isSnan(x_in)) sw.* |= 1;
-        const n = wide80(.{ .sig = x_in.sig | 0x4000_0000_0000_0000, .exp = x_in.exp });
-        return .{ .s = n, .c = n };
+        const n: Wide2 = .{ .hi = wide80(.{ .sig = x_in.sig | 0x4000_0000_0000_0000, .exp = x_in.exp }) };
+        return .{ .a = n, .b = n };
     }
     if (isInf(x_in)) {
         sw.* |= 1;
-        return .{ .s = wide80(qnan80), .c = wide80(qnan80) };
+        const n: Wide2 = .{ .hi = wide80(qnan80) };
+        return .{ .a = n, .b = n };
     }
     const ux = unpack80(x_in);
     if (ux.e - bias80 >= 63) {
@@ -1260,56 +1346,69 @@ fn sincos80(x_in: F80, sw: *u16) ?struct { s: f128, c: f128 } {
         return null;
     }
     sw.* &= ~@as(u16, 0x400);
-    if (isZero(x_in)) return .{ .s = wide80(x_in), .c = 1 };
+    if (isZero(x_in)) return if (op == 0xff) .{ .a = .{ .hi = 1 } } else .{ .a = .{ .hi = wide80(x_in) }, .b = .{ .hi = 1 } };
     if (isDenormal(x_in)) sw.* |= 2;
     sw.* |= 0x20;
-    var reduced: f128 = undefined;
-    var quadrant: u2 = 0;
-    if (ux.e - bias80 < -1) {
-        reduced = wide80(.{ .sig = x_in.sig, .exp = x_in.exp & 0x7fff });
-    } else {
-        // Intel's internal Pi is 0xc90fdaa22168c234c / 2^66.
-        // Exact fixed-point reduction avoids losing low argument bits when a
-        // 63-bit quotient multiplies that 66-significant-bit approximation.
-        const half_pi: u256 = @as(u256, 0x3243f6a8885a308d3) << 127;
-        const fixed = @as(u256, ux.sig) << @as(u8, @intCast(ux.e - bias80 + 129));
-        const quotient = (fixed + half_pi / 2) / half_pi;
-        const multiple = quotient * half_pi;
-        const negative = fixed < multiple;
-        const magnitude = if (negative) multiple - fixed else fixed - multiple;
-        const hi: u128 = @truncate(magnitude >> 128);
-        const lo: u128 = @truncate(magnitude);
-        reduced = (@as(f128, @floatFromInt(hi)) * 0x1p128 + @as(f128, @floatFromInt(lo))) * 0x1p-192;
-        if (negative) reduced = -reduced;
-        quadrant = @truncate(quotient);
+    const red = reduceTrig(ux.sig, ux.e);
+    const series = trigSeries(ldexpWide(red.rn * red.rn, 2 * red.re));
+    if (op == 0xf2) return .{ .a = tangentOf(red, series.ts, series.tc, ux.s) };
+    const sc = sineCosineOf(red, series.ts, series.tc);
+    if (op == 0xff) return .{ .a = sc.b };
+    return .{ .a = if (ux.s) sc.a.neg() else sc.a, .b = sc.b };
+}
+
+/// tan(x) from the reduced argument and the series; `flip` the sign of x.
+noinline fn tangentOf(red: Reduced, ts: f128, tc: f128, flip: bool) Wide2 {
+    @setFloatMode(.strict);
+    const rn = red.rn;
+    const cos_r = 1 + tc;
+    if (red.quadrant & 1 == 0) {
+        // tan(r) / r = 1 + tt
+        var tt = (ts - tc) / cos_r;
+        if (tt == 0) tt = wide_tiny;
+        const tangent: Wide2 = .{ .hi = rn, .lo = rn * tt + red.rl / (cos_r * cos_r), .e = red.re };
+        return if (red.negative != flip) tangent.neg() else tangent;
     }
-    const internal_half_pi: f128 = @as(f128, @floatFromInt(@as(u128, 0x3243f6a8885a308d3))) * 0x1p-65;
-    reduced *= (wide_pi / 2) / internal_half_pi;
-    const square = reduced * reduced;
-    var sin_term = reduced;
-    var sine = reduced;
-    var cos_term: f128 = 1;
-    var cosine: f128 = 1;
-    var k: u32 = 1;
-    while (k <= 32) : (k += 1) {
-        sin_term *= -square / @as(f128, @floatFromInt((2 * k) * (2 * k + 1)));
-        cos_term *= -square / @as(f128, @floatFromInt((2 * k - 1) * (2 * k)));
-        sine += sin_term;
-        cosine += cos_term;
+    // -cot(r), r cot(r) = 1 + tk
+    var tk = (tc - ts) / (1 + ts);
+    if (tk == 0) tk = -wide_tiny;
+    const inverse = 1 / rn;
+    const cotangent: Wide2 = .{ .hi = inverse, .lo = inverse * tk + @mulAdd(f128, -inverse, rn, 1) / rn - red.rl / (rn * rn), .e = -red.re };
+    return if (red.negative == flip) cotangent.neg() else cotangent;
+}
+
+/// sin(|x|) and cos(x) (in `a` and `b`) from the reduced argument and the series.
+noinline fn sineCosineOf(red: Reduced, ts: f128, tc: f128) Trig {
+    @setFloatMode(.strict);
+    const sine: Wide2 = .{ .hi = red.rn, .lo = red.rn * ts + red.rl * (1 + tc), .e = red.re };
+    const cosine: Wide2 = .{ .hi = 1, .lo = tc - ldexpWide(red.rn * red.rl, 2 * red.re) };
+    const s_r = if (red.negative) sine.neg() else sine;
+    return switch (red.quadrant) {
+        0 => .{ .a = s_r, .b = cosine },
+        1 => .{ .a = cosine, .b = s_r.neg() },
+        2 => .{ .a = s_r.neg(), .b = cosine.neg() },
+        3 => .{ .a = cosine.neg(), .b = s_r },
+    };
+}
+
+/// FPTAN, FSINCOS, FSIN and FCOS; out of line so that their temporaries
+/// stay off execOperationOf's frame.
+noinline fn execTrig(r: *c.Regs, op: u8) void {
+    const res = sincos80(getSt(r, 0), op, &r.fpu_sw) orelse return;
+    switch (op) {
+        0xf2 => {
+            const t = tinyResult(roundWide2(res.a, r.fpu_cw, &r.fpu_sw), &r.fpu_sw);
+            setSt(r, 0, t);
+            // A NaN operand or an invalid one pushes the NaN result, not 1.0.
+            pushSt(r, if (isNan(t)) t else const_one);
+        },
+        0xfb => {
+            setSt(r, 0, tinyResult(roundWide2(res.a, r.fpu_cw, &r.fpu_sw), &r.fpu_sw));
+            pushSt(r, roundWide2(res.b, r.fpu_cw, &r.fpu_sw));
+        },
+        0xfe => setSt(r, 0, tinyResult(roundWide2(res.a, r.fpu_cw, &r.fpu_sw), &r.fpu_sw)),
+        else => setSt(r, 0, roundWide2(res.a, r.fpu_cw, &r.fpu_sw)),
     }
-    const sin_result = switch (quadrant) {
-        0 => sine,
-        1 => cosine,
-        2 => -sine,
-        3 => -cosine,
-    };
-    const cos_result = switch (quadrant) {
-        0 => cosine,
-        1 => -sine,
-        2 => -cosine,
-        3 => sine,
-    };
-    return .{ .s = if (ux.s) -sin_result else sin_result, .c = cos_result };
 }
 
 inline fn getSt(r: *c.Regs, i: u3) F80 {
@@ -1759,14 +1858,7 @@ noinline fn execOperationOf(comptime memory: bool, comptime op: u8, s: c.St, enc
                 popSt(r);
                 setSt(r, 0, res);
             },
-            0xf2 => {
-                if (sincos80(getSt(r, 0), &r.fpu_sw)) |sc| {
-                    const t = tinyResult(roundWide80(sc.s / sc.c, 0, r.fpu_cw, &r.fpu_sw), &r.fpu_sw);
-                    setSt(r, 0, t);
-                    // A NaN operand or an invalid one pushes the NaN result, not 1.0.
-                    pushSt(r, if (isNan(t)) t else const_one);
-                }
-            },
+            0xf2, 0xfb, 0xfe, 0xff => execTrig(r, insn.modrm),
             0xf3 => {
                 const res = fpatan80(getSt(r, 1), getSt(r, 0), &r.fpu_sw, r.fpu_cw);
                 popSt(r);
@@ -1808,20 +1900,8 @@ noinline fn execOperationOf(comptime memory: bool, comptime op: u8, s: c.St, enc
                 setSt(r, 0, res);
             },
             0xfa => setSt(r, 0, sqrt80Controlled(getSt(r, 0), pc, rm, &r.fpu_sw, r.fpu_cw)),
-            0xfb => {
-                if (sincos80(getSt(r, 0), &r.fpu_sw)) |sc| {
-                    setSt(r, 0, tinyResult(roundWide80(sc.s, 0, r.fpu_cw, &r.fpu_sw), &r.fpu_sw));
-                    pushSt(r, roundWide80(sc.c, 0, r.fpu_cw, &r.fpu_sw));
-                }
-            },
             0xfc => setSt(r, 0, roundInt80(getSt(r, 0), rm, &r.fpu_sw)),
             0xfd => setSt(r, 0, fscale80Controlled(getSt(r, 0), getSt(r, 1), pc, rm, &r.fpu_sw, r.fpu_cw)),
-            0xfe => {
-                if (sincos80(getSt(r, 0), &r.fpu_sw)) |sc| setSt(r, 0, tinyResult(roundWide80(sc.s, 0, r.fpu_cw, &r.fpu_sw), &r.fpu_sw));
-            },
-            0xff => {
-                if (sincos80(getSt(r, 0), &r.fpu_sw)) |sc| setSt(r, 0, roundWide80(sc.c, 0, r.fpu_cw, &r.fpu_sw));
-            },
             else => return c.ill(s, insn.rawWord()),
         },
         0xda => {

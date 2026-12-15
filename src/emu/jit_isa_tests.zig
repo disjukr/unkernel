@@ -2,6 +2,7 @@
 // Copyright (C) 2026 Jeremy Su
 //! Cross-front-end invariants of the shared block and JIT region caches.
 const std = @import("std");
+const builtin = @import("builtin");
 const t = std.testing;
 const mach = @import("../a64/machine.zig");
 const kwemu = @import("kwemu.zig");
@@ -363,4 +364,191 @@ fn blockAt(cpu: *kwemu.Cpu, x86: bool, pc: u64) ?usize {
     const set = if (x86) kwemu.blockSetFor(true, pc) else kwemu.blockSetFor(false, pc);
     for (set..set + kwemu.block_ways) |i| if (cpu.priv.blocks[i].pc == pc) return i;
     return null;
+}
+
+test "a64 jit: RDTSCP and RDPID return the CPU's TSC_AUX" {
+    var m = try mach.Machine.init(t.allocator);
+    defer m.deinit();
+    m.code(0x10000, &.{0xd503201f});
+    // rdtscp; rdpid r9; int3
+    @memcpy(m.at(0x10000)[0..9], &[_]u8{ 0x0f, 0x01, 0xf9, 0xf3, 0x41, 0x0f, 0xc7, 0xf9, 0xcc });
+    for ([_]u32{ 0, 3, 0x1002 }) |aux| {
+        xrun.kw_x64_set_tsc_aux(m.cpu, aux);
+        var xr: XRegs = .{};
+        xr.rip = 0x10000;
+        xr.gpr[1] = 0xdead_beef_dead_beef;
+        xr.gpr[9] = 0xdead_beef_dead_beef;
+        m.cpu.budget = 100;
+        _ = xrun.run(m.cpu, &xr);
+        try t.expectEqual(@as(u64, aux), xr.gpr[1]);
+        try t.expectEqual(@as(u64, aux), xr.gpr[9]);
+    }
+}
+
+test "a64 jit: x86 code the kernel wrote is decoded again (kw_x64_code_written)" {
+    // mov eax, imm32; int3
+    const prog = [_]u8{ 0xb8, 1, 0, 0, 0, 0xcc };
+    for ([_]bool{ false, true }) |other_cpu| {
+        var m = try mach.Machine.init(t.allocator);
+        defer m.deinit();
+        m.code(0x10000, &.{0xd503201f});
+        @memcpy(m.at(0x10000)[0..prog.len], &prog);
+        const kernel = if (other_cpu) try m.newCpu() else m.cpu;
+        defer if (other_cpu) m.freeCpu(kernel);
+        var want: u64 = 1;
+        for (0..3) |_| {
+            var xr: XRegs = .{};
+            xr.rip = 0x10000;
+            m.cpu.budget = 100;
+            _ = xrun.run(m.cpu, &xr);
+            try t.expectEqual(want, xr.gpr[0]);
+            // The kernel writes the immediate (a copy_to_user: no guest
+            // store), on this CPU or another one.
+            want += 1;
+            const host = @intFromPtr(m.at(0x10001).ptr);
+            @as(*u8, @ptrFromInt(host)).* = @intCast(want);
+            xrun.kw_x64_code_written(kernel, host, 1);
+        }
+        // Bytes beside the code: the block stays valid.
+        xrun.kw_x64_code_written(kernel, @intFromPtr(m.at(0x10800).ptr), 64);
+        var xr: XRegs = .{};
+        xr.rip = 0x10000;
+        m.cpu.budget = 100;
+        _ = xrun.run(m.cpu, &xr);
+        try t.expectEqual(want, xr.gpr[0]);
+    }
+}
+
+test "a64 jit: x86 pageWarm reads the page's block sets as the probe of every byte would" {
+    if (!jc.enabled) return error.SkipZigTest;
+    const C = @import("../x64/jit/emit.zig").C;
+    var m = try mach.Machine.init(t.allocator);
+    defer m.deinit();
+    var prng = std.Random.DefaultPrng.init(0x5eed);
+    const rnd = prng.random();
+    // Two pages whose x86 pcs share block sets (bits 12-14 equal), filled
+    // with NOPs (every byte starts a block) and an INT3 at each end.
+    const pages = [_]u64{ 0x10000, 0x18000 };
+    for (pages) |p| {
+        m.code(p, &.{0xd503201f});
+        @memset(m.at(p)[0..4096], 0x90);
+        m.at(p)[4095] = 0xcc;
+    }
+    const thr = m.cpu.priv.jit.threshold;
+    for (0..200) |round| {
+        m.cpu.resetCache();
+        var idx: [600]u32 = undefined;
+        var n: usize = 0;
+        for (0..600) |_| {
+            const p = pages[rnd.uintLessThan(usize, 2)];
+            const key = p + rnd.uintLessThan(u64, 4095) | (@as(u64, @intFromBool(round % 3 == 2)) << 63);
+            const b = try m.cpu.lookupIn(xtier.Blocks, key);
+            b.jx.st = switch (rnd.uintLessThan(u32, 4)) {
+                0 => jc.never,
+                else => 1 + rnd.uintLessThan(u32, thr),
+            };
+            idx[n] = @intCast((@intFromPtr(b) - @intFromPtr(&m.cpu.priv.blocks[0])) / @sizeOf(kwemu.Block));
+            n += 1;
+        }
+        for (0..8) |_| {
+            const b = &m.cpu.priv.blocks[idx[rnd.uintLessThan(usize, n)]];
+            if (b.pc == std.math.maxInt(u64)) continue;
+            var pre: [3]u32 = undefined;
+            const npre = rnd.uintLessThan(usize, 4);
+            for (pre[0..npre]) |*p| p.* = idx[rnd.uintLessThan(usize, n)];
+            const limit = 1 + rnd.uintLessThan(usize, jc.max_members);
+            if (npre >= limit) continue;
+            try t.expect(C.pageWarmMatchesProbe(m.cpu, b, pre[0..npre], limit));
+        }
+    }
+}
+
+const XsStress = struct {
+    const pages = 10; // more than a bin's seven words: its overflow count too
+    const code_va: u64 = 0x100000;
+    const alias_va: u64 = 0x400000;
+    m: *mach.Machine,
+    published: [pages]u32 = @splat(1),
+    stop: bool = false,
+    stale: u32 = 0,
+    runs: u32 = 0,
+    writes: u32 = 0,
+
+    fn reader(s: *XsStress, cpu: *kwemu.Cpu, seed: u64) void {
+        var prng = std.Random.DefaultPrng.init(seed);
+        const rnd = prng.random();
+        while (!@atomicLoad(bool, &s.stop, .acquire)) {
+            const k = rnd.uintLessThan(usize, pages);
+            const p0 = @atomicLoad(u32, &s.published[k], .acquire);
+            var xr: XRegs = .{};
+            xr.rip = code_va + k * 4096;
+            cpu.budget = 100;
+            _ = xrun.run(cpu, &xr);
+            if (xr.gpr[0] < p0) _ = @atomicRmw(u32, &s.stale, .Add, 1, .monotonic);
+            _ = @atomicRmw(u32, &s.runs, .Add, 1, .monotonic);
+            // Churn: give pages back (their references) and take them again.
+            switch (rnd.uintLessThan(u32, 64)) {
+                0 => cpu.flushRange(xr.rip & ~@as(u64, 4095), (xr.rip & ~@as(u64, 4095)) + 4096),
+                1 => cpu.flushAll(),
+                else => {},
+            }
+        }
+    }
+
+    fn writer(s: *XsStress, cpu: *kwemu.Cpu, first: usize, step: usize, seed: u64) void {
+        var prng = std.Random.DefaultPrng.init(seed);
+        const rnd = prng.random();
+        var k = first;
+        while (!@atomicLoad(bool, &s.stop, .acquire)) : (k = if (k + step < pages) k + step else first) {
+            const v = s.published[k] + 1;
+            cpu.store(u32, alias_va + k * 4096 + 4, v) catch unreachable;
+            cpu.finishSmc();
+            // What kw_x64_run's exit and kw_x64_sync do before the
+            // kernel acts (a futex wake-up of the code's runner).
+            cpu.x64Leave();
+            @atomicStore(u32, &s.published[k], v, .release);
+            _ = @atomicRmw(u32, &s.writes, .Add, 1, .monotonic);
+            // Now and then a data page's fill, which may replace the
+            // alias's write-TLB entry.
+            if (rnd.uintLessThan(u32, 16) == 0) cpu.store(u8, alias_va + pages * 4096 + rnd.uintLessThan(u64, 64) * 4096, 1) catch unreachable;
+        }
+    }
+};
+
+test "a64 jit: the shared x86 page table under CPUs that run, write and drop x86 code at once" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    const base = kwemu.x64SharedRefs();
+    // Code frames 4 MiB apart: the same bin of the shared table.
+    var m = try mach.Machine.initSize(t.allocator, 48 << 20);
+    defer m.deinit();
+    var s: XsStress = .{ .m = &m };
+    // Page tables first (frames of their own), then the code frames.
+    for (0..XsStress.pages) |k| {
+        m.map(XsStress.code_va + k * 4096, 0, 0);
+        m.map(XsStress.alias_va + k * 4096, 0, 0);
+    }
+    for (0..64) |k| m.map(XsStress.alias_va + (XsStress.pages + k) * 4096, 0, 0);
+    for (0..XsStress.pages) |k| {
+        while ((m.next + @intFromPtr(m.mem.ptr)) >> 12 & 1023 != @intFromPtr(m.mem.ptr) >> 12 & 1023) _ = m.frame();
+        const pa = m.frame();
+        // nop x3; mov eax, imm32 (the imm aligned at +4); int3
+        @memcpy(m.bytes(pa)[0..9], &[_]u8{ 0x90, 0x90, 0x90, 0xb8, 1, 0, 0, 0, 0xcc });
+        m.map(XsStress.code_va + k * 4096, pa, 2 | 8);
+        m.map(XsStress.alias_va + k * 4096, pa, 2 | 4);
+    }
+    for (0..64) |k| m.map(XsStress.alias_va + (XsStress.pages + k) * 4096, m.frame(), 2 | 4);
+    var cpus: [6]*kwemu.Cpu = undefined;
+    for (&cpus) |*c| c.* = try m.newCpu();
+    defer for (cpus) |c| m.freeCpu(c);
+    var th: [6]std.Thread = undefined;
+    for (0..4) |i| th[i] = try std.Thread.spawn(.{}, XsStress.reader, .{ &s, cpus[i], i + 1 });
+    for (4..6) |i| th[i] = try std.Thread.spawn(.{}, XsStress.writer, .{ &s, cpus[i], i - 4, 2, i + 1 });
+    while (@atomicLoad(u32, &s.runs, .monotonic) < 200_000 or @atomicLoad(u32, &s.writes, .monotonic) < 20_000) std.atomic.spinLoopHint();
+    @atomicStore(bool, &s.stop, true, .release);
+    for (th) |h| h.join();
+    try t.expectEqual(@as(u32, 0), s.stale);
+    try t.expect(s.runs > 1000 and s.writes > 1000);
+    // Every reference is given back with the CPUs' caches.
+    for (cpus) |c| c.resetCache();
+    try t.expectEqual(base, kwemu.x64SharedRefs());
 }

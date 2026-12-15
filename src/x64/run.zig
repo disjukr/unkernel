@@ -145,6 +145,9 @@ pub fn exportAbi() void {
     @export(&kw_x64_set_isa, .{ .name = "kw_x64_set_isa" });
     @export(&kw_x64_complete_entropy, .{ .name = "kw_x64_complete_entropy" });
     @export(&kw_x64_load_segment, .{ .name = "kw_x64_load_segment" });
+    @export(&kw_x64_set_tsc_aux, .{ .name = "kw_x64_set_tsc_aux" });
+    @export(&kw_x64_code_written, .{ .name = "kw_x64_code_written" });
+    @export(&kw_x64_sync, .{ .name = "kw_x64_sync" });
     @export(&kw_x64_debug_run_ref, .{ .name = "kw_x64_debug_run_ref" });
     @export(&kw_x64_debug_last_stop, .{ .name = "kw_x64_debug_last_stop" });
 }
@@ -172,6 +175,18 @@ fn kw_x64_isa_supported() callconv(.c) u64 {
 
 fn kw_x64_set_isa(cpu: *Cpu, isa: u64) callconv(.c) u64 {
     return setIsa(cpu, isa);
+}
+
+pub fn kw_x64_set_tsc_aux(cpu: *Cpu, tsc_aux: u32) callconv(.c) void {
+    cpu.setX64TscAux(tsc_aux);
+}
+
+pub fn kw_x64_code_written(cpu: *Cpu, host: u64, len: u64) callconv(.c) void {
+    cpu.x64CodeWritten(host, len);
+}
+
+pub fn kw_x64_sync(cpu: *Cpu) callconv(.c) void {
+    cpu.x64Leave();
 }
 
 fn kw_x64_load_segment(regs: *Regs, index: u32, selector: u32) callconv(.c) u64 {

@@ -366,7 +366,7 @@ jobs:
 
       - name: kwtest (SMP, 2 CPUs)
         run: |
-          node js/cli.ts --timeout 900 --smp 2 --kernel vendor/build/bundle/unkernel.wasm --initrd base-test \
+          node js/cli.ts --timeout 900 --cpus 2 --kernel vendor/build/bundle/unkernel.wasm --initrd base-test \
             --append "console=hvc0 rdinit=/usr/bin/kwtest" </dev/null | tee kwtest.log
           grep -q 'kwtest: 0 failure(s)' kwtest.log
 
@@ -375,7 +375,7 @@ jobs:
       - name: abitest (UP, SMP)
         run: |
           for cpus in 1 2; do
-            node js/cli.ts --timeout 300 --smp "$cpus" --kernel vendor/build/bundle/unkernel.wasm --initrd base-test \
+            node js/cli.ts --timeout 300 --cpus "$cpus" --kernel vendor/build/bundle/unkernel.wasm --initrd base-test \
               --append "console=hvc0 rdinit=/usr/bin/abitest" </dev/null | tee abitest.log
             grep -q 'abitest: 0 failure(s)' abitest.log
           done

@@ -259,7 +259,7 @@ pub fn emitOp(e: *Emit, o: Op, k: usize, pc: u64, b: *const Block, self_loop: bo
     if (k == 0) mem.planMember(e, ops(e.cpu(), b), b);
     const at: At = .{ .k = k, .pc = pc, .b = b, .self_loop = self_loop };
     if (k == 0 and self_loop and e.x.flags.enabled) e.x.alu.kind = .dynamic;
-    const is_simd_op = o.h == .load_v or o.h == .store_v or o.h == .vec_op;
+    const is_simd_op = o.h == .load_v or o.h == .store_v or vec.isSimd(o.h);
     const fam = family(o.h);
     if ((fam == .none and o.h != .cross) or (is_simd_op and !e.simd)) {
         if (e.table) {
@@ -285,7 +285,7 @@ pub fn emitOp(e: *Emit, o: Op, k: usize, pc: u64, b: *const Block, self_loop: bo
 
 /// The address registers of a memory operand (all GPRs for 16-bit
 /// addressing), none for a register operand.
-fn addressRegs(insn: d.Insn) u16 {
+pub fn addressRegs(insn: d.Insn) u16 {
     if (!insn.has_modrm or insn.isReg()) return 0;
     if (insn.addr_size == 16) return 0xffff;
     var r: u16 = 0;
@@ -304,6 +304,7 @@ fn addressRegs(insn: d.Insn) u16 {
 /// no GPR but AX (FNSTSW AX), no vector register, and flags only in FCOMI,
 /// FUCOMI(P) (written) and FCMOVcc (read). Anything else: everything.
 pub fn genericEffects(insn: d.Insn) Effects {
+    if (vec.genericEffects(insn)) |eff| return eff;
     if (insn.is_vex or insn.map != .one or insn.op < 0xd8 or insn.op > 0xdf) return .{};
     const reg = insn.isReg();
     const sub = (insn.modrm >> 3) & 7;
@@ -531,6 +532,26 @@ pub fn syncHead(e: *Emit) void {
     mem.sync(e);
     branch.sync(e);
     vec.sync(e);
+}
+
+/// Before an indirect branch's member search (branch.zig indirectTargets),
+/// on the member's main path: what each matching member's transfer
+/// (`syncTransfer`) needs, emitted once; the transfers then emit nothing.
+/// Returns the flag state to restore for the path that leaves the region,
+/// which materializes the flags from it as before.
+pub fn syncIndirect(e: *Emit) alu.Ext {
+    if (e.x.stale.any()) {
+        reload(e);
+        e.x.stale = .{};
+    }
+    if (!e.x.flags.enabled) {
+        alu.exactNow(e);
+        return e.x.alu;
+    }
+    const saved = e.x.alu;
+    flags.deferState(e);
+    e.x.alu.kind = .dynamic;
+    return saved;
 }
 
 pub fn syncTransfer(e: *Emit) void {

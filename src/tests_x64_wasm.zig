@@ -10,5 +10,6 @@ test {
     _ = @import("tests_x64_interp.zig");
     _ = @import("x64/jit/emit.zig");
     _ = jit_tests;
+    _ = @import("x64/jit/tests_vec.zig");
     _ = @import("emu/kwemu.zig");
 }

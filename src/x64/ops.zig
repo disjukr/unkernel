@@ -54,7 +54,9 @@ pub const H = enum(u8) {
     store_i,
     /// INC (d 0), DEC (1), NOT (2) or NEG (3) of a memory operand of sz bits.
     unary_m,
-    /// IMUL r(d), r/m: a 32- or 64-bit memory operand.
+    /// IMUL r(d), r/m: a 32- or 64-bit memory operand. With aux bit 7, IMUL
+    /// r(d), r/m, imm (69, 6B): imm packs the raw disp32 and the imm32 as
+    /// alu_mem's (immediateMemAddress, memoryImmediate).
     imul_m,
     /// MUL (d 0) or IMUL (d 1) RDX:RAX = RAX * r(e), 32 or 64 bits.
     mul_r,
@@ -69,6 +71,28 @@ pub const H = enum(u8) {
     /// on every execution. Its decoded op is slot e of the block; imm and d
     /// hold that op's usage (crossUse).
     cross,
+    /// CMOVcc r, m (0F 40-4F): d the register | cc << 4, sz 32 or 64, the
+    /// operand as alu_m's. The load happens (and faults) whatever cc says.
+    cmov_m,
+    /// SETcc m8 (0F 90-9F): d the condition, the operand as alu_m's.
+    setcc_m,
+    /// SHLD (aux bit 0 clear) or SHRD (set) of register d with bits from
+    /// register e, 32 or 64 bits: by CL (aux bit 1) or by imm (masked,
+    /// never 0).
+    shd_r,
+    /// MULX r(d & 15), r(d >> 4), m: alu_m's operand, sz 32 or 64.
+    mulx_m,
+    /// BSF (d bit 4 clear) or BSR (set) into r(d & 15) from register e,
+    /// 32 or 64 bits.
+    bscan_r,
+    /// BSF or BSR as bscan_r's from a memory operand (alu_m's).
+    bscan_m,
+    /// A vec_op whose second source (s2) is a memory operand (vecMemOp).
+    vec_m,
+    /// A vector op of VecXKind, laid out as vec_op (sz the VecXKind).
+    vec_x,
+    /// VFMADD/VFMSUB/VFNMADD/VFNMSUB/VFMADDSUB/VFMSUBADD (fmaOp).
+    fma,
 };
 
 pub const BitKind = enum(u8) {
@@ -84,6 +108,11 @@ pub const BitKind = enum(u8) {
     blsi = 9,
     blsmsk = 10,
     blsr = 11,
+    /// d = e & ((1 << s1[7:0]) - 1), e: s1 << 4 | src as andn's.
+    bzhi = 12,
+    /// MULX: d (high half) and s1 (low half) = RDX * src, no flags; e as
+    /// andn's.
+    mulx = 13,
 };
 
 pub const VecKind = enum(u8) {
@@ -154,6 +183,58 @@ pub const VecKind = enum(u8) {
     palignr = 62,
     /// aux 0: PMULUDQ; aux 1: PMADDWD. Both widen integer products.
     pmul_wide = 63,
+};
+
+/// The kinds of vec_x (a second table: VecKind is full). aux and imm as vec_op's.
+pub const VecXKind = enum(u8) {
+    packsswb = 0,
+    packssdw = 1,
+    packuswb = 2,
+    packusdw = 3,
+    pavgb = 4,
+    pavgw = 5,
+    pmullw = 6,
+    pmulhw = 7,
+    pmulhuw = 8,
+    pmuldq = 9,
+    pminuw = 10,
+    pmaxuw = 11,
+    pabsb = 12,
+    pabsw = 13,
+    pabsd = 14,
+    psignb = 15,
+    psignw = 16,
+    psignd = 17,
+    psadbw = 18,
+    /// imm: the byte count
+    pslldq = 19,
+    psrldq = 20,
+    /// shifts by the count in s2's low quadword
+    psrlw = 21,
+    psrld = 22,
+    psrlq = 23,
+    psraw = 24,
+    psrad = 25,
+    psllw = 26,
+    pslld = 27,
+    psllq = 28,
+    /// imm: the blend control
+    pblendw = 29,
+    vpblendd = 30,
+    /// imm: the mask register (xmm0 for the legacy form)
+    pblendvb = 31,
+    /// imm bits 0-2: 0 BW, 1 BD, 2 BQ, 3 WD, 4 WQ, 5 DQ; bit 3 zero-extend
+    pmovx = 32,
+    /// per-lane counts (AVX2); imm bit 0: 64-bit lanes
+    psllv = 33,
+    psrlv = 34,
+    psrav = 35,
+    pmulhrsw = 36,
+    pmaddubsw = 37,
+    /// PEXTRB/W/D/Q to GPR d from s2; imm bits 0-3 the lane, 4-5 log2 bytes
+    pextr = 38,
+    /// PINSRB/W/D/Q: d = s1 with a lane from GPR s2; imm as pextr's
+    pinsr = 39,
 };
 
 pub const Op = extern struct {
@@ -631,7 +712,8 @@ fn packedGeneric(insn: d.Insn, off: u16, raw_off: u16) Op {
 }
 
 pub fn decode(insn: d.Insn, pc: u64, off: u16, raw_off: u16, isa: u64) Dec {
-    if (!d.validEncoding(insn)) return .{
+    // 82 (an alias of 80) is #UD in 64-bit mode (alu.zig execGrp1).
+    if (!d.validEncoding(insn) or (!insn.is_vex and insn.map == .one and insn.op == 0x82 and !insn.is_compat)) return .{
         .op = packedGeneric(insn, off, raw_off),
         .ends = true,
     };
@@ -645,12 +727,12 @@ pub fn decode(insn: d.Insn, pc: u64, off: u16, raw_off: u16, isa: u64) Dec {
                     return .{ .op = .{ .h = .nop, .len = insn.len, .off = off }, .ends = false };
                 }
             },
-            0x40...0x4f => if (insn.is_compat and insn.op_size == 32) {
+            0x40...0x4f => if (insn.is_compat) {
                 return .{
                     .op = .{
                         .h = .inc_dec_r,
                         .d = @truncate(insn.op & 7),
-                        .sz = 32,
+                        .sz = insn.op_size,
                         .len = insn.len,
                         .aux = @intFromBool(insn.op >= 0x48),
                         .off = off,
@@ -696,8 +778,26 @@ pub fn decode(insn: d.Insn, pc: u64, off: u16, raw_off: u16, isa: u64) Dec {
                     }
                 }
             },
-            0x69, 0x6b => if (insn.isReg() and (insn.op_size == 32 or insn.op_size == 64)) {
+            0x69, 0x6b => if (insn.op_size == 32 or insn.op_size == 64) {
                 const iv = if (insn.op == 0x6b) sextVal(insn.imm, 8) else sextVal(insn.imm, 32);
+                if (!insn.isReg()) {
+                    // IMUL r, m, imm: imul_m with the immediate (alu_mem's
+                    // packing: raw disp32 and imm32, aux bit 7).
+                    const me = encodeMem(insn, next_raw, false) orelse return .{ .op = packedGeneric(insn, off, raw_off), .ends = false };
+                    return .{
+                        .op = .{
+                            .h = .imul_m,
+                            .d = insn.regField(),
+                            .e = me.e,
+                            .sz = insn.op_size,
+                            .len = insn.len,
+                            .aux = me.idx_seg | 0x80,
+                            .off = off,
+                            .imm = @as(u64, @as(u32, @truncate(@as(u64, @bitCast(insn.disp))))) | (@as(u64, @as(u32, @truncate(iv))) << 32),
+                        },
+                        .ends = false,
+                    };
+                }
                 return .{
                     .op = .{
                         .h = .imul_ri,
@@ -784,6 +884,39 @@ pub fn decode(insn: d.Insn, pc: u64, off: u16, raw_off: u16, isa: u64) Dec {
                         .ends = false,
                     };
                 }
+            },
+            // MOV AL/eAX/rAX <-> moffs: an absolute address of the address
+            // size (alu.zig execMovMoffs), as MOV with a mod 0 disp32 and no
+            // base (a 64-bit moffs too: the address is the whole field).
+            0xa0...0xa3 => if (insn.addr_size != 16 and !insn.p_lock and
+                (!insn.is_compat or insn.seg == 0 or insn.seg >= 4))
+            {
+                const size: u8 = if (insn.op & 1 == 0) 8 else insn.op_size;
+                const seg: u8 = switch (insn.seg) {
+                    5 => mem_fs,
+                    6 => mem_gs,
+                    else => 0,
+                };
+                const wbits: u8 = switch (size) {
+                    8 => 0,
+                    16 => 1,
+                    32 => 2,
+                    else => 3,
+                };
+                const addr32: u8 = @intFromBool(insn.addr_size == 32);
+                return .{
+                    .op = .{
+                        .h = if (insn.op >= 0xa2) .store_r else .load_u,
+                        .d = c.RAX,
+                        .e = (addr32 << 7) | 16,
+                        .sz = size,
+                        .len = insn.len,
+                        .aux = (wbits << 6) | seg | mem_no_index,
+                        .off = off,
+                        .imm = if (insn.addr_size == 32) insn.imm & 0xffff_ffff else insn.imm,
+                    },
+                    .ends = false,
+                };
             },
             0x8d => if (!insn.isReg() and (insn.op_size == 32 or insn.op_size == 64)) {
                 if (encodeMem(insn, next_raw, true)) |me| {
@@ -879,19 +1012,23 @@ pub fn decode(insn: d.Insn, pc: u64, off: u16, raw_off: u16, isa: u64) Dec {
                     };
                     if (encodeMem(insn, next_raw, false)) |me|
                         return aluMemEnc(insn, me, size, 4, 0, insn.imm, true, off);
-                } else if (insn.isReg() and (sub == 2 or sub == 3) and (size == 32 or size == 64)) {
+                } else if (insn.isReg() and (sub == 2 or sub == 3)) {
                     return .{
-                        .op = .{ .h = .neg_not_r, .d = insn.rmField(), .sz = insn.op_size, .len = insn.len, .aux = @intFromBool(sub == 3), .off = off },
+                        .op = .{ .h = .neg_not_r, .d = if (size == 8) gpr8Code(insn.rmField(), insn.has_rex) else insn.rmField(), .sz = size, .len = insn.len, .aux = @intFromBool(sub == 3), .off = off },
                         .ends = false,
                     };
                 }
             },
-            0xfe => if (!insn.isReg() and (insn.modrm >> 3) & 7 <= 1) {
+            0xfe => if ((insn.modrm >> 3) & 7 <= 1) {
+                if (insn.isReg()) return .{
+                    .op = .{ .h = .inc_dec_r, .d = gpr8Code(insn.rmField(), insn.has_rex), .sz = 8, .len = insn.len, .aux = (insn.modrm >> 3) & 7, .off = off },
+                    .ends = false,
+                };
                 if (encodeMem(insn, next_raw, false)) |me| return unaryMem(insn, me, 8, (insn.modrm >> 3) & 7, off);
             },
             0xff => if (insn.isReg()) {
                 const sub: u3 = @truncate((insn.modrm >> 3) & 7);
-                if (sub <= 1 and (insn.op_size == 32 or insn.op_size == 64)) {
+                if (sub <= 1) {
                     return .{
                         .op = .{ .h = .inc_dec_r, .d = insn.rmField(), .sz = insn.op_size, .len = insn.len, .aux = sub, .off = off },
                         .ends = false,
@@ -1003,9 +1140,13 @@ pub fn decode(insn: d.Insn, pc: u64, off: u16, raw_off: u16, isa: u64) Dec {
             0x0d, 0x18, 0x1c...0x1f => {
                 return .{ .op = .{ .h = .nop, .len = insn.len, .off = off }, .ends = false };
             },
-            0x40...0x4f => if (insn.isReg() and (insn.op_size == 32 or insn.op_size == 64)) {
-                return .{
+            0x40...0x4f => if (insn.op_size == 32 or insn.op_size == 64) {
+                if (insn.isReg()) return .{
                     .op = .{ .h = .cmov_rr, .d = insn.regField(), .e = insn.rmField(), .sz = insn.op_size, .len = insn.len, .aux = @truncate(insn.op & 0xf), .off = off },
+                    .ends = false,
+                };
+                if (encodeMem(insn, next_raw, false)) |me| return .{
+                    .op = .{ .h = .cmov_m, .d = insn.regField() | (@as(u8, @truncate(insn.op & 0xf)) << 4), .e = me.e, .sz = insn.op_size, .len = insn.len, .aux = me.idx_seg, .off = off, .imm = me.disp },
                     .ends = false,
                 };
             },
@@ -1018,9 +1159,21 @@ pub fn decode(insn: d.Insn, pc: u64, off: u16, raw_off: u16, isa: u64) Dec {
                     .target = tgt,
                 };
             },
-            0x90...0x9f => if (insn.isReg()) {
-                return .{
+            0x90...0x9f => {
+                if (insn.isReg()) return .{
                     .op = .{ .h = .setcc_r, .d = gpr8Code(insn.rmField(), insn.has_rex), .len = insn.len, .aux = @truncate(insn.op & 0xf), .off = off },
+                    .ends = false,
+                };
+                if (encodeMem(insn, next_raw, false)) |me| return .{
+                    .op = .{ .h = .setcc_m, .d = @truncate(insn.op & 0xf), .e = me.e, .sz = 8, .len = insn.len, .aux = me.idx_seg, .off = off, .imm = me.disp },
+                    .ends = false,
+                };
+            },
+            0xa4, 0xa5, 0xac, 0xad => if (insn.isReg() and (insn.op_size == 32 or insn.op_size == 64)) {
+                const cl = insn.op & 1 != 0;
+                const cnt: u64 = if (cl) 0 else insn.imm & (if (insn.op_size == 64) @as(u64, 63) else 31);
+                if (cl or cnt != 0) return .{
+                    .op = .{ .h = .shd_r, .d = insn.rmField(), .e = insn.regField(), .sz = insn.op_size, .len = insn.len, .aux = @as(u8, @intFromBool(insn.op >= 0xac)) | (@as(u8, @intFromBool(cl)) << 1), .off = off, .imm = cnt },
                     .ends = false,
                 };
             },
@@ -1072,15 +1225,20 @@ pub fn decode(insn: d.Insn, pc: u64, off: u16, raw_off: u16, isa: u64) Dec {
                     .ends = false,
                 };
             },
-            0xbc => if (insn.p_f3 and insn.isReg() and (insn.op_size == 32 or insn.op_size == 64) and hasFeat(isa, .bmi1)) {
-                return .{
-                    .op = .{ .h = .bit_r, .d = insn.regField(), .e = insn.rmField(), .sz = insn.op_size, .len = insn.len, .aux = @intFromEnum(BitKind.tzcnt), .off = off },
+            0xbc, 0xbd => if (insn.p_f3) {
+                const bk: BitKind = if (insn.op == 0xbc) .tzcnt else .lzcnt;
+                if (insn.isReg() and (insn.op_size == 32 or insn.op_size == 64) and hasFeat(isa, if (insn.op == 0xbc) .bmi1 else .lzcnt)) return .{
+                    .op = .{ .h = .bit_r, .d = insn.regField(), .e = insn.rmField(), .sz = insn.op_size, .len = insn.len, .aux = @intFromEnum(bk), .off = off },
                     .ends = false,
                 };
-            },
-            0xbd => if (insn.p_f3 and insn.isReg() and (insn.op_size == 32 or insn.op_size == 64) and hasFeat(isa, .lzcnt)) {
-                return .{
-                    .op = .{ .h = .bit_r, .d = insn.regField(), .e = insn.rmField(), .sz = insn.op_size, .len = insn.len, .aux = @intFromEnum(BitKind.lzcnt), .off = off },
+            } else if (insn.op_size == 32 or insn.op_size == 64) {
+                const d_rev: u8 = insn.regField() | (@as(u8, @intFromBool(insn.op == 0xbd)) << 4);
+                if (insn.isReg()) return .{
+                    .op = .{ .h = .bscan_r, .d = d_rev, .e = insn.rmField(), .sz = insn.op_size, .len = insn.len, .off = off },
+                    .ends = false,
+                };
+                if (encodeMem(insn, next_raw, false)) |me| return .{
+                    .op = .{ .h = .bscan_m, .d = d_rev, .e = me.e, .sz = insn.op_size, .len = insn.len, .aux = me.idx_seg, .off = off, .imm = me.disp },
                     .ends = false,
                 };
             },
@@ -1280,6 +1438,12 @@ pub fn decode(insn: d.Insn, pc: u64, off: u16, raw_off: u16, isa: u64) Dec {
             return vecOpEnc(insn.regField(), insn.regField(), insn.rmField(), false, 0, .palignr, insn.imm & 0xff, insn.len, off);
         }
     } else if (insn.is_vex) {
+        if (insn.map == .of38 and insn.op == 0xf6 and insn.vex_pp == 3 and !insn.isReg() and hasFeat(isa, .bmi2)) {
+            if (encodeMem(insn, next_raw, false)) |me| return .{
+                .op = .{ .h = .mulx_m, .d = insn.regField() | (@as(u8, insn.vex_vvvv) << 4), .e = me.e, .sz = if (insn.rexW()) 64 else 32, .len = insn.len, .aux = me.idx_seg, .off = off, .imm = me.disp },
+                .ends = false,
+            };
+        }
         if (insn.map == .of38 and insn.isReg()) {
             const sz: u8 = if (insn.rexW()) 64 else 32;
             switch (insn.op) {
@@ -1297,6 +1461,12 @@ pub fn decode(insn: d.Insn, pc: u64, off: u16, raw_off: u16, isa: u64) Dec {
                     if (bk) |k| {
                         return .{ .op = .{ .h = .bit_r, .d = insn.vex_vvvv, .e = insn.rmField(), .sz = sz, .len = insn.len, .aux = @intFromEnum(k), .off = off }, .ends = false };
                     }
+                },
+                0xf6 => if (insn.vex_pp == 3 and hasFeat(isa, .bmi2)) {
+                    return .{ .op = .{ .h = .bit_r, .d = insn.regField(), .e = (@as(u8, insn.vex_vvvv) << 4) | insn.rmField(), .sz = sz, .len = insn.len, .aux = @intFromEnum(BitKind.mulx), .off = off }, .ends = false };
+                },
+                0xf5 => if (insn.vex_pp == 0 and hasFeat(isa, .bmi2)) {
+                    return .{ .op = .{ .h = .bit_r, .d = insn.regField(), .e = (@as(u8, insn.vex_vvvv) << 4) | insn.rmField(), .sz = sz, .len = insn.len, .aux = @intFromEnum(BitKind.bzhi), .off = off }, .ends = false };
                 },
                 0xf7 => if (insn.vex_pp >= 1 and insn.vex_pp <= 3 and hasFeat(isa, .bmi2)) {
                     const bk: BitKind = switch (insn.vex_pp) {
@@ -1491,6 +1661,9 @@ pub fn decode(insn: d.Insn, pc: u64, off: u16, raw_off: u16, isa: u64) Dec {
         }
     }
 
+    if (vecXDecode(insn, isa, off)) |dec| return dec;
+    if (fmaDecode(insn, pc, isa, off)) |dec| return dec;
+    if (vecMemDecode(insn, pc, off, raw_off, isa)) |dec| return dec;
     const ends = isEndingInsn(insn);
     return .{
         .op = packedGeneric(insn, off, raw_off),
@@ -1515,4 +1688,314 @@ fn isEndingInsn(insn: d.Insn) bool {
         },
         else => false,
     };
+}
+
+// ---- vector ops with a memory operand --------------------------------------
+//
+// An SSE/AVX instruction whose r/m operand is memory decodes as the vec_op of
+// its register form (the same decode with that operand a register) when the
+// kind reads that operand as s2 only (`vecMemKind`); s2 then comes from memory.
+// vec_m packs:
+//   d, sz            the vec_op's
+//   e, aux bits 0-5  the memory operand, as alu_m's
+//   aux bit 7        legacy SSE 16-byte operand: #GP unless 16-byte aligned
+//   imm bits 0-31    the raw displacement (vecMemAddress resolves it, as
+//                    immediateMemAddress)
+//   imm bits 32-35   the vec_op's s1
+//   imm bits 36-47   the vec_op's imm (and aux, its low byte)
+//   imm bits 48-55   the operand's size in bytes: 1, 2, 4, 8 (broadcasts),
+//                    16 or 32; 16 with L set loads both halves (VBROADCASTx128)
+
+pub fn vecMemKind(k: VecKind) bool {
+    return switch (k) {
+        .vand, .vandn, .vor, .vxor, .paddb, .paddw, .paddd, .paddq, .psubb, .psubw, .psubd, .psubq => true,
+        .pcmpeqb, .pcmpeqw, .pcmpeqd, .pcmpeqq, .pcmpgtb, .pcmpgtw, .pcmpgtd, .pcmpgtq => true,
+        .pminub, .pmaxub, .pminsb, .pmaxsb, .pminsw, .pmaxsw, .pminud, .pmaxud, .pminsd, .pmaxsd => true,
+        .pmulld, .pmul_wide, .unpack, .pshufb, .pshufd, .pshufw, .palignr => true,
+        .vpbroadcastb, .vpbroadcastw, .vpbroadcastd, .vpbroadcastq => true,
+        .aesenc, .aesenclast, .aesdec, .aesdeclast, .aesimc, .sha256rnds2, .sha256msg1, .sha256msg2 => true,
+        else => false,
+    };
+}
+
+/// vec_m `o` runs a vec_x (not a vec_op).
+pub fn vecMemIsX(o: Op) bool {
+    return (o.imm >> 56) & 1 != 0;
+}
+
+/// The vec_op (or vec_x) that vec_m `o` runs, with s2 the register `s2`.
+pub fn vecMemOp(o: Op, s2: u4) Op {
+    const param: u64 = (o.imm >> 36) & 0xfff;
+    return .{
+        .h = if (vecMemIsX(o)) .vec_x else .vec_op,
+        .d = o.d,
+        .e = (@as(u8, @as(u4, @truncate(o.imm >> 32))) << 4) | s2,
+        .sz = o.sz,
+        .len = o.len,
+        .aux = @truncate(param),
+        .off = o.off,
+        .imm = param,
+    };
+}
+
+/// A register that vec_m `o`'s vec_op does not otherwise name, for s2:
+/// neither its destination nor s1, nor xmm0 (SHA256RNDS2 and PBLENDVB read
+/// it), nor VPBLENDVB's mask register.
+pub fn vecMemScratch(o: Op) u4 {
+    const s1: u4 = @truncate(o.imm >> 32);
+    const mask: u4 = if (vecMemIsX(o) and (o.sz & 0x3f) == @intFromEnum(VecXKind.pblendvb)) @truncate(o.imm >> 36) else 0;
+    var x: u4 = 1;
+    while (x == o.d or x == s1 or x == mask) x += 1;
+    return x;
+}
+
+pub fn vecMemBytes(o: Op) u8 {
+    return @truncate(o.imm >> 48);
+}
+
+/// vec_m `o` with imm the resolved displacement, for address computation.
+pub fn vecMemAddress(o: Op, next_pc: u64, compat: bool) Op {
+    return immediateMemAddress(o, next_pc, compat);
+}
+
+fn vecMemDecode(insn: d.Insn, pc: u64, off: u16, raw_off: u16, isa: u64) ?Dec {
+    if (!insn.has_modrm or insn.isReg() or !(insn.is_vex or insn.map == .of or insn.map == .of38 or insn.map == .of3a)) return null;
+    const next_raw = if (insn.is_compat) (pc +% insn.len) & 0xffff_ffff else (pc +% insn.len);
+    const me = encodeMem(insn, next_raw, false) orelse return null;
+    const disp: u64 = @as(u32, @truncate(@as(u64, @bitCast(insn.disp))));
+    // VBROADCASTI128 / VBROADCASTF128: memory only, both halves one load
+    if (insn.is_vex and insn.map == .of38 and (insn.op == 0x5a or insn.op == 0x1a) and insn.vex_pp == 1 and insn.vex_l == 1 and insn.vex_w == 0 and insn.vex_vvvv == 0 and hasFeat(isa, if (insn.op == 0x5a) .avx2 else .avx)) {
+        const sz: u8 = 0x80 | 0x40 | @intFromEnum(VecKind.vmov);
+        return .{ .op = .{ .h = .vec_m, .d = insn.regField(), .e = me.e, .sz = sz, .len = insn.len, .aux = me.idx_seg, .off = off, .imm = disp | (@as(u64, 16) << 48) }, .ends = false };
+    }
+    var reg = insn;
+    const reg_f = insn.regField();
+    const vvvv: u8 = if (insn.is_vex) insn.vex_vvvv else 0xff;
+    const hi: u8 = @as(u8, insn.rexB()) << 3;
+    var low: u8 = 1;
+    while (low < 8 and (hi | low == reg_f or hi | low == vvvv)) low += 1;
+    const rm = hi | low;
+    reg.modrm = 0xc0 | (insn.modrm & 0x38) | low;
+    reg.has_sib = false;
+    reg.disp = 0;
+    const dec = decode(reg, pc, off, raw_off, isa);
+    if ((dec.op.h != .vec_op and dec.op.h != .vec_x) or dec.ends) return null;
+    const v = dec.op;
+    const is_x = v.h == .vec_x;
+    if ((v.e & 0xf) != rm or (v.e >> 4) == rm or v.d == rm) return null;
+    if (is_x) {
+        const xk: VecXKind = @enumFromInt(v.sz & 0x3f);
+        if (!vecXMemKind(xk) or (xk == .pblendvb and (v.imm & 0xf) == rm)) return null;
+    } else if (!vecMemKind(@enumFromInt(v.sz & 0x3f))) return null;
+    const is_vex = (v.sz & 0x80) != 0;
+    const bytes: u8 = if (is_x) vecXMemBytes(v) else switch (@as(VecKind, @enumFromInt(v.sz & 0x3f))) {
+        .vpbroadcastb => 1,
+        .vpbroadcastw => 2,
+        .vpbroadcastd => 4,
+        .vpbroadcastq => 8,
+        else => if ((v.sz & 0x40) != 0) 32 else 16,
+    };
+    if (v.imm > 0xfff) return null;
+    const aligned = !is_vex and bytes == 16;
+    return .{
+        .op = .{
+            .h = .vec_m,
+            .d = v.d,
+            .e = me.e,
+            .sz = v.sz,
+            .len = insn.len,
+            .aux = me.idx_seg | (if (aligned) @as(u8, 0x80) else 0),
+            .off = off,
+            .imm = disp | (@as(u64, v.e >> 4) << 32) | (v.imm << 36) | (@as(u64, bytes) << 48) | (@as(u64, @intFromBool(is_x)) << 56),
+        },
+        .ends = false,
+    };
+}
+
+// ---- vec_x: the further vector integer kinds --------------------------------
+
+fn vecXEnc(d_reg: u4, s1: u4, s2: u4, is_vex: bool, l: u1, kind: VecXKind, imm: u64, len: u8, off: u16) Dec {
+    var r = vecOpEnc(d_reg, s1, s2, is_vex, l, .vmov, imm, len, off);
+    r.op.h = .vec_x;
+    r.op.sz = (r.op.sz & 0xc0) | @intFromEnum(kind);
+    return r;
+}
+
+fn vecXDecode(insn: d.Insn, isa: u64, off: u16) ?Dec {
+    if (!insn.has_modrm or !insn.isReg()) return null;
+    const vex = insn.is_vex;
+    if (vex and !hasFeat(isa, .avx)) return null;
+    const pp: u2 = if (vex) insn.vex_pp else if (insn.p_f2) 3 else if (insn.p_f3) 2 else if (insn.p_66) 1 else 0;
+    if (pp != 1) return null;
+    if (!vex and (insn.p_f2 or insn.p_f3)) return null;
+    const l: u1 = if (vex) insn.vex_l else 0;
+    if (l == 1 and !hasFeat(isa, .avx2)) return null;
+    const dst = insn.regField();
+    const rm = insn.rmField();
+    const s1: u4 = if (vex) insn.vex_vvvv else dst;
+    const ssse3 = vex or hasFeat(isa, .ssse3);
+    const sse41 = vex or hasFeat(isa, .sse4_1);
+    switch (insn.map) {
+        .of => {
+            const k: ?VecXKind = switch (insn.op) {
+                0x63 => .packsswb,
+                0x6b => .packssdw,
+                0x67 => .packuswb,
+                0xe0 => .pavgb,
+                0xe3 => .pavgw,
+                0xd5 => .pmullw,
+                0xe5 => .pmulhw,
+                0xe4 => .pmulhuw,
+                0xf6 => .psadbw,
+                0xd1 => .psrlw,
+                0xd2 => .psrld,
+                0xd3 => .psrlq,
+                0xe1 => .psraw,
+                0xe2 => .psrad,
+                0xf1 => .psllw,
+                0xf2 => .pslld,
+                0xf3 => .psllq,
+                else => null,
+            };
+            if (k) |kind| return vecXEnc(dst, s1, rm, vex, l, kind, 0, insn.len, off);
+            if (insn.op == 0xc4 or insn.op == 0xc5) {
+                if (vex and (l != 0 or (insn.op == 0xc5 and insn.vex_vvvv != 0))) return null;
+                const lane: u64 = (insn.imm & 7) | (1 << 4);
+                if (insn.op == 0xc5) return vecXEnc(dst, 0, rm, vex, 0, .pextr, lane, insn.len, off);
+                return vecXEnc(dst, s1, rm, vex, 0, .pinsr, lane, insn.len, off);
+            }
+            if (insn.op == 0x73) {
+                const sub = (insn.modrm >> 3) & 7;
+                if (sub != 3 and sub != 7) return null;
+                // the destination is vvvv (VEX) or r/m
+                return vecXEnc(if (vex) insn.vex_vvvv else rm, rm, rm, vex, l, if (sub == 7) .pslldq else .psrldq, insn.imm & 0xff, insn.len, off);
+            }
+        },
+        .of38 => {
+            if (vex and insn.op >= 0x45 and insn.op <= 0x47) {
+                if (!hasFeat(isa, .avx2)) return null;
+                if (insn.op == 0x46 and insn.vex_w == 1) return null;
+                const kind: VecXKind = switch (insn.op) {
+                    0x45 => .psrlv,
+                    0x46 => .psrav,
+                    else => .psllv,
+                };
+                return vecXEnc(dst, s1, rm, true, l, kind, insn.vex_w, insn.len, off);
+            }
+            const k: ?VecXKind = switch (insn.op) {
+                0x2b => if (sse41) .packusdw else null,
+                0x28 => if (sse41) .pmuldq else null,
+                0x3a => if (sse41) .pminuw else null,
+                0x3e => if (sse41) .pmaxuw else null,
+                0x08 => if (ssse3) .psignb else null,
+                0x09 => if (ssse3) .psignw else null,
+                0x0a => if (ssse3) .psignd else null,
+                0x0b => if (ssse3) .pmulhrsw else null,
+                0x04 => if (ssse3) .pmaddubsw else null,
+                else => null,
+            };
+            if (k) |kind| return vecXEnc(dst, s1, rm, vex, l, kind, 0, insn.len, off);
+            const u: ?VecXKind = switch (insn.op) {
+                0x1c => if (ssse3) .pabsb else null,
+                0x1d => if (ssse3) .pabsw else null,
+                0x1e => if (ssse3) .pabsd else null,
+                else => null,
+            };
+            if (vex and insn.vex_vvvv != 0 and (u != null or (insn.op >= 0x20 and insn.op <= 0x35))) return null;
+            if (u) |kind| return vecXEnc(dst, 0, rm, vex, l, kind, 0, insn.len, off);
+            if ((insn.op >= 0x20 and insn.op <= 0x25) or (insn.op >= 0x30 and insn.op <= 0x35)) {
+                if (!sse41) return null;
+                return vecXEnc(dst, 0, rm, vex, l, .pmovx, (insn.op & 7) | (if (insn.op >= 0x30) @as(u64, 8) else 0), insn.len, off);
+            }
+            if (insn.op == 0x10 and !vex and sse41) return vecXEnc(dst, s1, rm, false, 0, .pblendvb, 0, insn.len, off);
+        },
+        .of3a => {
+            if ((insn.op >= 0x14 and insn.op <= 0x16) or insn.op == 0x20 or insn.op == 0x22) {
+                if (!sse41 or (vex and l != 0)) return null;
+                const wide_op = insn.op == 0x16 or insn.op == 0x22;
+                if (vex and insn.vex_w == 1 and (insn.is_compat or !wide_op)) return null;
+                const q = wide_op and (if (vex) insn.vex_w == 1 else insn.rexW());
+                const lg: u64 = switch (insn.op) {
+                    0x14, 0x20 => 0,
+                    0x15 => 1,
+                    else => if (q) 3 else 2,
+                };
+                const lane: u64 = (insn.imm & ((@as(u64, 16) >> @intCast(lg)) - 1)) | (lg << 4);
+                if (insn.op <= 0x16) {
+                    if (vex and insn.vex_vvvv != 0) return null;
+                    return vecXEnc(rm, 0, dst, vex, 0, .pextr, lane, insn.len, off);
+                }
+                return vecXEnc(dst, s1, rm, vex, 0, .pinsr, lane, insn.len, off);
+            }
+            if (insn.op == 0x0e and sse41) return vecXEnc(dst, s1, rm, vex, l, .pblendw, insn.imm & 0xff, insn.len, off);
+            if (vex and insn.op == 0x02 and hasFeat(isa, .avx2) and insn.vex_w == 0) return vecXEnc(dst, s1, rm, true, l, .vpblendd, insn.imm & 0xff, insn.len, off);
+            if (vex and insn.op == 0x4c and insn.vex_w == 0) return vecXEnc(dst, s1, rm, true, l, .pblendvb, (insn.imm >> 4) & 0xf, insn.len, off);
+        },
+        else => {},
+    }
+    return null;
+}
+
+/// vec_x kinds that read their r/m operand only as s2 (vec_m can take them).
+pub fn vecXMemKind(k: VecXKind) bool {
+    return switch (k) {
+        .pslldq, .psrldq, .pextr, .pinsr => false,
+        else => true,
+    };
+}
+
+/// The size of vec_x `o`'s r/m operand when it is memory.
+pub fn vecXMemBytes(o: Op) u8 {
+    const k: VecXKind = @enumFromInt(o.sz & 0x3f);
+    const wide = (o.sz & 0x40) != 0;
+    return switch (k) {
+        .psrlw, .psrld, .psrlq, .psraw, .psrad, .psllw, .pslld, .psllq => 16,
+        .pmovx => blk: {
+            const from: u8 = switch (o.imm & 7) {
+                0, 3, 5 => 8,
+                1, 4 => 4,
+                else => 2,
+            };
+            break :blk if (wide) from * 2 else from;
+        },
+        else => if (wide) 32 else 16,
+    };
+}
+
+// ---- FMA ---------------------------------------------------------------------
+//
+// fma packs VEX 0F38 96-9F, A6-AF, B6-BF:
+//   d                 the destination (and first source) register
+//   e, aux bits 0-5   the memory operand as alu_m's, when aux bit 7 is set;
+//                     else e is vvvv << 4 | r/m register
+//   imm bits 0-31     the raw displacement (as vec_m's)
+//   imm bits 32-35    vvvv
+//   imm bits 40-47    the opcode
+//   imm bit 48        VEX.W (f64), bit 49 VEX.L
+// The decoded tier runs it through the reference executor (MXCSR in every
+// state); compiled code calls opexec.jitFma, which hands back if an
+// exception is unmasked.
+
+fn fmaDecode(insn: d.Insn, pc: u64, isa: u64, off: u16) ?Dec {
+    if (!insn.is_vex or insn.map != .of38 or insn.vex_pp != 1 or !insn.has_modrm or !hasFeat(isa, .fma)) return null;
+    if (!(insn.op >= 0x96 and insn.op <= 0xbf and (insn.op & 0x0f) >= 0x06)) return null;
+    const low = insn.op & 0x0f;
+    const is_scalar = low != 6 and low != 7 and (low & 1) != 0;
+    const l: u64 = if (is_scalar) 0 else insn.vex_l;
+    const head: u64 = (@as(u64, insn.vex_vvvv) << 32) | (@as(u64, insn.op) << 40) | (@as(u64, insn.vex_w) << 48) | (l << 49);
+    if (insn.isReg()) {
+        return .{ .op = .{ .h = .fma, .d = insn.regField(), .e = (@as(u8, insn.vex_vvvv) << 4) | insn.rmField(), .len = insn.len, .off = off, .imm = head }, .ends = false };
+    }
+    const next_raw = if (insn.is_compat) (pc +% insn.len) & 0xffff_ffff else (pc +% insn.len);
+    const me = encodeMem(insn, next_raw, false) orelse return null;
+    const disp: u64 = @as(u32, @truncate(@as(u64, @bitCast(insn.disp))));
+    return .{ .op = .{ .h = .fma, .d = insn.regField(), .e = me.e, .len = insn.len, .aux = 0x80 | me.idx_seg, .off = off, .imm = head | disp }, .ends = false };
+}
+
+pub fn fmaBytes(o: Op) u8 {
+    const op: u8 = @truncate(o.imm >> 40);
+    const low = op & 0x0f;
+    const w = (o.imm >> 48) & 1 != 0;
+    if (low != 6 and low != 7 and (low & 1) != 0) return if (w) 8 else 4;
+    return if ((o.imm >> 49) & 1 != 0) 32 else 16;
 }

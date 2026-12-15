@@ -8,6 +8,8 @@ const kwemu = @import("../../emu/kwemu.zig");
 const jc = @import("../../emu/jitcore.zig");
 const jit = @import("emit.zig");
 const cm = @import("common.zig");
+const opexec = @import("../opexec.zig");
+const d = @import("../decode.zig");
 const Op = ops.Op;
 const H = ops.H;
 const VecKind = ops.VecKind;
@@ -17,7 +19,7 @@ const At = jit.At;
 const Cpu = kwemu.Cpu;
 const W = jc.W;
 
-pub const kinds = [_]H{.vec_op};
+pub const kinds = [_]H{ .vec_op, .vec_m, .vec_x, .fma };
 
 pub const Ext = struct {
     mxcsr_cached: bool = false,
@@ -41,10 +43,37 @@ fn rowShift(comptime dir: u32) [16]u8 {
 }
 
 pub fn supported(o: Op) bool {
-    return o.h == .vec_op;
+    return isSimd(o.h);
 }
 
+/// The ops of this family, which need host SIMD (else generic calls).
+pub fn isSimd(h: H) bool {
+    return h == .vec_op or h == .vec_m or h == .vec_x or h == .fma;
+}
+
+/// The locations of a vec_op's s2 operand: its register's locals, or
+/// those a vec_m's memory operand was loaded into.
+const Src = struct { lo: u32, hi: u32 };
+
+fn regSrc(n: u8) Src {
+    return .{ .lo = cm.vloLoc(n), .hi = cm.vhiLoc(n) };
+}
+
+/// The locals a vec_m loads its memory operand into.
+const mem_src: Src = .{ .lo = cm.l_q + 6, .hi = cm.l_q + 7 };
+
 pub fn usage(o: Op) Use {
+    if (o.h == .vec_m) {
+        const x = ops.vecMemScratch(o);
+        const u = usage(ops.vecMemOp(o, x));
+        return jit.mem.memAddrUse(o).with(.{ .vread = u.vread & ~cm.vbit(x), .vwrite = u.vwrite });
+    }
+    if (o.h == .vec_x) return xUsage(o);
+    if (o.h == .fma) {
+        const vvvv: u8 = @truncate((o.imm >> 32) & 0xf);
+        if ((o.aux & 0x80) != 0) return jit.mem.memAddrUse(o).with(.{ .vread = cm.vbit(o.d) | cm.vbit(vvvv), .vwrite = cm.vbit(o.d) });
+        return .{ .vread = cm.vbit(o.d) | cm.vbit(vvvv) | cm.vbit(o.e & 0xf), .vwrite = cm.vbit(o.d) };
+    }
     const vk: VecKind = @enumFromInt(o.sz & 0x3f);
     const s1: u8 = o.e >> 4;
     const s2: u8 = o.e & 0xf;
@@ -106,23 +135,23 @@ fn emitWidenMul(e: *Emit, dst: u32, a: u32, b: u32, add_pairs: bool) void {
     e.set(dst);
 }
 
-fn emitSimpleBin(e: *Emit, dst: u8, s1: u8, s2: u8, is_vex: bool, is_256: bool, wop: u32, comptime swap: bool) void {
+fn emitSimpleBin(e: *Emit, dst: u8, s1: u8, b: Src, is_vex: bool, is_256: bool, wop: u32, comptime swap: bool) void {
     if (swap) {
-        e.get(cm.vloLoc(s2));
+        e.get(b.lo);
         e.get(cm.vloLoc(s1));
     } else {
         e.get(cm.vloLoc(s1));
-        e.get(cm.vloLoc(s2));
+        e.get(b.lo);
     }
     e.vop(wop);
     e.set(cm.vloLoc(dst));
     if (is_256) {
         if (swap) {
-            e.get(cm.vhiLoc(s2));
+            e.get(b.hi);
             e.get(cm.vhiLoc(s1));
         } else {
             e.get(cm.vhiLoc(s1));
-            e.get(cm.vhiLoc(s2));
+            e.get(b.hi);
         }
         e.vop(wop);
         e.set(cm.vhiLoc(dst));
@@ -132,10 +161,10 @@ fn emitSimpleBin(e: *Emit, dst: u8, s1: u8, s2: u8, is_vex: bool, is_256: bool, 
     }
 }
 
-fn emitByteShuffle(e: *Emit, dst: u8, first: u8, second: ?u8, is_vex: bool, is_256: bool, perm: *const [16]u8) void {
+fn emitByteShuffle(e: *Emit, dst: u8, first: Src, second: ?Src, is_vex: bool, is_256: bool, perm: *const [16]u8) void {
     for (0..(if (is_256) @as(usize, 2) else 1)) |lane| {
-        e.get(if (lane == 0) cm.vloLoc(first) else cm.vhiLoc(first));
-        if (second) |reg| e.get(if (lane == 0) cm.vloLoc(reg) else cm.vhiLoc(reg)) else cm.k128(e, 0, 0);
+        e.get(if (lane == 0) first.lo else first.hi);
+        if (second) |reg| e.get(if (lane == 0) reg.lo else reg.hi) else cm.k128(e, 0, 0);
         e.vop(cm.S.i8x16_shuffle);
         e.ops(perm);
         e.set(if (lane == 0) cm.vloLoc(dst) else cm.vhiLoc(dst));
@@ -204,7 +233,7 @@ fn shaStepRot(e: *Emit, reg_w: u32, r1: i32, r2: i32, r3: i32, is_shift: bool) v
     e.op(W.i32_xor);
 }
 
-fn sha256Rnds2Clean(e: *Emit, dst: u8, s1: u8, s2: u8) void {
+fn sha256Rnds2Clean(e: *Emit, dst: u8, s1: u8, b: Src) void {
     const wa = cm.l_w + 0;
     const wb = cm.l_w + 1;
     const wc = cm.l_w + 2;
@@ -214,7 +243,7 @@ fn sha256Rnds2Clean(e: *Emit, dst: u8, s1: u8, s2: u8) void {
     const wg = cm.l_w + 6;
     const wh = cm.l_w + 7;
 
-    e.get(cm.vloLoc(s2));
+    e.get(b.lo);
     e.tee(cm.l_q);
     e.vlane(cm.S.i32x4_extract_lane, 3);
     e.set(wa);
@@ -320,10 +349,10 @@ fn sha256Rnds2Clean(e: *Emit, dst: u8, s1: u8, s2: u8) void {
     e.set(cm.vloLoc(dst));
 }
 
-fn emitSha256Msg1(e: *Emit, dst: u8, s1: u8, s2: u8) void {
+fn emitSha256Msg1(e: *Emit, dst: u8, s1: u8, b: Src) void {
     e.get(cm.vloLoc(s1));
     e.tee(cm.l_q);
-    e.get(cm.vloLoc(s2));
+    e.get(b.lo);
     e.vop(cm.S.i8x16_shuffle);
     e.ops(&.{ 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19 });
     e.tee(cm.l_q + 1);
@@ -354,7 +383,7 @@ fn emitSha256Msg1(e: *Emit, dst: u8, s1: u8, s2: u8) void {
     e.set(cm.vloLoc(dst));
 }
 
-fn emitSha256Msg2(e: *Emit, dst: u8, s1: u8, s2: u8) void {
+fn emitSha256Msg2(e: *Emit, dst: u8, s1: u8, b: Src) void {
     const w0 = cm.l_w;
     const w1 = cm.l_w + 1;
     const w2 = cm.l_w + 2;
@@ -376,7 +405,7 @@ fn emitSha256Msg2(e: *Emit, dst: u8, s1: u8, s2: u8) void {
     e.vlane(cm.S.i32x4_extract_lane, 3);
     e.set(w3);
 
-    e.get(cm.vloLoc(s2));
+    e.get(b.lo);
     e.tee(cm.l_q + 1);
     e.vlane(cm.S.i32x4_extract_lane, 2);
     e.set(s2_w);
@@ -738,6 +767,60 @@ fn zeroInput64(e: *Emit, l: u32) void {
 }
 
 pub fn emit(e: *Emit, o: Op, at: At) void {
+    if (o.h == .vec_m) return emitMem(e, o, at);
+    if (o.h == .vec_x) return emitX(e, o, regSrc(o.e & 0xf));
+    if (o.h == .fma) return emitFma(e, o, at);
+    emitKind(e, o, at, regSrc(o.e & 0xf));
+}
+
+/// vec_m: the memory operand's checks (any failure hands back before a
+/// register changes), its load into `mem_src`, then the vec_op.
+fn emitMem(e: *Emit, o: Op, at: At) void {
+    const n: u64 = ops.vecMemBytes(o);
+    const lt = cm.l_mem;
+    const address = ops.vecMemAddress(o, jit.branch.stripKey(at.pc) +% o.len, e.x.is_compat);
+    const off = jit.mem.vecOperand(e, address, at, n, if ((o.aux & 0x80) != 0) 15 else 0);
+    switch (n) {
+        1, 2, 4, 8 => {
+            e.vop(switch (n) {
+                1 => cm.S.v128_load8_splat,
+                2 => cm.S.v128_load16_splat,
+                4 => cm.S.v128_load32_splat,
+                else => cm.S.v128_load64_splat,
+            });
+            e.uleb(0);
+            e.uleb(off);
+            e.set(mem_src.lo);
+        },
+        else => {
+            if (e.mem32) e.op(W.i64_ext_u);
+            e.set(lt);
+            e.get(lt);
+            e.addr();
+            e.vop(cm.S.v128_load);
+            e.uleb(0);
+            e.uleb(off);
+            e.set(mem_src.lo);
+            if ((o.sz & 0x40) != 0) {
+                if (n == 32) {
+                    e.get(lt);
+                    e.addr();
+                    e.vop(cm.S.v128_load);
+                    e.uleb(0);
+                    e.uleb(off + 16);
+                    e.set(mem_src.hi);
+                } else {
+                    e.get(mem_src.lo);
+                    e.set(mem_src.hi);
+                }
+            }
+        },
+    }
+    const inner = ops.vecMemOp(o, 0);
+    if (inner.h == .vec_x) emitX(e, inner, mem_src) else emitKind(e, inner, at, mem_src);
+}
+
+fn emitKind(e: *Emit, o: Op, at: At, b: Src) void {
     const is_vex = (o.sz & 0x80) != 0;
     const is_256 = (o.sz & 0x40) != 0;
     const vk: VecKind = @enumFromInt(o.sz & 0x3f);
@@ -748,15 +831,15 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
     switch (vk) {
         .fp_s => emitFpScalar(e, o, at, dst, s1, s2, is_vex),
         .vmov => {
-            e.get(cm.vloLoc(s2));
+            e.get(b.lo);
             e.set(cm.vloLoc(dst));
             if (is_256) {
-                e.get(cm.vhiLoc(s2));
+                e.get(b.hi);
                 e.set(cm.vhiLoc(dst));
             } else storeDst(e, dst, is_vex, false);
         },
         .movq => {
-            e.get(cm.vloLoc(s2));
+            e.get(b.lo);
             cm.k128(e, std.math.maxInt(u64), 0);
             e.vop(cm.S.v128_and);
             e.set(cm.vloLoc(dst));
@@ -765,13 +848,13 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
         .unpack => {
             const perm = ops.unpackMask(o.aux);
             e.get(cm.vloLoc(s1));
-            e.get(cm.vloLoc(s2));
+            e.get(b.lo);
             e.vop(cm.S.i8x16_shuffle);
             e.ops(&perm);
             e.set(cm.vloLoc(dst));
             if (is_256) {
                 e.get(cm.vhiLoc(s1));
-                e.get(cm.vhiLoc(s2));
+                e.get(b.hi);
                 e.vop(cm.S.i8x16_shuffle);
                 e.ops(&perm);
                 e.set(cm.vhiLoc(dst));
@@ -787,64 +870,64 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
                 }
             }
         },
-        .vand => emitSimpleBin(e, dst, s1, s2, is_vex, is_256, cm.S.v128_and, false),
-        .vandn => emitSimpleBin(e, dst, s1, s2, is_vex, is_256, cm.S.v128_andnot, true),
-        .vor => emitSimpleBin(e, dst, s1, s2, is_vex, is_256, cm.S.v128_or, false),
-        .vxor => emitSimpleBin(e, dst, s1, s2, is_vex, is_256, cm.S.v128_xor, false),
-        .paddb => emitSimpleBin(e, dst, s1, s2, is_vex, is_256, switch (o.aux) {
+        .vand => emitSimpleBin(e, dst, s1, b, is_vex, is_256, cm.S.v128_and, false),
+        .vandn => emitSimpleBin(e, dst, s1, b, is_vex, is_256, cm.S.v128_andnot, true),
+        .vor => emitSimpleBin(e, dst, s1, b, is_vex, is_256, cm.S.v128_or, false),
+        .vxor => emitSimpleBin(e, dst, s1, b, is_vex, is_256, cm.S.v128_xor, false),
+        .paddb => emitSimpleBin(e, dst, s1, b, is_vex, is_256, switch (o.aux) {
             0 => cm.S.i8x16_add,
             1 => cm.S.i8x16_add_sat_u,
             else => cm.S.i8x16_add_sat_s,
         }, false),
-        .paddw => emitSimpleBin(e, dst, s1, s2, is_vex, is_256, switch (o.aux) {
+        .paddw => emitSimpleBin(e, dst, s1, b, is_vex, is_256, switch (o.aux) {
             0 => cm.S.i16x8_add,
             1 => cm.S.i16x8_add_sat_u,
             else => cm.S.i16x8_add_sat_s,
         }, false),
-        .paddd => emitSimpleBin(e, dst, s1, s2, is_vex, is_256, cm.S.i32x4_add, false),
-        .paddq => emitSimpleBin(e, dst, s1, s2, is_vex, is_256, cm.S.i64x2_add, false),
-        .psubb => emitSimpleBin(e, dst, s1, s2, is_vex, is_256, switch (o.aux) {
+        .paddd => emitSimpleBin(e, dst, s1, b, is_vex, is_256, cm.S.i32x4_add, false),
+        .paddq => emitSimpleBin(e, dst, s1, b, is_vex, is_256, cm.S.i64x2_add, false),
+        .psubb => emitSimpleBin(e, dst, s1, b, is_vex, is_256, switch (o.aux) {
             0 => cm.S.i8x16_sub,
             1 => cm.S.i8x16_sub_sat_u,
             else => cm.S.i8x16_sub_sat_s,
         }, false),
-        .psubw => emitSimpleBin(e, dst, s1, s2, is_vex, is_256, switch (o.aux) {
+        .psubw => emitSimpleBin(e, dst, s1, b, is_vex, is_256, switch (o.aux) {
             0 => cm.S.i16x8_sub,
             1 => cm.S.i16x8_sub_sat_u,
             else => cm.S.i16x8_sub_sat_s,
         }, false),
-        .psubd => emitSimpleBin(e, dst, s1, s2, is_vex, is_256, cm.S.i32x4_sub, false),
-        .psubq => emitSimpleBin(e, dst, s1, s2, is_vex, is_256, cm.S.i64x2_sub, false),
-        .pcmpeqb => emitSimpleBin(e, dst, s1, s2, is_vex, is_256, cm.S.i8x16_eq, false),
-        .pcmpeqw => emitSimpleBin(e, dst, s1, s2, is_vex, is_256, cm.S.i16x8_eq, false),
-        .pcmpeqd => emitSimpleBin(e, dst, s1, s2, is_vex, is_256, cm.S.i32x4_eq, false),
-        .pcmpeqq => emitSimpleBin(e, dst, s1, s2, is_vex, is_256, cm.S.i64x2_eq, false),
-        .pcmpgtb => emitSimpleBin(e, dst, s1, s2, is_vex, is_256, cm.S.i8x16_gt_s, false),
-        .pcmpgtw => emitSimpleBin(e, dst, s1, s2, is_vex, is_256, cm.S.i16x8_gt_s, false),
-        .pcmpgtd => emitSimpleBin(e, dst, s1, s2, is_vex, is_256, cm.S.i32x4_gt_s, false),
-        .pcmpgtq => emitSimpleBin(e, dst, s1, s2, is_vex, is_256, cm.S.i64x2_gt_s, false),
-        .pminub => emitSimpleBin(e, dst, s1, s2, is_vex, is_256, cm.S.i8x16_min_u, false),
-        .pmaxub => emitSimpleBin(e, dst, s1, s2, is_vex, is_256, cm.S.i8x16_max_u, false),
-        .pminsb => emitSimpleBin(e, dst, s1, s2, is_vex, is_256, cm.S.i8x16_min_s, false),
-        .pmaxsb => emitSimpleBin(e, dst, s1, s2, is_vex, is_256, cm.S.i8x16_max_s, false),
-        .pminsw => emitSimpleBin(e, dst, s1, s2, is_vex, is_256, cm.S.i16x8_min_s, false),
-        .pmaxsw => emitSimpleBin(e, dst, s1, s2, is_vex, is_256, cm.S.i16x8_max_s, false),
-        .pminud => emitSimpleBin(e, dst, s1, s2, is_vex, is_256, cm.S.i32x4_min_u, false),
-        .pmaxud => emitSimpleBin(e, dst, s1, s2, is_vex, is_256, cm.S.i32x4_max_u, false),
-        .pminsd => emitSimpleBin(e, dst, s1, s2, is_vex, is_256, cm.S.i32x4_min_s, false),
-        .pmaxsd => emitSimpleBin(e, dst, s1, s2, is_vex, is_256, cm.S.i32x4_max_s, false),
-        .pmulld => emitSimpleBin(e, dst, s1, s2, is_vex, is_256, cm.S.i32x4_mul, false),
+        .psubd => emitSimpleBin(e, dst, s1, b, is_vex, is_256, cm.S.i32x4_sub, false),
+        .psubq => emitSimpleBin(e, dst, s1, b, is_vex, is_256, cm.S.i64x2_sub, false),
+        .pcmpeqb => emitSimpleBin(e, dst, s1, b, is_vex, is_256, cm.S.i8x16_eq, false),
+        .pcmpeqw => emitSimpleBin(e, dst, s1, b, is_vex, is_256, cm.S.i16x8_eq, false),
+        .pcmpeqd => emitSimpleBin(e, dst, s1, b, is_vex, is_256, cm.S.i32x4_eq, false),
+        .pcmpeqq => emitSimpleBin(e, dst, s1, b, is_vex, is_256, cm.S.i64x2_eq, false),
+        .pcmpgtb => emitSimpleBin(e, dst, s1, b, is_vex, is_256, cm.S.i8x16_gt_s, false),
+        .pcmpgtw => emitSimpleBin(e, dst, s1, b, is_vex, is_256, cm.S.i16x8_gt_s, false),
+        .pcmpgtd => emitSimpleBin(e, dst, s1, b, is_vex, is_256, cm.S.i32x4_gt_s, false),
+        .pcmpgtq => emitSimpleBin(e, dst, s1, b, is_vex, is_256, cm.S.i64x2_gt_s, false),
+        .pminub => emitSimpleBin(e, dst, s1, b, is_vex, is_256, cm.S.i8x16_min_u, false),
+        .pmaxub => emitSimpleBin(e, dst, s1, b, is_vex, is_256, cm.S.i8x16_max_u, false),
+        .pminsb => emitSimpleBin(e, dst, s1, b, is_vex, is_256, cm.S.i8x16_min_s, false),
+        .pmaxsb => emitSimpleBin(e, dst, s1, b, is_vex, is_256, cm.S.i8x16_max_s, false),
+        .pminsw => emitSimpleBin(e, dst, s1, b, is_vex, is_256, cm.S.i16x8_min_s, false),
+        .pmaxsw => emitSimpleBin(e, dst, s1, b, is_vex, is_256, cm.S.i16x8_max_s, false),
+        .pminud => emitSimpleBin(e, dst, s1, b, is_vex, is_256, cm.S.i32x4_min_u, false),
+        .pmaxud => emitSimpleBin(e, dst, s1, b, is_vex, is_256, cm.S.i32x4_max_u, false),
+        .pminsd => emitSimpleBin(e, dst, s1, b, is_vex, is_256, cm.S.i32x4_min_s, false),
+        .pmaxsd => emitSimpleBin(e, dst, s1, b, is_vex, is_256, cm.S.i32x4_max_s, false),
+        .pmulld => emitSimpleBin(e, dst, s1, b, is_vex, is_256, cm.S.i32x4_mul, false),
         .pmul_wide => {
-            emitWidenMul(e, cm.vloLoc(dst), cm.vloLoc(s1), cm.vloLoc(s2), o.aux != 0);
+            emitWidenMul(e, cm.vloLoc(dst), cm.vloLoc(s1), b.lo, o.aux != 0);
             if (is_256) {
-                emitWidenMul(e, cm.vhiLoc(dst), cm.vhiLoc(s1), cm.vhiLoc(s2), o.aux != 0);
+                emitWidenMul(e, cm.vhiLoc(dst), cm.vhiLoc(s1), b.hi, o.aux != 0);
             } else storeDst(e, dst, is_vex, false);
         },
         .pmovmskb => {
-            e.get(cm.vloLoc(s2));
+            e.get(b.lo);
             e.vop(cm.S.i8x16_bitmask);
             if (is_256) {
-                e.get(cm.vhiLoc(s2));
+                e.get(b.hi);
                 e.vop(cm.S.i8x16_bitmask);
                 e.k32(16);
                 e.op(W.i32_shl);
@@ -874,9 +957,9 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
                 }
             }.f;
 
-            swizOne(e, cm.vloLoc(s1), cm.vloLoc(s2), cm.vloLoc(dst));
+            swizOne(e, cm.vloLoc(s1), b.lo, cm.vloLoc(dst));
             if (is_256) {
-                swizOne(e, cm.vhiLoc(s1), cm.vhiLoc(s2), cm.vhiLoc(dst));
+                swizOne(e, cm.vhiLoc(s1), b.hi, cm.vhiLoc(dst));
             } else storeDst(e, dst, is_vex, false);
         },
         .pshufw => {
@@ -890,7 +973,7 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
                 perm[dest] = @intCast(from);
                 perm[dest + 1] = @intCast(from + 1);
             }
-            emitByteShuffle(e, dst, s2, s2, is_vex, is_256, &perm);
+            emitByteShuffle(e, dst, b, b, is_vex, is_256, &perm);
         },
         .palignr => {
             const imm: u8 = @truncate(o.imm);
@@ -904,7 +987,7 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
             } else {
                 var perm: [16]u8 = undefined;
                 for (&perm, 0..) |*v, i| v.* = @intCast((imm & 15) + i);
-                emitByteShuffle(e, dst, if (imm < 16) s2 else s1, if (imm < 16) s1 else null, is_vex, is_256, &perm);
+                emitByteShuffle(e, dst, if (imm < 16) b else regSrc(s1), if (imm < 16) regSrc(s1) else null, is_vex, is_256, &perm);
             }
         },
         .pshufd => {
@@ -914,14 +997,14 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
                 const sel = (imm >> @intCast(di * 2)) & 3;
                 for (0..4) |bi| perm[di * 4 + bi] = @intCast(sel * 4 + bi);
             }
-            e.get(cm.vloLoc(s2));
-            e.get(cm.vloLoc(s2));
+            e.get(b.lo);
+            e.get(b.lo);
             e.vop(cm.S.i8x16_shuffle);
             e.ops(&perm);
             e.set(cm.vloLoc(dst));
             if (is_256) {
-                e.get(cm.vhiLoc(s2));
-                e.get(cm.vhiLoc(s2));
+                e.get(b.hi);
+                e.get(b.hi);
                 e.vop(cm.S.i8x16_shuffle);
                 e.ops(&perm);
                 e.set(cm.vhiLoc(dst));
@@ -966,13 +1049,13 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
                     }
                 }
             }.f;
-            emitShiftLane(e, cm.vloLoc(s2), cm.vloLoc(dst), sh, limit, is_sra, wop);
+            emitShiftLane(e, b.lo, cm.vloLoc(dst), sh, limit, is_sra, wop);
             if (is_256) {
-                emitShiftLane(e, cm.vhiLoc(s2), cm.vhiLoc(dst), sh, limit, is_sra, wop);
+                emitShiftLane(e, b.hi, cm.vhiLoc(dst), sh, limit, is_sra, wop);
             } else storeDst(e, dst, is_vex, false);
         },
         .vpbroadcastb => {
-            e.get(cm.vloLoc(s2));
+            e.get(b.lo);
             e.vlane(cm.S.i8x16_extract_lane_u, 0);
             e.vop(cm.S.i8x16_splat);
             e.tee(cm.vloLoc(dst));
@@ -982,7 +1065,7 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
             }
         },
         .vpbroadcastw => {
-            e.get(cm.vloLoc(s2));
+            e.get(b.lo);
             e.vlane(0x19, 0);
             e.vop(cm.S.i16x8_splat);
             e.tee(cm.vloLoc(dst));
@@ -992,7 +1075,7 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
             }
         },
         .vpbroadcastd => {
-            e.get(cm.vloLoc(s2));
+            e.get(b.lo);
             e.vlane(cm.S.i32x4_extract_lane, 0);
             e.vop(cm.S.i32x4_splat);
             e.tee(cm.vloLoc(dst));
@@ -1002,7 +1085,7 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
             }
         },
         .vpbroadcastq => {
-            e.get(cm.vloLoc(s2));
+            e.get(b.lo);
             e.vlane(cm.S.i64x2_extract_lane, 0);
             e.vop(cm.S.i64x2_splat);
             e.tee(cm.vloLoc(dst));
@@ -1024,7 +1107,7 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
             storeDst(e, dst, is_vex, false);
         },
         .mov_x2g => {
-            e.get(cm.vloLoc(s2));
+            e.get(b.lo);
             if (o.aux == 64) {
                 e.vlane(cm.S.i64x2_extract_lane, 0);
             } else {
@@ -1035,39 +1118,510 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
         },
         .aesenc => {
             aesColumns(e, cm.vloLoc(s1), tab_te, shift_rows);
-            e.get(cm.vloLoc(s2));
+            e.get(b.lo);
             e.vop(cm.S.v128_xor);
             e.set(cm.vloLoc(dst));
             storeDst(e, dst, is_vex, false);
         },
         .aesenclast => {
             aesSubShift(e, cm.vloLoc(s1), tab_s, shift_rows);
-            e.get(cm.vloLoc(s2));
+            e.get(b.lo);
             e.vop(cm.S.v128_xor);
             e.set(cm.vloLoc(dst));
             storeDst(e, dst, is_vex, false);
         },
         .aesdec => {
             aesColumns(e, cm.vloLoc(s1), tab_td, inv_shift_rows);
-            e.get(cm.vloLoc(s2));
+            e.get(b.lo);
             e.vop(cm.S.v128_xor);
             e.set(cm.vloLoc(dst));
             storeDst(e, dst, is_vex, false);
         },
         .aesdeclast => {
             aesSubShift(e, cm.vloLoc(s1), tab_is, inv_shift_rows);
-            e.get(cm.vloLoc(s2));
+            e.get(b.lo);
             e.vop(cm.S.v128_xor);
             e.set(cm.vloLoc(dst));
             storeDst(e, dst, is_vex, false);
         },
         .aesimc => {
-            aesColumns(e, cm.vloLoc(s2), tab_im, identity);
+            aesColumns(e, b.lo, tab_im, identity);
             e.set(cm.vloLoc(dst));
             storeDst(e, dst, is_vex, false);
         },
-        .sha256rnds2 => sha256Rnds2Clean(e, dst, s1, s2),
-        .sha256msg1 => emitSha256Msg1(e, dst, s1, s2),
-        .sha256msg2 => emitSha256Msg2(e, dst, s1, s2),
+        .sha256rnds2 => sha256Rnds2Clean(e, dst, s1, b),
+        .sha256msg1 => emitSha256Msg1(e, dst, s1, b),
+        .sha256msg2 => emitSha256Msg2(e, dst, s1, b),
     }
+}
+
+// ---- vec_x ---------------------------------------------------------------
+
+const X = struct {
+    const i8x16_abs = 0x60;
+    const i8x16_narrow_i16x8_s = 0x65;
+    const i8x16_narrow_i16x8_u = 0x66;
+    const i8x16_avgr_u = 0x7b;
+    const i16x8_extadd_pairwise_i8x16_u = 0x7d;
+    const i32x4_extadd_pairwise_i16x8_u = 0x7f;
+    const i16x8_abs = 0x80;
+    const i16x8_q15mulr_sat_s = 0x82;
+    const i16x8_narrow_i32x4_s = 0x85;
+    const i16x8_narrow_i32x4_u = 0x86;
+    const i16x8_mul = 0x95;
+    const i16x8_min_u = 0x97;
+    const i16x8_max_u = 0x99;
+    const i16x8_avgr_u = 0x9b;
+    const i32x4_abs = 0xa0;
+    const i32x4_extmul_low_i16x8_s = 0xbc;
+    const i32x4_extmul_high_i16x8_s = 0xbd;
+    const i32x4_extmul_low_i16x8_u = 0xbe;
+    const i32x4_extmul_high_i16x8_u = 0xbf;
+    const i64x2_extmul_low_i32x4_s = 0xdc;
+    const i8x16_ne = 0x24;
+    const i16x8_ne = 0x2e;
+    const i32x4_ne = 0x38;
+    const i64x2_shr_u = 0xcd;
+    const i64x2_shr_s = 0xcc;
+    const i16x8_sub = 0x91;
+    /// extend_low_s; +1 high_s, +2 low_u, +3 high_u: 8->16, 16->32, 32->64
+    const extend = [3]u32{ 0x87, 0xa7, 0xc7 };
+};
+
+fn xUsage(o: Op) Use {
+    const k: ops.VecXKind = @enumFromInt(o.sz & 0x3f);
+    const s1: u8 = o.e >> 4;
+    const s2: u8 = o.e & 0xf;
+    return switch (k) {
+        .pabsb, .pabsw, .pabsd, .pmovx, .pslldq, .psrldq => .{ .vread = cm.vbit(s2), .vwrite = cm.vbit(o.d) },
+        .pextr => .{ .write = cm.xbit(o.d), .vread = cm.vbit(s2) },
+        .pinsr => .{ .read = cm.xbit(s2), .vread = cm.vbit(s1), .vwrite = cm.vbit(o.d) },
+        .pblendvb => .{
+            .vread = cm.vbit(s1) | cm.vbit(s2) | cm.vbit(if ((o.sz & 0x80) != 0) @truncate(o.imm & 0xf) else 0),
+            .vwrite = cm.vbit(o.d),
+        },
+        else => .{ .vread = cm.vbit(s1) | cm.vbit(s2), .vwrite = cm.vbit(o.d) },
+    };
+}
+
+fn evenDwords(e: *Emit, l: u32) void {
+    e.get(l);
+    e.get(l);
+    e.vop(cm.S.i8x16_shuffle);
+    e.ops(&.{ 0, 1, 2, 3, 8, 9, 10, 11, 4, 5, 6, 7, 12, 13, 14, 15 });
+}
+
+fn bin(e: *Emit, a: u32, b: u32, wop: u32) void {
+    e.get(a);
+    e.get(b);
+    e.vop(wop);
+}
+
+/// One 128-bit half of vec_x kind `k` (a and b that half's locals of s1
+/// and s2, h the half): the result on the stack.
+fn xHalf(e: *Emit, o: Op, k: ops.VecXKind, a: u32, b: u32, h: usize) void {
+    const imm: u8 = @truncate(o.imm);
+    switch (k) {
+        .packsswb => bin(e, a, b, X.i8x16_narrow_i16x8_s),
+        .packssdw => bin(e, a, b, X.i16x8_narrow_i32x4_s),
+        .packuswb => bin(e, a, b, X.i8x16_narrow_i16x8_u),
+        .packusdw => bin(e, a, b, X.i16x8_narrow_i32x4_u),
+        .pavgb => bin(e, a, b, X.i8x16_avgr_u),
+        .pavgw => bin(e, a, b, X.i16x8_avgr_u),
+        .pmullw => bin(e, a, b, X.i16x8_mul),
+        .pminuw => bin(e, a, b, X.i16x8_min_u),
+        .pmaxuw => bin(e, a, b, X.i16x8_max_u),
+        .pmulhw, .pmulhuw => {
+            bin(e, a, b, if (k == .pmulhw) X.i32x4_extmul_low_i16x8_s else X.i32x4_extmul_low_i16x8_u);
+            bin(e, a, b, if (k == .pmulhw) X.i32x4_extmul_high_i16x8_s else X.i32x4_extmul_high_i16x8_u);
+            e.vop(cm.S.i8x16_shuffle);
+            e.ops(&.{ 2, 3, 6, 7, 10, 11, 14, 15, 18, 19, 22, 23, 26, 27, 30, 31 });
+        },
+        .pmuldq => {
+            evenDwords(e, a);
+            evenDwords(e, b);
+            e.vop(X.i64x2_extmul_low_i32x4_s);
+        },
+        .pabsb => {
+            e.get(b);
+            e.vop(X.i8x16_abs);
+        },
+        .pabsw => {
+            e.get(b);
+            e.vop(X.i16x8_abs);
+        },
+        .pabsd => {
+            e.get(b);
+            e.vop(X.i32x4_abs);
+        },
+        .psignb, .psignw, .psignd => {
+            // (a ^ m) - m with m the sign mask of b, and zero where b is
+            const w: u32 = switch (k) {
+                .psignb => 0,
+                .psignw => 1,
+                else => 2,
+            };
+            const shr_s = ([3]u32{ cm.S.i8x16_shr_s, cm.S.i16x8_shr_s, cm.S.i32x4_shr_s })[w];
+            const sub = ([3]u32{ cm.S.i8x16_sub, X.i16x8_sub, cm.S.i32x4_sub })[w];
+            const ne = ([3]u32{ X.i8x16_ne, X.i16x8_ne, X.i32x4_ne })[w];
+            const t = cm.l_q + 2;
+            e.get(a);
+            e.get(b);
+            e.k32((@as(i32, 8) << @intCast(w)) - 1);
+            e.vop(shr_s);
+            e.tee(t);
+            e.vop(cm.S.v128_xor);
+            e.get(t);
+            e.vop(sub);
+            e.get(b);
+            cm.k128(e, 0, 0);
+            e.vop(ne);
+            e.vop(cm.S.v128_and);
+        },
+        .psadbw => {
+            const t = cm.l_q + 2;
+            bin(e, a, b, cm.S.i8x16_max_u);
+            bin(e, a, b, cm.S.i8x16_min_u);
+            e.vop(cm.S.i8x16_sub);
+            e.vop(X.i16x8_extadd_pairwise_i8x16_u);
+            e.vop(X.i32x4_extadd_pairwise_i16x8_u);
+            e.tee(t);
+            e.get(t);
+            e.k32(32);
+            e.vop(X.i64x2_shr_u);
+            e.vop(cm.S.i32x4_add);
+            cm.k128(e, 0xffff, 0xffff);
+            e.vop(cm.S.v128_and);
+        },
+        .pslldq, .psrldq => {
+            var perm: [16]u8 = undefined;
+            for (&perm, 0..) |*v, i| {
+                v.* = if (imm >= 16) 16 else if (k == .psrldq)
+                    (if (i + imm < 16) @intCast(i + imm) else 16)
+                else if (i >= imm) @intCast(i - imm) else 16;
+            }
+            e.get(b);
+            cm.k128(e, 0, 0);
+            e.vop(cm.S.i8x16_shuffle);
+            e.ops(&perm);
+        },
+        .psrlw, .psrld, .psrlq, .psraw, .psrad, .psllw, .pslld, .psllq => {
+            // the count in l_t (xShiftCount)
+            const width: u32 = switch (k) {
+                .psrlw, .psraw, .psllw => 16,
+                .psrld, .psrad, .pslld => 32,
+                else => 64,
+            };
+            const wop: u32 = switch (k) {
+                .psrlw => cm.S.i16x8_shr_u,
+                .psrld => cm.S.i32x4_shr_u,
+                .psrlq => cm.S.i64x2_shr_u,
+                .psraw => cm.S.i16x8_shr_s,
+                .psrad => cm.S.i32x4_shr_s,
+                .psllw => cm.S.i16x8_shl,
+                .pslld => cm.S.i32x4_shl,
+                else => cm.S.i64x2_shl,
+            };
+            const arith = k == .psraw or k == .psrad;
+            e.get(a);
+            if (arith) {
+                // min(count, width - 1)
+                e.get(cm.l_t);
+                e.k64(width - 1);
+                e.get(cm.l_t);
+                e.k64(width);
+                e.op(W.i64_lt_u);
+                e.op(W.select);
+                e.op(W.i32_wrap);
+                e.vop(wop);
+            } else {
+                e.get(cm.l_t);
+                e.op(W.i32_wrap);
+                e.vop(wop);
+                cm.k128(e, 0, 0);
+                e.get(cm.l_t);
+                e.k64(width);
+                e.op(W.i64_lt_u);
+                e.op(W.select);
+            }
+        },
+        .pblendw, .vpblendd => {
+            var perm: [16]u8 = undefined;
+            for (&perm, 0..) |*v, i| {
+                const pick = if (k == .pblendw) (imm >> @intCast(i / 2)) & 1 else (imm >> @intCast(i / 4 + 4 * h)) & 1;
+                v.* = @intCast(i + 16 * @as(usize, pick));
+            }
+            e.get(a);
+            e.get(b);
+            e.vop(cm.S.i8x16_shuffle);
+            e.ops(&perm);
+        },
+        .pextr, .pinsr => unreachable,
+        .pblendvb => {
+            const m: u8 = if ((o.sz & 0x80) != 0) @truncate(o.imm & 0xf) else 0;
+            e.get(b);
+            e.get(a);
+            e.get(if (h == 0) cm.vloLoc(m) else cm.vhiLoc(m));
+            e.k32(7);
+            e.vop(cm.S.i8x16_shr_s);
+            e.vop(cm.S.v128_bitselect);
+        },
+        .pmovx => {
+            // l_q + 2: the source (xEmit stores it first); 256 bits: the
+            // last step's low half for h 0, its high half for h 1
+            const form: u8 = @truncate(o.imm & 7);
+            const z: u32 = if ((o.imm & 8) != 0) 2 else 0;
+            const from: usize = switch (form) {
+                0, 1, 2 => 0,
+                3, 4 => 1,
+                else => 2,
+            };
+            const to: usize = switch (form) {
+                0 => 1,
+                1, 3 => 2,
+                else => 3,
+            };
+            e.get(cm.l_q + 2);
+            for (from..to) |st| {
+                const last = st + 1 == to;
+                e.vop(X.extend[st] + z + @as(u32, if (last and h == 1) 1 else 0));
+            }
+        },
+        .psllv, .psrlv, .psrav => {
+            const q = (o.imm & 1) != 0;
+            cm.k128(e, 0, 0);
+            for (0..(if (q) @as(usize, 2) else 4)) |i| {
+                const li: u8 = @intCast(i);
+                if (q) {
+                    e.get(a);
+                    e.vlane(cm.S.i64x2_extract_lane, li);
+                    e.get(b);
+                    e.vlane(cm.S.i64x2_extract_lane, li);
+                    e.tee(cm.l_t);
+                    e.op(if (k == .psllv) W.i64_shl else W.i64_shr_u);
+                    e.k64(0);
+                    e.get(cm.l_t);
+                    e.k64(64);
+                    e.op(W.i64_lt_u);
+                    e.op(W.select);
+                    e.vlane(cm.S.i64x2_replace_lane, li);
+                } else {
+                    e.get(a);
+                    e.vlane(cm.S.i32x4_extract_lane, li);
+                    e.get(b);
+                    e.vlane(cm.S.i32x4_extract_lane, li);
+                    e.set(cm.l_w);
+                    if (k == .psrav) {
+                        e.get(cm.l_w);
+                        e.k32(31);
+                        e.get(cm.l_w);
+                        e.k32(32);
+                        e.op(op_i32_lt_u);
+                        e.op(W.select);
+                        e.op(W.i32_shr_s);
+                    } else {
+                        e.get(cm.l_w);
+                        e.op(if (k == .psllv) W.i32_shl else W.i32_shr_u);
+                        e.k32(0);
+                        e.get(cm.l_w);
+                        e.k32(32);
+                        e.op(op_i32_lt_u);
+                        e.op(W.select);
+                    }
+                    e.vlane(cm.S.i32x4_replace_lane, li);
+                }
+            }
+        },
+        .pmulhrsw => {
+            // q15mulr saturates 0x8000 * 0x8000 to 0x7fff; x86 gives 0x8000
+            bin(e, a, b, X.i16x8_q15mulr_sat_s);
+            e.get(a);
+            cm.k128(e, 0x8000_8000_8000_8000, 0x8000_8000_8000_8000);
+            e.vop(cm.S.i16x8_eq);
+            e.get(b);
+            cm.k128(e, 0x8000_8000_8000_8000, 0x8000_8000_8000_8000);
+            e.vop(cm.S.i16x8_eq);
+            e.vop(cm.S.v128_and);
+            e.vop(cm.S.v128_xor);
+        },
+        .pmaddubsw => {
+            // a's bytes unsigned, b's signed; each product fits 16 bits
+            e.get(a);
+            cm.k128(e, 0x00ff_00ff_00ff_00ff, 0x00ff_00ff_00ff_00ff);
+            e.vop(cm.S.v128_and);
+            e.get(b);
+            e.k32(8);
+            e.vop(cm.S.i16x8_shl);
+            e.k32(8);
+            e.vop(cm.S.i16x8_shr_s);
+            e.vop(X.i16x8_mul);
+            e.get(a);
+            e.k32(8);
+            e.vop(cm.S.i16x8_shr_u);
+            e.get(b);
+            e.k32(8);
+            e.vop(cm.S.i16x8_shr_s);
+            e.vop(X.i16x8_mul);
+            e.vop(cm.S.i16x8_add_sat_s);
+        },
+    }
+}
+
+fn emitX(e: *Emit, o: Op, b: Src) void {
+    const is_vex = (o.sz & 0x80) != 0;
+    const is_256 = (o.sz & 0x40) != 0;
+    const k: ops.VecXKind = @enumFromInt(o.sz & 0x3f);
+    const dst: u8 = o.d;
+    const s1: u8 = o.e >> 4;
+    switch (k) {
+        .pextr, .pinsr => {
+            const lane: u8 = @truncate(o.imm & 0xf);
+            const lg: u2 = @truncate(o.imm >> 4);
+            if (k == .pextr) {
+                e.get(b.lo);
+                e.vlane(([4]u32{ cm.S.i8x16_extract_lane_u, 0x19, cm.S.i32x4_extract_lane, cm.S.i64x2_extract_lane })[lg], lane);
+                if (lg != 3) e.op(W.i64_ext_u);
+                e.set(cm.localGpr(dst));
+                return;
+            }
+            e.get(cm.vloLoc(s1));
+            e.get(cm.localGpr(o.e & 0xf));
+            if (lg != 3) e.op(W.i32_wrap);
+            e.vlane(([4]u32{ cm.S.i8x16_replace_lane, 0x1a, cm.S.i32x4_replace_lane, cm.S.i64x2_replace_lane })[lg], lane);
+            e.set(cm.vloLoc(dst));
+            storeDst(e, dst, is_vex, false);
+            return;
+        },
+        .psrlw, .psrld, .psrlq, .psraw, .psrad, .psllw, .pslld, .psllq => {
+            e.get(b.lo);
+            e.vlane(cm.S.i64x2_extract_lane, 0);
+            e.set(cm.l_t);
+        },
+        .pmovx => {
+            // 256 bits: one source for both halves, kept before dst changes
+            const form: u8 = @truncate(o.imm & 7);
+            const z: u32 = if ((o.imm & 8) != 0) 2 else 0;
+            e.get(b.lo);
+            if (is_256) {
+                const pre: usize = switch (form) {
+                    1 => 1, // BD: B->W first
+                    2 => 2, // BQ: B->W->D
+                    4 => 1, // WQ: W->D
+                    else => 0,
+                };
+                const first: usize = if (form <= 2) 0 else if (form <= 4) 1 else 2;
+                for (first..first + pre) |st| e.vop(X.extend[st] + z);
+                e.set(cm.l_q + 2);
+                // the last step alone per half (xHalf with the steps before done)
+                const last: usize = first + pre;
+                for (0..2) |h| {
+                    e.get(cm.l_q + 2);
+                    e.vop(X.extend[last] + z + @as(u32, @intCast(h)));
+                    e.set(if (h == 0) cm.vloLoc(dst) else cm.vhiLoc(dst));
+                }
+                return;
+            }
+            e.set(cm.l_q + 2);
+        },
+        else => {},
+    }
+    for (0..(if (is_256) @as(usize, 2) else 1)) |h| {
+        xHalf(e, o, k, if (h == 0) cm.vloLoc(s1) else cm.vhiLoc(s1), if (h == 0) b.lo else b.hi, h);
+        e.set(if (h == 0) cm.vloLoc(dst) else cm.vhiLoc(dst));
+    }
+    if (!is_256) storeDst(e, dst, is_vex, false);
+}
+
+// ---- generic calls of vector instructions ---------------------------------
+
+/// What a generic call of SSE/AVX instruction `insn` may touch, for the
+/// instructions that read and write only the vector registers their
+/// encoding names (ModR/M reg and r/m, VEX.vvvv, an is4 register, xmm0
+/// implicitly) and memory: no GPR but the address registers, no flags, no
+/// segment or MXCSR control (the sticky MXCSR flags they set leave the
+/// cached control check valid; jit.mxcsrFast). Null for everything else
+/// (all state): GPR, flag or MXCSR-control writers, gathers, PCMPxSTRx,
+/// VZEROUPPER/VZEROALL, MMX.
+pub fn genericEffects(insn: d.Insn) ?jit.Effects {
+    if (!insn.has_modrm or insn.p_lock) return null;
+    const vex = insn.is_vex;
+    const one = !insn.p_f2 and !insn.p_f3;
+    // Opcodes with an MMX form (pp 0) need VEX or exactly 66 (F3 for
+    // MOVDQU); the others have no MMX form and any mandatory prefix.
+    const no_mmx = vex or (insn.p_66 and one);
+    const sse = vex or insn.p_66 or insn.p_f2 or insn.p_f3;
+    const ok = switch (insn.map) {
+        .of => switch (insn.op) {
+            0x10...0x17, 0x28, 0x29, 0x2b, 0x51...0x5f, 0xc2, 0xc6 => true,
+            0x6f, 0x7f => no_mmx or (insn.p_f3 and !insn.p_f2),
+            0x60...0x6d, 0x71...0x76, 0xd1...0xd5, 0xd8...0xdf, 0xe0...0xe5, 0xe7...0xef, 0xf1...0xf6, 0xf8...0xfe => no_mmx,
+            0x70, 0x7c, 0x7d, 0xd0, 0xe6 => sse,
+            0xd6 => no_mmx,
+            0xf0 => insn.p_f2 or (vex and insn.vex_pp == 3),
+            else => false,
+        },
+        .of38 => switch (insn.op) {
+            0x00...0x0b, 0x1c...0x1e => no_mmx,
+            0x0c, 0x0d, 0x10, 0x13...0x16, 0x18...0x1a, 0x20...0x25, 0x28...0x2f, 0x30...0x41, 0x45...0x47, 0x58...0x5a, 0x78, 0x79, 0x8c, 0x8e, 0x96...0x9f, 0xa6...0xaf, 0xb6...0xbf, 0xdb...0xdf => (vex and insn.vex_pp == 1) or (!vex and insn.p_66 and one),
+            0xc8...0xcd => !vex and !insn.p_66 and one,
+            else => false,
+        },
+        .of3a => switch (insn.op) {
+            0x0f => no_mmx,
+            0x00...0x02, 0x04...0x06, 0x08...0x0e, 0x18, 0x19, 0x1d, 0x21, 0x38, 0x39, 0x40...0x42, 0x44, 0x46, 0x4a...0x4c, 0xdf => (vex and insn.vex_pp == 1) or (!vex and insn.p_66 and one),
+            0xcc => !vex and !insn.p_66 and one,
+            else => false,
+        },
+        else => false,
+    };
+    if (!ok) return null;
+    var vw: u16 = cm.vbit(insn.regField());
+    if (insn.isReg()) vw |= cm.vbit(insn.rmField());
+    if (insn.is_vex) vw |= cm.vbit(insn.vex_vvvv);
+    var vr = vw | cm.vbit(0);
+    if (insn.is_vex and insn.map == .of3a and insn.op >= 0x4a and insn.op <= 0x4c) vr |= cm.vbit(@truncate(insn.imm >> 4));
+    return .{
+        .gr = jit.addressRegs(insn),
+        .gw = 0,
+        .vr = vr,
+        .vw = vw,
+        .fr = false,
+        .fw = false,
+        .other = false,
+    };
+}
+
+// ---- FMA -----------------------------------------------------------------
+
+/// A call to opexec.jitFma with the three registers in memory: the
+/// operands it reads stored, the destination reloaded; it hands back (its
+/// result 1) before any change when an MXCSR exception is unmasked.
+fn emitFma(e: *Emit, o: Op, at: At) void {
+    const vvvv: u8 = @truncate((o.imm >> 32) & 0xf);
+    const is_mem = (o.aux & 0x80) != 0;
+    const rm: u8 = o.e & 0xf;
+    cm.storeV(e, o.d);
+    if (vvvv != o.d) cm.storeV(e, vvvv);
+    if (!is_mem and rm != o.d and rm != vvvv) cm.storeV(e, rm);
+    e.get(jc.l_x);
+    e.get(jc.l_cpu);
+    const meta: u64 = @as(u64, o.d) | (@as(u64, if (is_mem) 0 else rm) << 4) | (@as(u64, vvvv) << 8) | (((o.imm >> 40) & 0xff) << 16) | (((o.imm >> 48) & 3) << 24) | (@as(u64, @intFromBool(is_mem)) << 26);
+    e.k64(meta);
+    if (is_mem) {
+        const address = ops.immediateMemAddress(o, jit.branch.stripKey(at.pc) +% o.len, e.x.is_compat);
+        const off = jit.mem.vecOperand(e, address, at, ops.fmaBytes(o), 0);
+        if (e.mem32) e.op(W.i64_ext_u);
+        if (off != 0) {
+            e.k64(off);
+            e.op(W.i64_add);
+        }
+    } else e.k64(0);
+    e.callTable(@intFromPtr(&opexec.jitFma));
+    e.op(W.i64_eqz);
+    e.op(W.i32_eqz);
+    e.open(W.@"if", W.void_t);
+    e.handBack(at.k, at.pc);
+    e.close();
+    cm.loadV(e, o.d);
+    e.x.vec.mxcsr_cached = false;
 }

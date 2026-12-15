@@ -157,7 +157,7 @@ CPUs.
 For the kernel's x86-64 tasks (kernel.md, x86-64 user ABI) base-test.cpio
 also has kwtest built for x86-64 (`kwtest.c` has x86 variants of its
 arch checks: CPUID and XCR0, x87 and MXCSR, the signal frame's YMM state,
-x86's regsets and core notes) and `guest/src/test/abitest_x64.c`, a
+x86's regsets and core notes, the vDSO's versions and hash tables) and `guest/src/test/abitest_x64.c`, a
 freestanding x86-64 ABI test (stat and epoll_event layouts, uname, auxv
 and the vDSO, arch_prctl and %fs, MAP_32BIT, the vsyscall page, signal
 frames with and without SA_RESTORER, restarts, clone with CLONE_SETTLS,

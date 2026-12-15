@@ -34,6 +34,10 @@ pub const kinds = [_]H{
     .imul_m,
     .mul_m,
     .atomic,
+    .cmov_m,
+    .setcc_m,
+    .mulx_m,
+    .bscan_m,
 };
 
 /// The member's coalesced TLB checks (`planMember`).
@@ -50,6 +54,7 @@ const lt0 = cm.l_mem;
 pub fn supported(o: Op) bool {
     return switch (o.h) {
         .lea_m, .load_u, .load_s, .store_r, .store_i, .push_r, .push_m, .pop_r, .alu_m, .alu_mem, .unary_m, .imul_m, .mul_m => true,
+        .cmov_m, .setcc_m, .mulx_m, .bscan_m => true,
         .load_v, .store_v => true,
         .atomic => true,
         else => false,
@@ -65,6 +70,13 @@ pub fn memAddrUse(o: Op) Use {
         .read = rb,
         .fs_read = (o.aux & ops.mem_fs) != 0,
     };
+}
+
+/// The checks of a vec_m's memory operand `a` (its address resolved:
+/// ops.vecMemAddress) of `size` bytes: leaves the host address on the
+/// stack and returns the offset to add, as `access`.
+pub fn vecOperand(e: *Emit, a: Op, at: At, size: u64, align_mask: u64) u64 {
+    return access(e, a, at, memorySegment(a), size, false, align_mask);
 }
 
 /// Read a scalar operand without changing any architectural register or
@@ -169,9 +181,13 @@ pub fn usage(o: Op) Use {
             .flags_write = true,
         }),
         .unary_m => memAddrUse(o).with(.{ .flags_read = true, .flags_write = true }),
-        .imul_m => memAddrUse(o).with(.{ .read = cm.xbit(o.d), .write = cm.xbit(o.d), .flags_read = true, .flags_write = true }),
+        .imul_m => memAddrUse(o).with(.{ .read = if (o.aux & 0x80 != 0) 0 else cm.xbit(o.d), .write = cm.xbit(o.d), .flags_read = true, .flags_write = true }),
         .mul_m => memAddrUse(o).with(.{ .read = cm.xbit(state.RAX), .write = cm.xbit(state.RAX) | cm.xbit(state.RDX), .flags_read = true, .flags_write = true }),
         .atomic => atomicUse(o),
+        .cmov_m => memAddrUse(o).with(.{ .read = cm.xbit(o.d & 15), .write = cm.xbit(o.d & 15), .flags_read = true }),
+        .setcc_m => memAddrUse(o).with(.{ .flags_read = true }),
+        .bscan_m => memAddrUse(o).with(.{ .read = cm.xbit(o.d & 15), .write = cm.xbit(o.d & 15), .flags_read = true, .flags_write = true }),
+        .mulx_m => memAddrUse(o).with(.{ .read = cm.xbit(state.RDX), .write = cm.xbit(o.d & 15) | cm.xbit(o.d >> 4), .flags_read = true }),
         else => unreachable,
     };
 }
@@ -190,15 +206,19 @@ pub fn sync(e: *Emit) void {
 const memorySegment = ops.memSegment;
 
 // Compatibility mode: DS and SS accesses run only while that segment is flat
-// (base 0, limit 4 GiB, present writable expand-up data). Local l_seg caches
-// the test for the module run: 0 not yet made, else bit 0 set, bit 1 DS flat,
-// bit 2 SS flat. A member tests it at its first access to each (`seg_known`
-// holds what this member has tested), and hands back if the segment is not
-// flat. Only generic ops load segment registers: they clear l_seg. A flat
-// access needs neither the base nor a limit check: an access past 4 GiB
-// straddles a page, which the TLB check hands back.
+// (base 0, limit 4 GiB, present writable expand-up data), and direct branches
+// only while CS's limit is 4 GiB (every 32-bit target is then within it,
+// state.validBranchTarget). Local l_seg caches the tests for the module run:
+// 0 not yet made, else bit 0 set, bit 1 DS flat, bit 2 SS flat, bit 3 CS
+// limit 4 GiB. A member tests it at its first access to each, or first
+// direct branch (`seg_known` holds what this member has tested), and hands
+// back if the segment is not flat. Only generic ops load segment registers
+// (far transfers among them hand back): they clear l_seg. A flat access
+// needs neither the base nor a limit check: an access past 4 GiB straddles
+// a page, which the TLB check hands back.
 const seg_ds: u8 = 2;
 const seg_ss: u8 = 4;
+const seg_cs: u8 = 8;
 
 fn flatTest(e: *Emit, slot: u8) void {
     segmentField(e, "seg_attr", slot);
@@ -216,10 +236,10 @@ fn flatTest(e: *Emit, slot: u8) void {
     e.op(W.i64_ext_u);
 }
 
-fn flatGuard(e: *Emit, at: At, segment: u8) void {
-    const bit: u8 = if (segment == 3) seg_ss else seg_ds;
-    if (e.x.seg_known & bit != 0) return;
-    e.x.seg_known |= bit;
+/// l_seg made for this module run (once per member: seg_known bit 0).
+fn segTests(e: *Emit) void {
+    if (e.x.seg_known & 1 != 0) return;
+    e.x.seg_known |= 1;
     e.get(cm.l_seg);
     e.op(W.i64_eqz);
     e.open(W.@"if", W.void_t);
@@ -230,10 +250,23 @@ fn flatGuard(e: *Emit, at: At, segment: u8) void {
     e.k64(2);
     e.op(W.i64_shl);
     e.op(W.i64_or);
+    segmentField(e, "seg_limit", 1);
+    e.k64(0xffff_ffff);
+    e.op(W.i64_eq);
+    e.op(W.i64_ext_u);
+    e.k64(3);
+    e.op(W.i64_shl);
+    e.op(W.i64_or);
     e.k64(1);
     e.op(W.i64_or);
     e.set(cm.l_seg);
     e.close();
+}
+
+fn segGuard(e: *Emit, at: At, bit: u8) void {
+    if (e.x.seg_known & bit != 0) return;
+    segTests(e);
+    e.x.seg_known |= bit;
     e.get(cm.l_seg);
     e.k64(bit);
     e.op(W.i64_and);
@@ -241,6 +274,16 @@ fn flatGuard(e: *Emit, at: At, segment: u8) void {
     e.open(W.@"if", W.void_t);
     e.handBack(at.k, at.pc);
     e.close();
+}
+
+fn flatGuard(e: *Emit, at: At, segment: u8) void {
+    segGuard(e, at, if (segment == 3) seg_ss else seg_ds);
+}
+
+/// Compatibility mode: a direct branch's target (below 4 GiB) is within
+/// CS's limit. Call on the member's main path, before the branch's arms.
+pub fn csGuard(e: *Emit, at: At) void {
+    if (e.x.is_compat) segGuard(e, at, seg_cs);
 }
 
 /// After a generic op, which may have loaded a segment register.
@@ -447,6 +490,31 @@ pub fn emitVaRaw(e: *Emit, o: Op, dest_local: u32) void {
     e.set(dest_local);
 }
 
+/// INC (kind 0), DEC (1), NOT (2) or NEG (3) of the sz-bit value in local
+/// `value`, in place, with the flags of the register forms (`rhs` scratch).
+pub fn unaryLocal(e: *Emit, kind: u2, sz: u8, value: u32, rhs: u32) void {
+    switch (kind) {
+        0, 1 => {
+            jit.alu.keepCf(e);
+            jit.alu.emitAluValue(e, if (kind == 0) 0 else 5, sz, value, 1, rhs);
+            e.x.alu.cf_kept = true;
+        },
+        2 => {
+            e.get(value);
+            e.k64(if (sz == 64) std.math.maxInt(u64) else (@as(u64, 1) << @intCast(sz)) - 1);
+            e.op(W.i64_xor);
+            e.set(value);
+        },
+        3 => {
+            e.get(value);
+            e.set(rhs);
+            e.k64(0);
+            e.set(value);
+            jit.alu.emitAluValue(e, 5, sz, value, null, rhs);
+        },
+    }
+}
+
 pub fn emit(e: *Emit, o: Op, at: At) void {
     switch (o.h) {
         .lea_m => {
@@ -526,26 +594,7 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
             e.addr();
             e.mem(loadOp(size), 0, off);
             e.set(value);
-            switch (o.d) {
-                0, 1 => {
-                    jit.alu.keepCf(e);
-                    jit.alu.emitAluValue(e, if (o.d == 0) 0 else 5, o.sz, value, 1, rhs);
-                    e.x.alu.cf_kept = true;
-                },
-                2 => {
-                    e.get(value);
-                    e.k64(if (o.sz == 64) std.math.maxInt(u64) else (@as(u64, 1) << @intCast(o.sz)) - 1);
-                    e.op(W.i64_xor);
-                    e.set(value);
-                },
-                else => {
-                    e.get(value);
-                    e.set(rhs);
-                    e.k64(0);
-                    e.set(value);
-                    jit.alu.emitAluValue(e, 5, o.sz, value, null, rhs);
-                },
-            }
+            unaryLocal(e, @truncate(o.d), o.sz, value, rhs);
             e.get(pointer);
             e.addr();
             e.get(value);
@@ -558,11 +607,44 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
             e.set(b);
             jit.alu.emitMulAcc(e, o.d != 0, o.sz, b);
         },
-        .imul_m => {
+        .bscan_m => {
             const b = cm.l_u + 3;
             loadScalar(e, o, at, o.sz >> 3);
             e.set(b);
-            jit.alu.emitImulFrom(e, o.d, o.d, null, b, o.sz);
+            jit.alu.emitBitScan(e, o.d, b, o.sz);
+        },
+        .mulx_m => {
+            const b = cm.l_u + 3;
+            loadScalar(e, o, at, o.sz >> 3);
+            e.set(b);
+            jit.alu.emitMulx(e, o.d & 15, o.d >> 4, b, o.sz);
+        },
+        .cmov_m => {
+            // The load first: it faults whatever the condition.
+            loadScalar(e, o, at, o.sz >> 3);
+            cm.getGprCode(e, o.d & 15);
+            jit.alu.cond(e, @truncate(o.d >> 4));
+            e.op(W.select);
+            cm.setGprSized(e, o.d & 15, o.sz);
+        },
+        .setcc_m => {
+            const off = access(e, o, at, memorySegment(o), 1, true, 0);
+            jit.alu.cond(e, @truncate(o.d));
+            e.op(W.i64_ext_u);
+            e.mem(storeOp(1), 0, off);
+        },
+        .imul_m => {
+            const b = cm.l_u + 3;
+            if (o.aux & 0x80 != 0) {
+                const address = ops.immediateMemAddress(o, jit.branch.stripKey(at.pc) +% o.len, e.x.is_compat);
+                loadScalar(e, address, at, o.sz >> 3);
+                e.set(b);
+                jit.alu.emitImulLocal(e, o.d, b, ops.memoryImmediate(o), b, o.sz);
+            } else {
+                loadScalar(e, o, at, o.sz >> 3);
+                e.set(b);
+                jit.alu.emitImulFrom(e, o.d, o.d, null, b, o.sz);
+            }
         },
         .store_r => {
             const wlog: u2 = @truncate(o.aux >> 6);
@@ -647,15 +729,22 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
                 return;
             }
             const nbytes: u64 = if (is_256) 32 else 16;
+            const atomic16 = v16_atomic and aligned and !is_256;
+            if (atomic16 and !v16_inline) return e.handBack(at.k, at.pc);
             const off = access(e, o, at, memorySegment(o), nbytes, false, if (aligned) nbytes - 1 else 0);
             if (e.mem32) e.op(W.i64_ext_u);
             e.set(lt0);
-            e.get(lt0);
-            e.addr();
-            e.vop(cm.S.v128_load);
-            e.uleb(0);
-            e.uleb(off);
-            e.set(cm.vloLoc(o.d));
+            if (atomic16) {
+                load16Atomic(e, at, off);
+                e.set(cm.vloLoc(o.d));
+            } else {
+                e.get(lt0);
+                e.addr();
+                e.vop(cm.S.v128_load);
+                e.uleb(0);
+                e.uleb(off);
+                e.set(cm.vloLoc(o.d));
+            }
             if (is_256) {
                 e.get(lt0);
                 e.addr();
@@ -686,9 +775,12 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
                 return;
             }
             const nbytes: u64 = if (is_256) 32 else 16;
+            const atomic16 = v16_atomic and aligned and !is_256;
+            if (atomic16 and !v16_inline) return e.handBack(at.k, at.pc);
             const off = access(e, o, at, memorySegment(o), nbytes, true, if (aligned) nbytes - 1 else 0);
             if (e.mem32) e.op(W.i64_ext_u);
             e.set(lt0);
+            if (atomic16) return store16Atomic(e, at, off, o.d);
             e.get(lt0);
             e.addr();
             e.get(cm.vloLoc(o.d));
@@ -708,14 +800,149 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
     }
 }
 
+// ---- 16-byte atomicity (SMP) ------------------------------------------------
+//
+// With -Dkwemu-atomics the aligned 16-byte accesses of MOVAPS, MOVAPD,
+// MOVDQA and their VEX.128 forms (load_v/store_v with the aligned bit, 16
+// bytes) are atomic against each other and CMPXCHG16B, as in the reference
+// executor and the decoded tier (state.zig readMem128Atomic,
+// writeMem128Atomic: one seqlock per stripe of host addresses). A load reads
+// both halves with i64 atomics between two reads of its stripe's sequence;
+// a store takes the stripe with a compare-and-swap, stores both halves and
+// releases it. Where another CPU holds the stripe (or a load saw it move),
+// the op is handed back before it changed anything, and the decoded tier
+// waits for that CPU. One CPU (no atomics) keeps plain v128 accesses.
+// Compiled code needs the stripes' address (`pub` in state.zig); without
+// it these accesses hand back on SMP builds.
+
+const v16_atomic = state.smp;
+pub const v16_inline = !state.smp or @hasDecl(state, "stripes16");
+
+/// Whether op `o` is an aligned 16-byte vector move that takes a stripe.
+pub fn isV16Atomic(o: Op) bool {
+    if (!v16_atomic or (o.h != .load_v and o.h != .store_v)) return false;
+    const nsc: u8 = o.sz & (if (o.h == .load_v) @as(u8, 0x0f) else 0x3f);
+    return (o.aux & 0x80) != 0 and (o.sz & 0x3f) == 16 and nsc != 4 and nsc != 8;
+}
+
+fn stripesAddr() u64 {
+    if (!@hasDecl(state, "stripes16")) unreachable;
+    comptime {
+        std.debug.assert(@typeInfo(@TypeOf(state.stripes16)).array.len == 64);
+        std.debug.assert(@sizeOf(@typeInfo(@TypeOf(state.stripes16)).array.child) == 64);
+        std.debug.assert(@offsetOf(@typeInfo(@TypeOf(state.stripes16)).array.child, "seq") == 0);
+    }
+    return @intFromPtr(&state.stripes16);
+}
+
+/// The address of the stripe sequence of the 16 bytes at host lt0 + off
+/// (state.zig stripe16: (host >> 4) & 63, 64 bytes each) into l_u.
+fn stripeOf(e: *Emit, off: u64) void {
+    e.k64(stripesAddr());
+    e.get(lt0);
+    if (off != 0) {
+        e.k64(off);
+        e.op(W.i64_add);
+    }
+    e.k64(4);
+    e.op(W.i64_shr_u);
+    e.k64(63);
+    e.op(W.i64_and);
+    e.k64(6);
+    e.op(W.i64_shl);
+    e.op(W.i64_add);
+    e.set(cm.l_u);
+}
+
+/// The stripe's sequence (i32.atomic.load), zero-extended.
+fn stripeSeq(e: *Emit) void {
+    e.get(cm.l_u);
+    e.addr();
+    atom(e, 0x10, 2, 0); // i32.atomic.load
+    e.op(W.i64_ext_u);
+}
+
+/// Pushes the v128 at host lt0 + off, read atomically.
+fn load16Atomic(e: *Emit, at: At, off: u64) void {
+    stripeOf(e, off);
+    stripeSeq(e);
+    e.tee(cm.l_u + 1);
+    e.k64(1);
+    e.op(W.i64_and);
+    e.op(W.i32_wrap);
+    e.open(W.@"if", W.void_t);
+    e.handBack(at.k, at.pc);
+    e.close();
+    e.get(lt0);
+    e.addr();
+    atom(e, at_load[3], 3, off);
+    e.vop(cm.S.i64x2_splat);
+    e.get(lt0);
+    e.addr();
+    atom(e, at_load[3], 3, off + 8);
+    e.vlane(cm.S.i64x2_replace_lane, 1);
+    e.set(cm.l_q);
+    stripeSeq(e);
+    e.get(cm.l_u + 1);
+    e.op(W.i64_ne);
+    e.open(W.@"if", W.void_t);
+    e.handBack(at.k, at.pc);
+    e.close();
+    e.get(cm.l_q);
+}
+
+/// Stores vector register n's low 128 bits at host lt0 + off, holding its
+/// stripe.
+fn store16Atomic(e: *Emit, at: At, off: u64, n: u8) void {
+    stripeOf(e, off);
+    stripeSeq(e);
+    e.tee(cm.l_u + 1);
+    e.k64(1);
+    e.op(W.i64_and);
+    e.op(W.i32_wrap);
+    e.open(W.@"if", W.void_t);
+    e.handBack(at.k, at.pc);
+    e.close();
+    // Take it: seq -> seq + 1, unless another CPU came first.
+    e.get(cm.l_u);
+    e.addr();
+    e.get(cm.l_u + 1);
+    e.op(W.i32_wrap);
+    e.get(cm.l_u + 1);
+    e.op(W.i32_wrap);
+    e.k32(1);
+    e.op(W.i32_add);
+    atom(e, 0x48, 2, 0); // i32.atomic.rmw.cmpxchg
+    e.get(cm.l_u + 1);
+    e.op(W.i32_wrap);
+    e.op(W.i32_ne);
+    e.open(W.@"if", W.void_t);
+    e.handBack(at.k, at.pc);
+    e.close();
+    for (0..2) |lane| {
+        e.get(lt0);
+        e.addr();
+        e.get(cm.vloLoc(n));
+        e.vlane(cm.S.i64x2_extract_lane, @intCast(lane));
+        atom(e, 0x18, 3, off + 8 * lane); // i64.atomic.store
+    }
+    e.get(cm.l_u);
+    e.addr();
+    e.get(cm.l_u + 1);
+    e.op(W.i32_wrap);
+    e.k32(2);
+    e.op(W.i32_add);
+    atom(e, 0x17, 2, 0); // i32.atomic.store
+}
+
 // ---- atomic ops (ops.zig atomicOp) ------------------------------------------
 //
 // One write check over the operand first (a write TLB entry implies a
 // readable page, and a page of decoded code misses it): any failure hands
 // the op back before it changes anything, and the reference executor
-// raises what it raises (a CMPXCHG whose compare fails does not write
-// there, and so does not fault on a read-only page). Past the check the
-// op cannot fault.
+// raises what it raises (a write fault, also for a CMPXCHG whose compare
+// fails, which writes the old value back, as on hardware). Past the check
+// the op cannot fault.
 //
 // Atomicity: one CPU needs none (a module never stops inside an op), so
 // the accesses are plain loads and stores, as the reference executor's
@@ -1166,7 +1393,9 @@ fn descOf(o: Op, pc: u64, compat: bool) ?Desc {
         .load_u, .load_s => operandDesc(o, compat, @as(u64, 1) << @as(u2, @truncate(o.aux >> 6)), false),
         .store_r => operandDesc(o, compat, @as(u64, 1) << @as(u2, @truncate(o.aux >> 6)), true),
         .store_i => operandDesc(ops.immediateMemAddress(o, next, compat), compat, o.sz >> 3, true),
-        .alu_m, .imul_m, .mul_m => operandDesc(o, compat, o.sz >> 3, false),
+        .alu_m, .mul_m, .cmov_m, .mulx_m, .bscan_m => operandDesc(o, compat, o.sz >> 3, false),
+        .imul_m => operandDesc(if (o.aux & 0x80 != 0) ops.immediateMemAddress(o, next, compat) else o, compat, o.sz >> 3, false),
+        .setcc_m => operandDesc(o, compat, 1, true),
         .alu_mem => blk: {
             const kind: u3 = @truncate(o.d >> 5);
             const write = o.aux & 0x40 == 0 and kind != 7;
@@ -1178,6 +1407,7 @@ fn descOf(o: Op, pc: u64, compat: bool) ?Desc {
             const n: u64 = if (nsc == 4 or nsc == 8) nsc else if ((o.sz & 0x3f) == 32) 32 else 16;
             break :blk operandDesc(o, compat, n, o.h == .store_v);
         },
+        .vec_m => operandDesc(ops.vecMemAddress(o, next, compat), compat, ops.vecMemBytes(o), false),
         .push_r => .{ .base = state.RSP, .disp = -@as(i64, o.sz >> 3), .size = o.sz >> 3, .write = true },
         .pop_r => .{ .base = state.RSP, .disp = 0, .size = o.sz >> 3, .write = false },
         else => null,
@@ -1273,7 +1503,7 @@ pub fn planMember(e: *Emit, o: []const Op, b: *const kwemu.Block) void {
         defer pc = jit.nextPc(op, pc);
         // Generic calls (also vector ops without host SIMD, jit/emit.zig
         // emitOp) end the epoch and take no plan.
-        if (jit.family(op.h) == .none or (!e.simd and (op.h == .load_v or op.h == .store_v or op.h == .vec_op))) {
+        if (jit.family(op.h) == .none or (!e.simd and (op.h == .load_v or op.h == .store_v or vec.isSimd(op.h))) or (!v16_inline and isV16Atomic(op))) {
             epoch +|= 1;
             for (0..16) |r| fresh(syms, @intCast(r), &next_id);
             continue;
