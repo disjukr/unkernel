@@ -30,8 +30,9 @@ FEATURES = {
     "xsaveopt": ["XSAVEOPT"], "xsavec": ["XSAVEC"], "fsgsbase": ["RDWRFSGS"],
     "ia32": [],
 }
-# CPUID also advertises RDTSCP unconditionally, outside the feature-mask enum.
-FIXED_EXTRA = ["RDTSCP"]
+# CPUID also advertises RDTSCP and RDPID unconditionally, outside the
+# feature-mask enum.
+FIXED_EXTRA = ["RDTSCP", "RDPID"]
 
 
 def digest(path):

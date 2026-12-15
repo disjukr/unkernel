@@ -746,8 +746,10 @@ test "x64 jit: widening multiply feature faults and reference-only encodings" {
             m.regs.gpr[state.RDI] = 0x30000;
         }
         const block = try ms[0].cpu.lookupIn(tier.Blocks, 0x10000 | (@as(u64, @intFromBool(compat)) << 63));
-        // Supported memory forms compile as vec_m (jit/vec.zig).
-        try t.expectEqual(if (tc.event == kw.KW_EV_FAULT) O.H.vec_m else O.H.generic, ms[0].cpu.opArena(O.Op)[ms[0].cpu.opIndex(block.op)].h);
+        // Supported memory forms compile as vec_m (jit/vec.zig), MMX PMULUDQ
+        // as an mmx op in JIT builds (jit/mmx.zig).
+        const want: O.H = if (tc.event == kw.KW_EV_FAULT) .vec_m else if (jc.enabled and tc.code[0] == 0x0f and tc.code[1] == 0xf4) .mmx else .generic;
+        try t.expectEqual(want, ms[0].cpu.opArena(O.Op)[ms[0].cpu.opIndex(block.op)].h);
         const actual = ms[0].run(100);
         try expectEqMachines(&ms[0], &ms[1], actual, ms[1].runRef(100));
         try t.expectEqual(ms[1].cpu.ev.insn, ms[0].cpu.ev.insn);
@@ -4785,7 +4787,7 @@ test "x64 jit audit: x87 memory faults precede new arithmetic exceptions and pre
     };
 }
 
-test "x64 jit audit: overlength encodings raise GP and modern Intel UD0 does not fetch ModR/M" {
+test "x64 jit audit: overlength encodings raise GP and UD0 fetches its ModR/M" {
     for ([_]bool{ false, true }) |compat| for ([_]bool{ false, true }) |reference| {
         var m = try Machine.init(t.allocator, compat);
         defer m.deinit();
@@ -4796,9 +4798,15 @@ test "x64 jit audit: overlength encodings raise GP and modern Intel UD0 does not
         try t.expectEqual(@as(u64, 0), m.cpu.icount);
         m.code(0x10ffe, &.{ 0x0f, 0xff });
         m.regs.rip = 0x10ffe;
-        try t.expectEqual(@as(u32, kw.KW_EV_ILLEGAL), if (reference) m.runRef(1) else m.run(1));
+        // UD0 is 0F FF /r: the ModR/M byte lies in the unmapped next page.
+        try t.expectEqual(@as(u32, kw.KW_EV_FAULT), if (reference) m.runRef(1) else m.run(1));
         try t.expectEqual(@as(u64, 0), m.cpu.icount);
         try t.expectEqual(@as(u64, 0x10ffe), m.regs.rip);
+        m.code(0x10100, &.{ 0x0f, 0xff, 0xc0 });
+        m.regs.rip = 0x10100;
+        try t.expectEqual(@as(u32, kw.KW_EV_ILLEGAL), if (reference) m.runRef(1) else m.run(1));
+        try t.expectEqual(@as(u64, 0), m.cpu.icount);
+        try t.expectEqual(@as(u64, 0x10100), m.regs.rip);
     };
 }
 

@@ -93,7 +93,137 @@ pub const H = enum(u8) {
     vec_x,
     /// VFMADD/VFMSUB/VFNMADD/VFNMSUB/VFMADDSUB/VFMSUBADD (fmaOp).
     fma,
+    /// An MMX instruction (mmxDecode): sz the MmxKind, bit 7 a memory
+    /// operand; d the MMX register of the reg field; e the r/m register
+    /// (an MMX register, or the GPR of MOVD/MOVQ) or, with a memory
+    /// operand, the memory operand as alu_m's (aux, imm); aux the count of
+    /// an immediate shift.
+    mmx,
 };
+
+/// The MMX instructions compiled code runs (jit/mmx.zig); the decoded tier
+/// runs them through the reference executor.
+pub const MmxKind = enum(u7) {
+    /// MOVD mm, r/m32 (0F 6E)
+    movd_in,
+    /// MOVQ mm, r/m64 (REX.W 0F 6E)
+    movq_in,
+    /// MOVD r/m32, mm (0F 7E)
+    movd_out,
+    /// MOVQ r/m64, mm (REX.W 0F 7E)
+    movq_out,
+    /// MOVQ mm, mm/m64 (0F 6F)
+    mov_load,
+    /// MOVQ mm/m64, mm (0F 7F)
+    mov_store,
+    paddq,
+    psubq,
+    pmuludq,
+    pand,
+    pandn,
+    por,
+    pxor,
+    /// shifts of the r/m register by aux (0F 73 /6, /2; 0F 72 /6, /2)
+    psllq_i,
+    psrlq_i,
+    pslld_i,
+    psrld_i,
+    /// shifts by the count in mm/m64 (0F F3, D3)
+    psllq,
+    psrlq,
+    paddd,
+    psubd,
+    paddb,
+    paddw,
+    psubb,
+    psubw,
+    /// shifts of the r/m register by aux (0F 71 /6, /2)
+    psllw_i,
+    psrlw_i,
+    punpckldq,
+    punpckhdq,
+    emms,
+};
+
+pub inline fn mmxKind(o: Op) MmxKind {
+    return @enumFromInt(o.sz & 0x7f);
+}
+
+pub inline fn mmxIsMem(o: Op) bool {
+    return (o.sz & 0x80) != 0;
+}
+
+/// The bytes the memory operand of MMX op `o` accesses.
+pub fn mmxMemBytes(o: Op) u64 {
+    return switch (mmxKind(o)) {
+        .movd_in, .movd_out => 4,
+        else => 8,
+    };
+}
+
+/// Whether MMX op `o`'s memory operand is written (else read).
+pub fn mmxMemWrites(o: Op) bool {
+    return switch (mmxKind(o)) {
+        .movd_out, .movq_out, .mov_store => true,
+        else => false,
+    };
+}
+
+/// Only JIT builds make mmx ops: the decoded tier alone runs a generic op
+/// faster (its decode is packed).
+const mmx_ops = @import("../emu/jitcore.zig").enabled;
+
+fn mmxDecode(insn: d.Insn, next_raw: u64, off: u16) ?Dec {
+    if (!mmx_ops or insn.is_vex or insn.map != .of or insn.p_66 or insn.p_f2 or insn.p_f3 or insn.p_lock) return null;
+    if (insn.op == 0x77) return .{ .op = .{ .h = .mmx, .sz = @intFromEnum(MmxKind.emms), .len = insn.len, .off = off }, .ends = false };
+    if (!insn.has_modrm) return null;
+    const w = insn.rexW();
+    var count: u8 = 0;
+    const kind: MmxKind = switch (insn.op) {
+        0x6e => if (w) .movq_in else .movd_in,
+        0x7e => if (w) .movq_out else .movd_out,
+        0x6f => .mov_load,
+        0x7f => .mov_store,
+        0xd4 => .paddq,
+        0xfb => .psubq,
+        0xf4 => .pmuludq,
+        0xdb => .pand,
+        0xdf => .pandn,
+        0xeb => .por,
+        0xef => .pxor,
+        0xf3 => .psllq,
+        0xd3 => .psrlq,
+        0xfe => .paddd,
+        0xfa => .psubd,
+        0xfc => .paddb,
+        0xfd => .paddw,
+        0xf8 => .psubb,
+        0xf9 => .psubw,
+        0x62 => .punpckldq,
+        0x6a => .punpckhdq,
+        0x71, 0x72, 0x73 => blk: {
+            if (!insn.isReg()) return null;
+            const sub = (insn.modrm >> 3) & 7;
+            count = @truncate(insn.imm);
+            break :blk switch (sub) {
+                2 => if (insn.op == 0x73) MmxKind.psrlq_i else if (insn.op == 0x72) MmxKind.psrld_i else MmxKind.psrlw_i,
+                6 => if (insn.op == 0x73) MmxKind.psllq_i else if (insn.op == 0x72) MmxKind.pslld_i else MmxKind.psllw_i,
+                else => return null,
+            };
+        },
+        else => return null,
+    };
+    const gpr = kind == .movd_in or kind == .movq_in or kind == .movd_out or kind == .movq_out;
+    if (insn.isReg()) return .{
+        .op = .{ .h = .mmx, .d = insn.regField() & 7, .e = if (gpr) insn.rmField() else insn.rmField() & 7, .sz = @intFromEnum(kind), .len = insn.len, .aux = count, .off = off },
+        .ends = false,
+    };
+    const me = encodeMem(insn, next_raw, false) orelse return null;
+    return .{
+        .op = .{ .h = .mmx, .d = insn.regField() & 7, .e = me.e, .sz = @as(u8, @intFromEnum(kind)) | 0x80, .len = insn.len, .aux = me.idx_seg, .off = off, .imm = me.disp },
+        .ends = false,
+    };
+}
 
 pub const BitKind = enum(u8) {
     bswap = 0,
@@ -235,6 +365,16 @@ pub const VecXKind = enum(u8) {
     pextr = 38,
     /// PINSRB/W/D/Q: d = s1 with a lane from GPR s2; imm as pextr's
     pinsr = 39,
+    // Scalar SSE/AVX float (lane 0; d = s1 with lane 0 replaced). imm bit 0:
+    // f64 (sd) instead of f32 (ss).
+    /// SQRTSS/SQRTSD
+    fsqrt = 40,
+    /// MINSS/MINSD, imm bit 1: MAXSS/MAXSD
+    fminmax = 41,
+    /// CVTSI2SS/CVTSI2SD from GPR s2, imm bit 1: a 64-bit source
+    fcvtsi = 42,
+    /// CMPSS/CMPSD, imm bits 4-6: the predicate (0-7 only)
+    fcmp = 43,
 };
 
 pub const Op = extern struct {
@@ -719,6 +859,7 @@ pub fn decode(insn: d.Insn, pc: u64, off: u16, raw_off: u16, isa: u64) Dec {
     };
     const next_raw = if (insn.is_compat) (pc +% insn.len) & 0xffff_ffff else (pc +% insn.len);
     if (atomicOp(insn, next_raw, off)) |dec| return dec;
+    if (mmxDecode(insn, next_raw, off)) |dec| return dec;
 
     if (!insn.is_vex and insn.map == .one) {
         switch (insn.op) {
@@ -1662,6 +1803,7 @@ pub fn decode(insn: d.Insn, pc: u64, off: u16, raw_off: u16, isa: u64) Dec {
     }
 
     if (vecXDecode(insn, isa, off)) |dec| return dec;
+    if (fpXDecode(insn, isa, off)) |dec| return dec;
     if (fmaDecode(insn, pc, isa, off)) |dec| return dec;
     if (vecMemDecode(insn, pc, off, raw_off, isa)) |dec| return dec;
     const ends = isEndingInsn(insn);
@@ -1713,6 +1855,7 @@ pub fn vecMemKind(k: VecKind) bool {
         .pminub, .pmaxub, .pminsb, .pmaxsb, .pminsw, .pmaxsw, .pminud, .pmaxud, .pminsd, .pmaxsd => true,
         .pmulld, .pmul_wide, .unpack, .pshufb, .pshufd, .pshufw, .palignr => true,
         .vpbroadcastb, .vpbroadcastw, .vpbroadcastd, .vpbroadcastq => true,
+        .fp_s => true,
         .aesenc, .aesenclast, .aesdec, .aesdeclast, .aesimc, .sha256rnds2, .sha256msg1, .sha256msg2 => true,
         else => false,
     };
@@ -1787,8 +1930,11 @@ fn vecMemDecode(insn: d.Insn, pc: u64, off: u16, raw_off: u16, isa: u64) ?Dec {
         const xk: VecXKind = @enumFromInt(v.sz & 0x3f);
         if (!vecXMemKind(xk) or (xk == .pblendvb and (v.imm & 0xf) == rm)) return null;
     } else if (!vecMemKind(@enumFromInt(v.sz & 0x3f))) return null;
+    // fp_s: arithmetic only (VMOVSS/VMOVSD with memory are load_v/store_v)
+    if (!is_x and (v.sz & 0x3f) == @intFromEnum(VecKind.fp_s) and (v.aux & 8) != 0) return null;
     const is_vex = (v.sz & 0x80) != 0;
     const bytes: u8 = if (is_x) vecXMemBytes(v) else switch (@as(VecKind, @enumFromInt(v.sz & 0x3f))) {
+        .fp_s => if ((v.aux & 4) != 0) 8 else 4,
         .vpbroadcastb => 1,
         .vpbroadcastw => 2,
         .vpbroadcastd => 4,
@@ -1939,7 +2085,7 @@ fn vecXDecode(insn: d.Insn, isa: u64, off: u16) ?Dec {
 /// vec_x kinds that read their r/m operand only as s2 (vec_m can take them).
 pub fn vecXMemKind(k: VecXKind) bool {
     return switch (k) {
-        .pslldq, .psrldq, .pextr, .pinsr => false,
+        .pslldq, .psrldq, .pextr, .pinsr, .fcvtsi => false,
         else => true,
     };
 }
@@ -1950,6 +2096,7 @@ pub fn vecXMemBytes(o: Op) u8 {
     const wide = (o.sz & 0x40) != 0;
     return switch (k) {
         .psrlw, .psrld, .psrlq, .psraw, .psrad, .psllw, .pslld, .psllq => 16,
+        .fsqrt, .fminmax, .fcvtsi, .fcmp => if ((o.imm & 1) != 0) 8 else 4,
         .pmovx => blk: {
             const from: u8 = switch (o.imm & 7) {
                 0, 3, 5 => 8,
@@ -1959,6 +2106,39 @@ pub fn vecXMemBytes(o: Op) u8 {
             break :blk if (wide) from * 2 else from;
         },
         else => if (wide) 32 else 16,
+    };
+}
+
+// ---- vec_x: scalar SSE/AVX float ------------------------------------------
+//
+// SQRTSS/SD, MINSS/SD, MAXSS/SD, CMPSS/SD (F3/F2 0F 51, 5D, 5F, C2) and
+// CVTSI2SS/SD (F3/F2 0F 2A) with a register r/m, legacy and VEX.L=0 (vvvv
+// supplies the upper lanes). Memory forms of the first four come through
+// vecMemDecode.
+// The decoded tier runs them through the reference executor; compiled code
+// hands back whenever the result or the MXCSR flags could differ from the
+// wasm computation (jit/vec.zig emitFpX).
+
+fn fpXDecode(insn: d.Insn, isa: u64, off: u16) ?Dec {
+    if (!insn.has_modrm or !insn.isReg() or insn.map != .of) return null;
+    const vex = insn.is_vex;
+    if (vex and !hasFeat(isa, .avx)) return null;
+    const pp: u2 = if (vex) insn.vex_pp else if (insn.p_f2) 3 else if (insn.p_f3) 2 else if (insn.p_66) 1 else 0;
+    if (pp < 2) return null;
+    // VEX.L=1 (LIG, never emitted by compilers) is left to the reference
+    if (vex and insn.vex_l == 1) return null;
+    // legacy forms with more than one of 66, F2 and F3 are left to the reference
+    if (!vex and (insn.p_66 or (insn.p_f2 and insn.p_f3))) return null;
+    const dst = insn.regField();
+    const s1: u4 = if (vex) insn.vex_vvvv else dst;
+    const f64b: u64 = @intFromBool(pp == 3);
+    return switch (insn.op) {
+        0x51 => vecXEnc(dst, s1, insn.rmField(), vex, 0, .fsqrt, f64b, insn.len, off),
+        0x5d, 0x5f => vecXEnc(dst, s1, insn.rmField(), vex, 0, .fminmax, f64b | (@as(u64, @intFromBool(insn.op == 0x5f)) << 1), insn.len, off),
+        0x2a => vecXEnc(dst, s1, insn.rmField(), vex, 0, .fcvtsi, f64b | (@as(u64, @intFromBool(insn.rexW())) << 1), insn.len, off),
+        // legacy predicates are imm & 7; VEX's 8-31 are left to the reference
+        0xc2 => if (vex and (insn.imm & 31) >= 8) null else vecXEnc(dst, s1, insn.rmField(), vex, 0, .fcmp, f64b | ((insn.imm & 7) << 4), insn.len, off),
+        else => null,
     };
 }
 

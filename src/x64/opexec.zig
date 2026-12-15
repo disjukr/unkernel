@@ -1458,11 +1458,20 @@ pub fn runOps(
                 }
                 execVecOp(r, o[0]);
             },
-            .vec_x, .fma => if (genericOp(s, o, first_op, raw_base, vpage, cap)) |res| return res,
+            .vec_x, .fma, .mmx => if (genericOp(s, o, first_op, raw_base, vpage, cap)) |res| return res,
             .vec_m => if (ops.vecMemIsX(o[0])) {
                 if (genericOp(s, o, first_op, raw_base, vpage, cap)) |res| return res;
             } else {
                 const op = o[0];
+                // VEX scalar float with memory: as vec_op's fp_s above
+                if ((op.sz & 0x3f) == @intFromEnum(ops.VecKind.fp_s)) {
+                    countFp(cpu, r, @as(u8, @truncate(op.imm >> 36)) & 7);
+                    if ((r.mxcsr & 0x1f80) != 0x1f80) {
+                        if (genericOp(s, o, first_op, raw_base, vpage, cap)) |res| return res;
+                        o += 1;
+                        continue;
+                    }
+                }
                 const next_pc = c.maskVa(r, vpage + op.off + op.len);
                 const va = c.checkAccessVa(s, calcEa(s, ops.vecMemAddress(op, next_pc, is_compat))) catch |err| return accessError(s, err, o, cap);
                 if ((op.aux & 0x80) != 0 and (va & 15) != 0) {

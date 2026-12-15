@@ -6994,7 +6994,7 @@ static void tsc_aux_checks(void)
 	int bad = 0, cpus = 0, has_rdpid;
 	unsigned a7, b7, c7 = 0, d7;
 
-	/* RDPID only where CPUID.7.0:ECX[22] says so (kwemu runs it without). */
+	/* RDPID only where CPUID.7.0:ECX[22] says so. */
 	__asm__ volatile("cpuid" : "=a"(a7), "=b"(b7), "=c"(c7), "=d"(d7) : "a"(7), "c"(0));
 	(void)a7, (void)b7, (void)d7;
 	has_rdpid = !!(c7 & (1u << 22));

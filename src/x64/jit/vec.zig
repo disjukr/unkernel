@@ -19,7 +19,8 @@ const At = jit.At;
 const Cpu = kwemu.Cpu;
 const W = jc.W;
 
-pub const kinds = [_]H{ .vec_op, .vec_m, .vec_x, .fma };
+pub const kinds = [_]H{ .vec_op, .vec_m, .vec_x, .fma, .mmx };
+const mmx = @import("mmx.zig");
 
 pub const Ext = struct {
     mxcsr_cached: bool = false,
@@ -43,10 +44,11 @@ fn rowShift(comptime dir: u32) [16]u8 {
 }
 
 pub fn supported(o: Op) bool {
-    return isSimd(o.h);
+    return isSimd(o.h) or o.h == .mmx;
 }
 
-/// The ops of this family, which need host SIMD (else generic calls).
+/// The ops of this family that need host SIMD (else generic calls; mmx ops
+/// do not).
 pub fn isSimd(h: H) bool {
     return h == .vec_op or h == .vec_m or h == .vec_x or h == .fma;
 }
@@ -63,6 +65,7 @@ fn regSrc(n: u8) Src {
 const mem_src: Src = .{ .lo = cm.l_q + 6, .hi = cm.l_q + 7 };
 
 pub fn usage(o: Op) Use {
+    if (o.h == .mmx) return mmx.usage(o);
     if (o.h == .vec_m) {
         const x = ops.vecMemScratch(o);
         const u = usage(ops.vecMemOp(o, x));
@@ -457,7 +460,7 @@ const op_i64_eqz: u8 = 0x50;
 /// is the x86 result with default MXCSR controls, no denormal input (DE),
 /// and a safe normal result or exact zero. When PE is clear we also prove
 /// exactness before committing; otherwise the interpreter supplies flags.
-fn emitFpScalar(e: *Emit, o: Op, at: At, dst: u8, s1: u8, s2: u8, is_vex: bool) void {
+fn emitFpScalar(e: *Emit, o: Op, at: At, dst: u8, s1: u8, s2: u8, b: Src, is_vex: bool) void {
     const is_f64 = (o.aux & 4) != 0;
     if ((o.aux & 8) != 0) {
         // movss / movsd between registers: lane 0 of s2 into s1
@@ -475,7 +478,8 @@ fn emitFpScalar(e: *Emit, o: Op, at: At, dst: u8, s1: u8, s2: u8, is_vex: bool) 
         return;
     }
     const k: u2 = @truncate(o.aux & 3);
-    e.get(cm.vloLoc(s2));
+    // s2's register, or a vec_m's loaded operand (VEX forms with memory)
+    e.get(b.lo);
     if (is_f64) {
         e.vlane(cm.S.i64x2_extract_lane, 0);
         e.set(fp_lb64);
@@ -612,7 +616,7 @@ pub fn fpArith(e: *Emit, at: At, k: u2, is_f64: bool, dst: u8, s1: u8, is_vex: b
 
 const fp_mxcsr = cm.l_mxcsr;
 
-/// Default rounding, masks and denormal controls; sticky flags are retained.
+/// Default rounding and masks (any FTZ/DAZ); sticky flags are retained.
 fn mxcsrFast(e: *Emit) void {
     // Compiled arithmetic either leaves MXCSR unchanged or hands back.
     // A successful guard therefore dominates later operations in this
@@ -625,7 +629,10 @@ fn mxcsrFast(e: *Emit) void {
     e.addr();
     e.mem(W.i32_load, 2, mxcsr_off);
     e.tee(fp_mxcsr);
-    e.k32(0xffc0);
+    // FTZ (bit 15) and DAZ (bit 6) are ignored: every compiled FP path
+    // hands back on a denormal input and on any nonzero result outside the
+    // normal range (or produces neither), the only cases they change.
+    e.k32(0x7f80);
     e.op(W.i32_and);
     e.k32(0x1f80);
     e.op(W.i32_eq);
@@ -767,8 +774,9 @@ fn zeroInput64(e: *Emit, l: u32) void {
 }
 
 pub fn emit(e: *Emit, o: Op, at: At) void {
+    if (o.h == .mmx) return mmx.emit(e, o, at);
     if (o.h == .vec_m) return emitMem(e, o, at);
-    if (o.h == .vec_x) return emitX(e, o, regSrc(o.e & 0xf));
+    if (o.h == .vec_x) return emitX(e, o, at, regSrc(o.e & 0xf));
     if (o.h == .fma) return emitFma(e, o, at);
     emitKind(e, o, at, regSrc(o.e & 0xf));
 }
@@ -817,7 +825,7 @@ fn emitMem(e: *Emit, o: Op, at: At) void {
         },
     }
     const inner = ops.vecMemOp(o, 0);
-    if (inner.h == .vec_x) emitX(e, inner, mem_src) else emitKind(e, inner, at, mem_src);
+    if (inner.h == .vec_x) emitX(e, inner, at, mem_src) else emitKind(e, inner, at, mem_src);
 }
 
 fn emitKind(e: *Emit, o: Op, at: At, b: Src) void {
@@ -829,7 +837,7 @@ fn emitKind(e: *Emit, o: Op, at: At, b: Src) void {
     const s2: u8 = o.e & 0xf;
 
     switch (vk) {
-        .fp_s => emitFpScalar(e, o, at, dst, s1, s2, is_vex),
+        .fp_s => emitFpScalar(e, o, at, dst, s1, s2, b, is_vex),
         .vmov => {
             e.get(b.lo);
             e.set(cm.vloLoc(dst));
@@ -1195,7 +1203,7 @@ fn xUsage(o: Op) Use {
     return switch (k) {
         .pabsb, .pabsw, .pabsd, .pmovx, .pslldq, .psrldq => .{ .vread = cm.vbit(s2), .vwrite = cm.vbit(o.d) },
         .pextr => .{ .write = cm.xbit(o.d), .vread = cm.vbit(s2) },
-        .pinsr => .{ .read = cm.xbit(s2), .vread = cm.vbit(s1), .vwrite = cm.vbit(o.d) },
+        .pinsr, .fcvtsi => .{ .read = cm.xbit(s2), .vread = cm.vbit(s1), .vwrite = cm.vbit(o.d) },
         .pblendvb => .{
             .vread = cm.vbit(s1) | cm.vbit(s2) | cm.vbit(if ((o.sz & 0x80) != 0) @truncate(o.imm & 0xf) else 0),
             .vwrite = cm.vbit(o.d),
@@ -1357,6 +1365,7 @@ fn xHalf(e: *Emit, o: Op, k: ops.VecXKind, a: u32, b: u32, h: usize) void {
             e.ops(&perm);
         },
         .pextr, .pinsr => unreachable,
+        .fsqrt, .fminmax, .fcvtsi, .fcmp => unreachable,
         .pblendvb => {
             const m: u8 = if ((o.sz & 0x80) != 0) @truncate(o.imm & 0xf) else 0;
             e.get(b);
@@ -1467,13 +1476,14 @@ fn xHalf(e: *Emit, o: Op, k: ops.VecXKind, a: u32, b: u32, h: usize) void {
     }
 }
 
-fn emitX(e: *Emit, o: Op, b: Src) void {
+fn emitX(e: *Emit, o: Op, at: At, b: Src) void {
     const is_vex = (o.sz & 0x80) != 0;
     const is_256 = (o.sz & 0x40) != 0;
     const k: ops.VecXKind = @enumFromInt(o.sz & 0x3f);
     const dst: u8 = o.d;
     const s1: u8 = o.e >> 4;
     switch (k) {
+        .fsqrt, .fminmax, .fcvtsi, .fcmp => return emitFpX(e, o, at, k, b),
         .pextr, .pinsr => {
             const lane: u8 = @truncate(o.imm & 0xf);
             const lg: u2 = @truncate(o.imm >> 4);
@@ -1530,6 +1540,212 @@ fn emitX(e: *Emit, o: Op, b: Src) void {
         e.set(if (h == 0) cm.vloLoc(dst) else cm.vhiLoc(dst));
     }
     if (!is_256) storeDst(e, dst, is_vex, false);
+}
+
+// ---- vec_x scalar float -------------------------------------------------------
+
+const op_i32_le_u: u8 = 0x4d;
+const op_i64_le_u: u8 = 0x58;
+const op_f32_lt: u8 = 0x5d;
+const op_f32_gt: u8 = 0x5e;
+
+/// PE (MXCSR bit 5) of the cached MXCSR as 0 or 1. A generic call since
+/// the load may have set it; the stale clear bit only costs a hand-back.
+fn peSet(e: *Emit) void {
+    e.get(fp_mxcsr);
+    e.k32(5);
+    e.op(W.i32_shr_u);
+    e.k32(1);
+    e.op(W.i32_and);
+}
+
+/// Lane 0 (f64 or f32 bits) of v128 local `v` into `l`.
+fn lane0(e: *Emit, v: u32, l: u32, wide: bool) void {
+    e.get(v);
+    e.vlane(if (wide) cm.S.i64x2_extract_lane else cm.S.i32x4_extract_lane, 0);
+    e.set(l);
+}
+
+/// fsqrt, fminmax and fcvtsi: d = s1 with lane 0 the result. The wasm
+/// result is the x86 one when MXCSR has default masks and rounding
+/// (mxcsrFast) and the guard of each kind holds; otherwise the op hands
+/// back before any register changes, and the reference executor sets the
+/// flags. On the fast path no MXCSR flag changes:
+/// - SQRT: the input is +0, -0 or a positive normal (no IE, DE; the result
+///   is normal), and PE is already set or the root is exact.
+/// - MIN/MAX: neither input is a NaN (IE, and the second operand returned)
+///   or a denormal (DE, DAZ); x86 returns the second operand unless the
+///   first is strictly less (greater), which also covers signed zeros.
+/// - CVTSI2SS/SD: PE is already set or the integer converts exactly.
+/// - CMPSS/SD (predicates 0-7): neither input is a NaN or a denormal, so
+///   no flag is raised and the predicate is an ordered comparison.
+fn emitFpX(e: *Emit, o: Op, at: At, k: ops.VecXKind, b: Src) void {
+    const wide = (o.imm & 1) != 0;
+    const is_vex = (o.sz & 0x80) != 0;
+    const dst: u8 = o.d;
+    const s1: u8 = o.e >> 4;
+    const la: u32 = if (wide) cm.l_t else cm.l_w;
+    const lb = la + 1;
+    const lr = la + 2;
+    const reinterpret_f: u8 = if (wide) W.f64_reinterpret else W.f32_reinterpret;
+    const reinterpret_i: u8 = if (wide) W.i64_reinterpret else W.i32_reinterpret;
+    switch (k) {
+        .fcvtsi => {
+            const src = cm.l_t + 3;
+            const mag = cm.l_t + 4;
+            e.get(cm.localGpr(o.e & 0xf));
+            if ((o.imm & 2) == 0) {
+                e.op(W.i32_wrap);
+                e.op(W.i64_ext_s);
+            }
+            e.tee(src);
+            e.op(if (wide) W.f64_convert_i64_s else W.f32_convert_i64_s);
+            e.op(reinterpret_i);
+            e.set(lr);
+            mxcsrFast(e);
+            peSet(e);
+            // exact: the magnitude's odd part fits the significand
+            e.k64(0);
+            e.get(src);
+            e.op(W.i64_sub);
+            e.get(src);
+            e.get(src);
+            e.k64(0);
+            e.op(W.i64_lt_s);
+            e.op(W.select);
+            e.tee(mag);
+            e.get(mag);
+            e.op(W.i64_ctz);
+            e.op(W.i64_shr_u);
+            e.k64(if (wide) @as(u64, 1) << 53 else @as(u64, 1) << 24);
+            e.op(W.i64_lt_u);
+            e.op(W.i32_or);
+            e.op(W.i32_and);
+        },
+        .fsqrt => {
+            lane0(e, b.lo, lb, wide);
+            e.get(lb);
+            e.op(reinterpret_f);
+            e.op(if (wide) W.f64_sqrt else W.f32_sqrt);
+            e.op(reinterpret_i);
+            e.set(lr);
+            mxcsrFast(e);
+            if (wide) {
+                // a positive normal or a zero
+                e.get(lb);
+                e.k64(@as(u64, 1) << 52);
+                e.op(W.i64_sub);
+                e.k64(@as(u64, 0x7fe) << 52);
+                e.op(W.i64_lt_u);
+                zeroInput64(e, lb);
+                e.op(W.i32_or);
+                e.op(W.i32_and);
+                peSet(e);
+                // exact: r*r is representable (odd part of r's significand
+                // at most floor(sqrt(2^53 - 1))) and equals the input
+                e.get(lr);
+                e.k64(0x000f_ffff_ffff_ffff);
+                e.op(W.i64_and);
+                e.k64(@as(u64, 1) << 52);
+                e.op(W.i64_or);
+                e.tee(cm.l_t + 3);
+                e.get(cm.l_t + 3);
+                e.op(W.i64_ctz);
+                e.op(W.i64_shr_u);
+                e.k64(94906266);
+                e.op(W.i64_lt_u);
+                getFloat(e, lr, true, false);
+                getFloat(e, lr, true, false);
+                e.op(W.f64_mul);
+                getFloat(e, lb, true, false);
+                e.op(W.f64_eq);
+                e.op(W.i32_and);
+            } else {
+                e.get(lb);
+                e.k32(1 << 23);
+                e.op(W.i32_sub);
+                e.k32(0xfe << 23);
+                e.op(op_i32_lt_u);
+                zeroInput32(e, lb);
+                e.op(W.i32_or);
+                e.op(W.i32_and);
+                peSet(e);
+                // exact: r*r (exact in binary64) equals the input
+                getFloat(e, lr, false, false);
+                e.op(W.f64_promote);
+                getFloat(e, lr, false, false);
+                e.op(W.f64_promote);
+                e.op(W.f64_mul);
+                getFloat(e, lb, false, false);
+                e.op(W.f64_promote);
+                e.op(W.f64_eq);
+            }
+            e.op(W.i32_or);
+            e.op(W.i32_and);
+        },
+        .fminmax, .fcmp => {
+            lane0(e, cm.vloLoc(s1), la, wide);
+            lane0(e, b.lo, lb, wide);
+            if (k == .fminmax) {
+                const is_max = (o.imm & 2) != 0;
+                e.get(la);
+                e.get(lb);
+                getFloat(e, la, wide, false);
+                getFloat(e, lb, wide, false);
+                e.op(if (wide)
+                    (if (is_max) W.f64_gt else W.f64_lt)
+                else
+                    (if (is_max) op_f32_gt else op_f32_lt));
+            } else {
+                // no NaN on this path: EQ LT LE UNORD NEQ NLT NLE ORD
+                const pred: u8 = @truncate((o.imm >> 4) & 7);
+                if (wide) e.k64(std.math.maxInt(u64)) else e.k32(-1);
+                if (wide) e.k64(0) else e.k32(0);
+                switch (pred) {
+                    3 => e.k32(0),
+                    7 => e.k32(1),
+                    else => {
+                        getFloat(e, la, wide, false);
+                        getFloat(e, lb, wide, false);
+                        const cmp: [3]u8 = if (wide) .{ W.f64_eq, W.f64_lt, W.f64_le } else .{ W.f32_eq, op_f32_lt, W.f32_le };
+                        e.op(cmp[pred & 3]);
+                        if (pred >= 4) e.op(W.i32_eqz);
+                    },
+                }
+            }
+            e.op(W.select);
+            e.set(lr);
+            mxcsrFast(e);
+            for ([_]u32{ la, lb }) |l| {
+                // not denormal: (x << 1) - 1 >= 2^53 - 1 (2^24 - 1)
+                e.get(l);
+                if (wide) e.k64(1) else e.k32(1);
+                e.op(if (wide) W.i64_shl else W.i32_shl);
+                if (wide) e.k64(1) else e.k32(1);
+                e.op(if (wide) W.i64_sub else op_i32_sub);
+                if (wide) e.k64((@as(u64, 1) << 53) - 1) else e.k32((1 << 24) - 1);
+                e.op(if (wide) op_i64_ge_u else op_i32_ge_u);
+                e.op(W.i32_and);
+                // not a NaN: (x << 1) <= infinity << 1
+                e.get(l);
+                if (wide) e.k64(1) else e.k32(1);
+                e.op(if (wide) W.i64_shl else W.i32_shl);
+                if (wide) e.k64(@as(u64, 0x7ff) << 53) else e.k32(@bitCast(@as(u32, 0xff) << 24));
+                e.op(if (wide) op_i64_le_u else op_i32_le_u);
+                e.op(W.i32_and);
+            }
+        },
+        else => unreachable,
+    }
+    e.op(W.i32_eqz);
+    e.open(W.@"if", W.void_t);
+    e.handBack(at.k, at.pc);
+    e.close();
+    e.get(cm.vloLoc(s1));
+    e.get(lr);
+    e.vlane(if (wide) cm.S.i64x2_replace_lane else cm.S.i32x4_replace_lane, 0);
+    e.set(cm.vloLoc(dst));
+    storeDst(e, dst, is_vex, false);
 }
 
 // ---- generic calls of vector instructions ---------------------------------

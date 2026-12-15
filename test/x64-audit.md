@@ -55,8 +55,7 @@ Two encoding inventories (test/x64-tools/README.md):
 - `x64-isa-inventory.py` probes 62,914,560 patterns with feature-controlled
   XED decoding and keeps 194,147 representatives; of 3,308 target decoder
   templates 3,222 have one, and the 86 others are listed in its summary.
-  Alternate UD0 long templates are not probed (modern Intel's short form is
-  tested apart). It requires no decoder error, length mismatch or
+  UD0 templates are not probed (its `0F FF /r` form is tested apart). It requires no decoder error, length mismatch or
   unclassified illegal candidate; it is not an ISA completeness percentage.
 - `x64-vex-encoding-audit.py` runs 99 VEX forms with every vvvv, both L, W
   and B values, register and memory operands, in both modes, on the CPU:
@@ -73,7 +72,7 @@ fault and RNG audits' output with the CPU's. `test/x64-stack-audit.py`
 lowers `vmlinux` without `-O2` (which inlines the stack-switch entry
 points) and instruments it so that every ordinary
 `__stack_pointer` assignment is checked against the live task's 16 KiB
-stack, or inside `kw_x64_run_on()` against its CPU's 32 KiB x86 executor
+stack, or inside `kw_x64_run_on()` against its CPU's 64 KiB x86 executor
 stack (stack-switch entry points excepted): a test guard, beside the
 executor stack's own guard area, not a production one.
 `test/x86-userland-root.py` and `test/x86-userland.mjs` boot an amd64 Alpine
@@ -113,6 +112,11 @@ the expected output.
   non-default descriptor configurations are covered less. One physical
   Intel CPU does not establish identical approximations or undocumented
   behaviour on every Intel or AMD CPU.
+- RCPPS, RCPSS, RSQRTPS and RSQRTSS (and their VEX forms) return 1/x and
+  1/sqrt(x) computed with IEEE single-precision division and square root,
+  not the 12-bit table approximation of Intel or AMD CPUs: within the
+  SDM's bound, but a program that hashes their bits (a `-ffast-math`
+  checksum) differs from the physical CPU's.
 - Kernel runs have shown intermittent SMP wakeup-placement and
   migration-sampling failures whose cause is unresolved (no register, FP,
   TLS, atomic or coherence corruption was seen with them); passing runs do

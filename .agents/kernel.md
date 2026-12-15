@@ -214,7 +214,7 @@ a patch re-export.
   `percpu-km`. Every task has a 16 KiB shadow stack. kwemu's x86 front
   end, whose frames go deeper, runs on a stack of its CPU instead
   (`kw_x64_run_on()` in entry.S switches `__stack_pointer`; x86_cpu.c):
-  32 KiB above an 8 KiB guard whose top word is checked after every
+  64 KiB above an 8 KiB guard whose top word is checked after every
   `kw_x64_run()` and all of it at every slice end (a run that reached the
   guard kills its task, one past it panics). One stack per CPU is enough
   because nothing else runs on the CPU inside `kw_x64_run()`: kwemu calls

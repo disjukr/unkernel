@@ -167,6 +167,8 @@ test "x64 cpuid single source of truth vs kw_set_isa" {
     regs.gpr[c.RCX] = 0;
     _ = ctrl.execCpuid(st);
     try std.testing.expect((regs.gpr[c.RBX] & (1 << 5)) == 0);
+    // RDPID runs whatever the mask, and CPUID says so.
+    try std.testing.expect((regs.gpr[c.RCX] & (1 << 22)) != 0);
 }
 
 test {
@@ -174,4 +176,6 @@ test {
     _ = @import("x64/jit/emit.zig");
     _ = @import("x64/jit/tests.zig");
     _ = @import("x64/jit/tests_vec.zig");
+    _ = @import("x64/jit/tests_mmx.zig");
+    _ = @import("x64/jit/tests_fp.zig");
 }

@@ -91,6 +91,12 @@ pub fn loadScalar(e: *Emit, o: Op, at: At, size: u64) void {
     }, 0, off);
 }
 
+/// The checks of a write of `size` bytes at memory operand `o`: leaves the
+/// host address on the stack and returns the offset to add, as `access`.
+pub fn storeOperand(e: *Emit, o: Op, at: At, size: u64) u64 {
+    return access(e, o, at, memorySegment(o), size, true, 0);
+}
+
 /// The checks of an access of `size` bytes at memory operand `a` (segment
 /// `segment`, a write if `writing`): leaves the host address on the stack
 /// and returns the offset the access adds to it. Op k's plan may take the
@@ -1408,6 +1414,7 @@ fn descOf(o: Op, pc: u64, compat: bool) ?Desc {
             break :blk operandDesc(o, compat, n, o.h == .store_v);
         },
         .vec_m => operandDesc(ops.vecMemAddress(o, next, compat), compat, ops.vecMemBytes(o), false),
+        .mmx => if (ops.mmxIsMem(o)) operandDesc(o, compat, ops.mmxMemBytes(o), ops.mmxMemWrites(o)) else null,
         .push_r => .{ .base = state.RSP, .disp = -@as(i64, o.sz >> 3), .size = o.sz >> 3, .write = true },
         .pop_r => .{ .base = state.RSP, .disp = 0, .size = o.sz >> 3, .write = false },
         else => null,

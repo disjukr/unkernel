@@ -20,7 +20,7 @@ import subprocess
 
 
 # KW_X64_STACK_SIZE in arch/wasm/kernel/x86_cpu.c: the x86 executor stack.
-X86_STACK_SIZE = 32768
+X86_STACK_SIZE = 65536
 
 
 def instrument(source, stack_offset):

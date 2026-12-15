@@ -3801,7 +3801,7 @@ new file mode 100644
 + * (the stack in use) panics, and so does a task switch (__switch_to(),
 + * process.c) while it is set.
 + */
-+#define KW_X64_STACK_SIZE	SZ_32K
++#define KW_X64_STACK_SIZE	SZ_64K
 +#define KW_X64_STACK_GUARD	SZ_8K
 +#define KW_X64_STACK_FILL	0x5a
 +
@@ -4009,7 +4009,7 @@ new file mode 100644
 +	p += scnprintf(p, end - p,
 +		       "fpu vme de pse tsc msr pae mce cx8 apic sep mtrr pge mca "
 +		       "cmov pat pse36 clflush mmx fxsr sse sse2 ht syscall nx "
-+		       "rdtscp lm constant_tsc rep_good nopl cpuid tsc_known_freq erms");
++		       "rdtscp lm constant_tsc rep_good nopl cpuid tsc_known_freq erms rdpid");
 +	for (i = 0; i < ARRAY_SIZE(kw_x86_exts); i++) {
 +		if ((kw_x86_exts[i].kw & got) != kw_x86_exts[i].kw)
 +			continue;

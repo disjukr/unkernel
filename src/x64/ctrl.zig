@@ -959,7 +959,7 @@ pub fn execGrp9(s: c.St, insn: d.Insn, next_rip: u64) c.Error!c.Exit {
             if (!c.has(s, .rdrand)) return c.ill(s, insn.rawWord());
             return c.entropy(s, next_rip, insn.rmField(), size);
         } else if (sub == 7) {
-            // F3: RDPID, the TSC_AUX that RDTSCP reports (not in CPUID).
+            // F3: RDPID, the TSC_AUX that RDTSCP reports.
             if (insn.p_f3) {
                 s.r.gpr[insn.rmField()] = s.m.x64TscAux();
                 return .next;
@@ -1257,6 +1257,7 @@ pub fn execCpuid(s: c.St) c.Exit {
             if (sub == 0) {
                 ebx = bit(isa, .fsgsbase, 0) | bit(isa, .bmi1, 3) | bit(isa, .avx2, 5) |
                     bit(isa, .bmi2, 8) | (1 << 9) | bit(isa, .rdseed, 18) | bit(isa, .sha, 29);
+                ecx = 1 << 22; // RDPID
             }
         },
         0x0b => {
