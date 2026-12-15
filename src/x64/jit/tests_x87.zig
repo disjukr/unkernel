@@ -49,7 +49,7 @@ const forms = blk: {
         }
     }
     // register forms: every valid one, those naming st(i) with st(0),
-    // st(1) and st(5); not FNINIT, FENI, FDISI, FSETPM (generic) nor the
+    // st(1) and st(5); not FENI, FDISI, FSETPM (generic) nor the
     // transcendentals (slow; the guests cover them)
     @setEvalBranchQuota(100_000);
     for ([_]u8{ 0xd8, 0xd9, 0xda, 0xdb, 0xdc, 0xdd, 0xde, 0xdf }) |op| {
@@ -59,7 +59,7 @@ const forms = blk: {
             const fixed = (op == 0xd9 and mr >= 0xd0 and !(mr >= 0xd8 and mr <= 0xdf)) or (op == 0xdb and mr >= 0xe0 and mr <= 0xe4) or (op == 0xdf and mr == 0xe0) or (op == 0xde and mr == 0xd9) or (op == 0xda and mr == 0xe9);
             const i = mr & 7;
             if (!fixed and i != 0 and i != 1 and i != 5) continue;
-            if (op == 0xdb and mr >= 0xe0 and mr <= 0xe4 and mr != 0xe2) continue;
+            if (op == 0xdb and mr >= 0xe0 and mr <= 0xe4 and mr != 0xe2 and mr != 0xe3) continue;
             if (op == 0xd9 and mr >= 0xf0 and mr != 0xfa and mr != 0xfc and mr != 0xf4 and mr != 0xf6 and mr != 0xf7) continue;
             f = f ++ &[_]Form{r(op, mr)};
         }
@@ -220,9 +220,17 @@ fn freePool() void {
     }
 }
 
+/// With an FS or GS prefix: both bases, which the operand's RBX leaves out.
+var seg_base: u64 = 0;
+
 fn compare(code: []const u8, compat: bool, writable: bool, seed: u64) !void {
     const ms = try pair(compat, writable);
-    for (ms) |*mc| setup(mc, code, seed, writable);
+    for (ms) |*mc| {
+        setup(mc, code, seed, writable);
+        mc.regs.fs_base = seg_base;
+        mc.regs.gs_base = seg_base;
+        mc.regs.gpr[state.RBX] -%= seg_base;
+    }
     ms[0].cpu.budget = 100_000;
     const a = xrun.run(ms[0].cpu, &ms[0].regs);
     ms[1].cpu.budget = 100_000;
@@ -281,8 +289,8 @@ test "x64 jit x87: the compiled forms are recognised from the generic op's packi
             return error.TestUnexpectedResult;
         }
     };
-    // FS/GS overrides and 16-bit addressing stay generic
-    try t.expect(x87j.form(decodeOp(&.{ 0x64, 0xdd, 0x43, 0x08 }, false).?) == null);
+    // FS/GS overrides compile, 16-bit addressing stays generic
+    try t.expect(x87j.form(decodeOp(&.{ 0x64, 0xdd, 0x43, 0x08 }, false).?) != null);
     try t.expect(x87j.form(decodeOp(&.{ 0x67, 0xdd, 0x47, 0x08 }, true).?) == null);
     try t.expect(x87j.form(decodeOp(&.{ 0xdd, 0x43, 0x08 }, false).?) != null);
 }
@@ -293,7 +301,19 @@ test "x64 jit x87: every form matches the reference over edge states" {
     const rounds: usize = if (jc.enabled) 24 else 6;
     for ([_]bool{ false, true }) |compat| for (forms, 0..) |f, fi| for (0..rounds) |round| {
         var code: [16]u8 = undefined;
-        const n = twice(&code, f);
+        // FS (64-bit mode) or GS overrides in some rounds
+        const pre: ?u8 = if (!f.mem or round % 4 != 1) null else if (compat or round % 8 == 1) 0x65 else 0x64;
+        var n: usize = 0;
+        if (pre) |p| {
+            code[0] = p;
+            n = 1 + encode(code[1..], f);
+            code[n] = p;
+            n += 1 + encode(code[n + 1 ..], f);
+            code[n] = 0xcc;
+            n += 1;
+        } else n = twice(&code, f);
+        seg_base = if (pre != null) 0x1_0000 + (round % 3) * 0x7fff_0000 else 0;
+        defer seg_base = 0;
         seed +%= 0x9e37_79b9;
         compare(code[0..n], compat, round % 7 != 6, seed) catch |err| {
             std.debug.print("form {} ({x}) compat={} round={}\n", .{ fi, code[0..n], compat, round });

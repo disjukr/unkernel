@@ -26,8 +26,9 @@
 //   FPREM, FRNDINT, FSCALE, FXAM and the transcendentals always call.
 // - Then FIP, FOP and FDP are written as the reference writes them.
 //
-// The control forms FNSTSW, FNSTCW, FLDCW and FNCLEX are inline in full. The
-// environment, save, BCD and FNINIT forms stay generic.
+// The control forms FNSTSW, FNSTCW, FLDCW, FNCLEX and FNINIT are inline in
+// full. The environment, save and BCD forms and 16-bit addressing stay
+// generic.
 const std = @import("std");
 const ops = @import("../ops.zig");
 const state = @import("../state.zig");
@@ -75,6 +76,7 @@ pub const Kind = enum {
     fnstcw_m,
     fldcw_m,
     fnclex,
+    fninit,
 };
 
 pub const Form = struct {
@@ -130,6 +132,7 @@ pub fn form(o: Op) ?Form {
         if (!x87.validRegister(op, modrm)) return null;
         if (op == 0xdf and modrm == 0xe0) return .{ .kind = .fnstsw_ax, .op = op, .modrm = modrm };
         if (op == 0xdb and modrm == 0xe2) return .{ .kind = .fnclex, .op = op, .modrm = modrm };
+        if (op == 0xdb and modrm == 0xe3) return .{ .kind = .fninit, .op = op, .modrm = modrm };
         if (x87.controlRegister(op, modrm)) return null;
         return .{
             .kind = .reg,
@@ -139,8 +142,8 @@ pub fn form(o: Op) ?Form {
             .flags_read = (op == 0xda or op == 0xdb) and reg <= 3,
         };
     }
-    // (FS and GS: FDP is not the operand's linear address)
-    if (insn.addr_size == 16 or insn.seg == 5 or insn.seg == 6) return null;
+    // (16-bit addressing: no memory op encodes it)
+    if (insn.addr_size == 16) return null;
     _ = ops.memOperand(insn, 0) orelse return null;
     if (x87.isMemoryData(op, reg)) return .{ .kind = .mem, .op = op, .modrm = modrm, .size = memSize(op, reg), .write = memWrites(op, reg) };
     if (op == 0xd9 and reg == 5) return .{ .kind = .fldcw_m, .op = op, .modrm = modrm, .size = 2 };
@@ -238,7 +241,7 @@ fn operand(e: *Emit, mo: Op, at: At, f: Form) void {
 }
 
 /// FIP, FOP and FDP, as `exec` writes them after a non-control form.
-fn pointers(e: *Emit, at: At, f: Form) void {
+fn pointers(e: *Emit, at: At, f: Form, mo: Op) void {
     var fip = jit.branch.stripKey(at.pc);
     if (e.x.is_compat) fip &= 0xffff_ffff;
     base(e);
@@ -248,8 +251,20 @@ fn pointers(e: *Emit, at: At, f: Form) void {
     e.k64((@as(u64, f.op & 7) << 8) | f.modrm);
     e.mem(W.i64_store16, 1, fop_off);
     if (f.size != 0) {
-        base(e);
-        e.get(cm.l_va);
+        const seg = ops.memSegment(mo);
+        if (seg == 5 or seg == 6) {
+            // The offset plus the FS or GS base, not wrapped to 32 bits in
+            // compatibility mode (d.effectiveAddressRaw); l_va is wrapped.
+            const compat = e.x.is_compat;
+            e.x.is_compat = false;
+            jit.mem.emitVaRaw(e, mo, cm.l_t);
+            e.x.is_compat = compat;
+            base(e);
+            e.get(cm.l_t);
+        } else {
+            base(e);
+            e.get(cm.l_va);
+        }
         e.mem(W.i64_store, 3, fdp_off);
     }
 }
@@ -310,6 +325,15 @@ pub fn emit(e: *Emit, o: Op, at: At, f: Form, raw: [*]const u8) void {
             storeField(e, sw_off, l_sw);
             e.x.x87.masked = false;
         },
+        .fninit => {
+            // x87.initState; nothing can be pending after it
+            inline for (.{ .{ cw_off, 0x037f, W.i64_store16 }, .{ sw_off, 0, W.i64_store16 }, .{ tw_off, 0xffff, W.i64_store16 }, .{ fop_off, 0, W.i64_store16 }, .{ fip_off, 0, W.i64_store }, .{ fdp_off, 0, W.i64_store } }) |fld| {
+                base(e);
+                e.k64(fld[1]);
+                e.mem(fld[2], if (fld[2] == W.i64_store) 3 else 1, fld[0]);
+            }
+            e.x.x87.masked = true;
+        },
         .fnclex => {
             loadField(e, sw_off, l_sw);
             e.get(l_sw);
@@ -345,7 +369,7 @@ pub fn emit(e: *Emit, o: Op, at: At, f: Form, raw: [*]const u8) void {
                 e.mem(W.i64_load, 3, cm.rflags_off);
                 e.set(cm.l_rflags);
             }
-            pointers(e, at, f);
+            pointers(e, at, f, mo);
         },
     }
     if (at.k + 1 == at.b.n) e.exit(jit.nextPc(o, at.pc), jc.code_done);
