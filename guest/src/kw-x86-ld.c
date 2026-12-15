@@ -22,8 +22,10 @@
  *   3. execs the program again with the same argv and envp: by AT_EXECFN
  *      when that still names the file being run (so argv[0], AT_EXECFN and
  *      /proc/self/exe stay as they were), else by /proc/self/exe (a script's
- *      interpreter, a path through a closed fd). A setuid program gets its
- *      ids from that exec again. SIGCHLD's disposition is restored first.
+ *      interpreter, a path through a closed fd), and always for a setuid
+ *      or setgid program: this still has its ids then, and whoever ran it
+ *      could point the path at another file during the install. It gets
+ *      its ids from that exec again. SIGCHLD's disposition is restored first.
  *
  * Errors print "PROGRAM: kw-x86-ld: WHAT" on stderr; the exit status is the
  * script's, 126 for the checks, 127 when an exec fails.
@@ -183,7 +185,7 @@ __attribute__((used, noreturn)) void stub_main(long *sp)
 	struct kstatx self, st, before;
 	if (stat_of("/proc/self/exe", &self) < 0)
 		fail(126, "cannot stat", "/proc/self/exe");
-	if (execfn && stat_of(execfn, &st) == 0 && same_file(&st, &self))
+	if (!secure && execfn && stat_of(execfn, &st) == 0 && same_file(&st, &self))
 		path = execfn;
 	if (stat_of(interp, &before) < 0)
 		fail(126, "cannot stat", interp);

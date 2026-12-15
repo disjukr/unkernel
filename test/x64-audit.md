@@ -26,16 +26,16 @@ checks require that kwemu's objects import no functions but the JIT host's.
 ## Coverage
 
 `test/x64-test.mjs` (`zig build test-x64`) runs each guest ELF directly on
-the physical CPU and on seven kwemu paths: native decoded, wasm64
+the physical CPU and on eight kwemu paths: native decoded, wasm64
 interpreted, eager wasm64 JIT, threshold JIT, lowered wasm32 JIT, wasm64
-JIT without host SIMD, and decoded/reference lockstep. Stdout and exit
+JIT without host SIMD or without a function table, and decoded/reference lockstep. Stdout and exit
 status must equal the CPU's, and a JIT run must retire as many
 instructions as the interpreter. Agreement between two kwemu paths alone
 proves nothing.
 
 | Corpus | Coverage |
 | --- | --- |
-| `isa-audit.c` | 3,175 named forms and 76,200 operand cases per guest mode |
+| `isa-audit.c` | 3,182 named forms and 76,368 operand cases per guest mode |
 | `fp-audit.c` | 629 forms and 120,768 operand/state cases per mode: all 32 AVX predicates, four rounding modes, DAZ/FTZ, NaNs, infinities, zeros, denormals, FMA, ROUND, F16C; PCMPxSTRx with all 128 meaningful controls, SSE/VEX, register/memory |
 | `integer-audit.c` | 2,359,296 exhaustive byte ALU cases per mode; 442,368 wider ALU and 225,792 shift cases in x64; 294,912 and 150,528 in i386 |
 | `x87-audit.c` | aliases, tiny log1p inputs, 1,330 binary80 bounds across 12 precision/rounding settings (15,960 cases per mode), remainder/quotient flags, multi-step large-exponent reductions |

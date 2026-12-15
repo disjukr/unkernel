@@ -1834,6 +1834,8 @@ pub fn genericEffects(insn: d.Insn) ?jit.Effects {
 /// operands it reads stored, the destination reloaded; it hands back (its
 /// result 1) before any change when an MXCSR exception is unmasked.
 fn emitFma(e: *Emit, o: Op, at: At) void {
+    // No function table on this host: the decoded tier runs the op.
+    if (!e.table) return e.handBack(at.k, at.pc);
     const vvvv: u8 = @truncate((o.imm >> 32) & 0xf);
     const is_mem = (o.aux & 0x80) != 0;
     const rm: u8 = o.e & 0xf;

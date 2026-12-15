@@ -164,6 +164,19 @@ static void x87_env_tags(void) {
     out[0] = (uint64_t)e32[4] | (uint64_t)e16[2] << 16 | (uint64_t)s32[4] << 32 | (uint64_t)s16[2] << 48;
     out[1] = e2[4]; out[2] = out[3] = 0;
 }
+/* Bit 7 of the immediate that names the mask register counts in long mode
+   only: XMM11 there, XMM3 in 32-bit code. */
+static void vblendvps_is4(void) {
+#ifdef __x86_64__
+    __asm__ volatile("vmovdqa %1, %%xmm1; vmovdqa %2, %%xmm2; vmovdqa %1, %%xmm3; vmovdqa %2, %%xmm11; "
+                     ".byte 0xc4, 0xe3, 0x71, 0x4a, 0xc2, 0xb0; vmovdqa %%ymm0, %0; vzeroupper"
+                     : "=m"(out) : "m"(a), "m"(b) : "ymm0", "ymm1", "ymm2", "ymm3", "ymm11");
+#else
+    __asm__ volatile("vmovdqa %1, %%xmm1; vmovdqa %2, %%xmm2; vmovdqa %1, %%xmm3; "
+                     ".byte 0xc4, 0xe3, 0x71, 0x4a, 0xc2, 0xb0; vmovdqa %%ymm0, %0; vzeroupper"
+                     : "=m"(out) : "m"(a), "m"(b) : "ymm0", "ymm1", "ymm2", "ymm3");
+#endif
+}
 static void movntq_mm(void) {
     __asm__ volatile("movq %1, %%mm0; movntq %%mm0, %0; sfence; emms"
                      : "=m"(out[0]) : "m"(a) : "mm0", "memory");
@@ -279,7 +292,7 @@ static const struct form forms[] = {
     SHIFT_OPS(SHIFT_ENTRIES)
     ENTRY(pinsrw_mm) ENTRY(pextrw_mm) ENTRY(movntq_mm)
     ENTRY(pinsrw_mm_r) ENTRY(pshufw_mm_r) ENTRY(pshufw_mm_m) ENTRY(pmovmskb_mm)
-    ENTRY(pshufb_mm_tags) ENTRY(x87_env_tags)
+    ENTRY(pshufb_mm_tags) ENTRY(x87_env_tags) ENTRY(vblendvps_is4)
     ENTRY(vmovss_store_reg) ENTRY(vmovsd_store_reg)
     STRING_OPS(STRING_ENTRIES)
     UNPACK_QUAD_OPS(SIMD_ENTRIES)
