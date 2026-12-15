@@ -150,6 +150,7 @@ if (!isMainThread) {
       case "wasm64+jit/thr": return runWasm(elf, args, jitModule, createJitHost({ strict: true }), false);
       case "wasm32+jit": return runWasm(elf, args, jit32Module, createJitHost({ eager: true, mem32: true, strict: true }), true);
       case "wasm64+jit/nosimd": return runWasm(elf, args, jitModule, createJitHost({ eager: true, strict: true, simd: false }), true);
+      case "wasm64+jit/notable": return runWasm(elf, args, jitModule, createJitHost({ eager: true, strict: true, table: false }), true);
       case "lockstep": return runLockstep(prefix, elf, args);
       default: throw new Error(`unknown mode: ${modeName}`);
     }
@@ -267,7 +268,7 @@ if (!isMainThread) {
     return (m ? `${(Number(m[1]) / 1e6).toFixed(2)}M insns, ${m[2]} MIPS` : "") + (r.jit ? `; jit: ${r.jit}` : "");
   }
 
-  const modeNames = ["native", "wasm64", "wasm64+jit", "wasm64+jit/thr", "wasm64+jit/nosimd", "lockstep"];
+  const modeNames = ["native", "wasm64", "wasm64+jit", "wasm64+jit/thr", "wasm64+jit/nosimd", "wasm64+jit/notable", "lockstep"];
   if (jit32Module) modeNames.splice(4, 0, "wasm32+jit");
   else skipped += cases.length;
   for (const c of cases) {

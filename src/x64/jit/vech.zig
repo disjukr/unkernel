@@ -111,6 +111,8 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
         },
         else => {},
     }
+    // No function table on this host: the decoded tier runs the op.
+    if (!e.table) return e.handBack(at.k, at.pc);
     const u = usage(o);
     // The call works on the registers in memory.
     for (0..16) |n| {
