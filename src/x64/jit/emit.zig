@@ -19,6 +19,7 @@ pub const flags = @import("flags.zig");
 pub const mem = @import("mem.zig");
 pub const branch = @import("branch.zig");
 pub const vec = @import("vec.zig");
+pub const x87 = @import("x87.zig");
 pub const intx = @import("intx.zig");
 
 pub const Op = O.Op;
@@ -89,6 +90,7 @@ pub const EmitExt = struct {
     mem: mem.Ext = .{},
     branch: branch.Ext = .{},
     vec: vec.Ext = .{},
+    x87: x87.Ext = .{},
 };
 
 pub const Stale = struct {
@@ -157,8 +159,8 @@ pub fn usage(o: Op) Use {
         .mem => mem.usage(o),
         .branch => branch.usage(o),
         .vec => vec.usage(o),
+        .none => if (o.h == .cross) crossUse(o) else x87.usage(o) orelse vec.mmx.genericUsage(o) orelse .{},
         .intx => intx.usage(o),
-        .none => if (o.h == .cross) crossUse(o) else .{},
     };
 }
 
@@ -264,6 +266,22 @@ pub fn emitOp(e: *Emit, o: Op, k: usize, pc: u64, b: *const Block, self_loop: bo
     if (k == 0 and self_loop and e.x.flags.enabled) e.x.alu.kind = .dynamic;
     const is_simd_op = o.h == .load_v or o.h == .store_v or vec.isSimd(o.h);
     const fam = family(o.h);
+    if (o.h == .generic and e.table) if (x87.form(o)) |f| {
+        if (e.x.stale.any()) {
+            reload(e);
+            e.x.stale = .{};
+        }
+        const raw: [*]const u8 = @ptrCast(ops(e.cpu(), b).ptr + b.n);
+        return x87.emit(e, o, at, f, raw + cur_raw_off);
+    };
+    if (o.h == .generic and e.table) if (vec.mmx.genericForm(o)) |f| if (vec.mmx.genericSupported(f, e.cpu().priv.x64.isa)) {
+        if (e.x.stale.any()) {
+            reload(e);
+            e.x.stale = .{};
+        }
+        const raw: [*]const u8 = @ptrCast(ops(e.cpu(), b).ptr + b.n);
+        return vec.mmx.emitGeneric(e, o, at, f, raw + cur_raw_off);
+    };
     if ((fam == .none and o.h != .cross) or (is_simd_op and !e.simd)) {
         if (e.table) {
             generic(e, o, at, cur_raw_off);
@@ -386,6 +404,7 @@ fn generic(e: *Emit, o: Op, at: At, raw_off: u16) void {
     e.k64(pc_va);
     e.callTable(@intFromPtr(&opexec.jitGeneric));
     e.set(cm.l_t);
+    x87.cwChanged(e);
     if (eff.other) mem.segmentsChanged(e);
     if (eff.other or eff.fw) mem.flagsChanged(e);
     e.x.stale.gpr |= eff.gw;
@@ -534,6 +553,7 @@ pub fn beginMember(e: *Emit, o: []const Op) void {
     mem.beginMember(e, o);
     branch.beginMember(e, o);
     vec.beginMember(e, o);
+    x87.beginMember(e);
     if (e.rg != null and e.x.flags.enabled) e.x.alu.kind = .dynamic;
 }
 

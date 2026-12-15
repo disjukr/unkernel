@@ -13,6 +13,7 @@ test {
     _ = @import("x64/jit/tests_vec.zig");
     _ = @import("x64/jit/tests_mmx.zig");
     _ = @import("x64/jit/tests_fp.zig");
+    _ = @import("x64/jit/tests_x87.zig");
     _ = @import("x64/jit/tests_int.zig");
     _ = @import("x64/jit/tests_vecf.zig");
     _ = @import("x64/jit/tests_vech.zig");

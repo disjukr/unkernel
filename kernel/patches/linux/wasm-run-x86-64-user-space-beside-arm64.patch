@@ -89,7 +89,7 @@ Co-developed-by: JeremySu0818 <xinghong.su0818@gmail.com>
  arch/wasm/include/asm/uaccess.h              |  14 +-
  arch/wasm/include/asm/unistd.h               |  35 +
  arch/wasm/include/asm/user32.h               |  55 ++
- arch/wasm/include/asm/x86.h                  | 356 +++++++++
+ arch/wasm/include/asm/x86.h                  | 357 +++++++++
  arch/wasm/kernel/Makefile                    |   3 +
  arch/wasm/kernel/cpu.c                       |   5 +
  arch/wasm/kernel/entry.S                     |  29 +
@@ -104,7 +104,7 @@ Co-developed-by: JeremySu0818 <xinghong.su0818@gmail.com>
  arch/wasm/kernel/syscalls/syscall_x86_64.tbl | 396 ++++++++++
  arch/wasm/kernel/traps.c                     | 387 +++++++++-
  arch/wasm/kernel/x86_cpu.c                   | 302 ++++++++
- arch/wasm/kernel/x86_fpu.c                   | 112 +++
+ arch/wasm/kernel/x86_fpu.c                   | 138 ++++
  arch/wasm/kernel/x86_ptrace.c                | 638 ++++++++++++++++
  arch/wasm/kernel/x86_signal.c                | 734 +++++++++++++++++++
  arch/wasm/kernel/x86_sys.c                   | 665 +++++++++++++++++
@@ -112,7 +112,7 @@ Co-developed-by: JeremySu0818 <xinghong.su0818@gmail.com>
  arch/wasm/mm/fault.c                         |  32 +-
  arch/wasm/mm/sigpage.c                       | 357 ++++++++-
  arch/wasm/mm/tlb.c                           |   8 +
- 47 files changed, 5824 insertions(+), 29 deletions(-)
+ 47 files changed, 5851 insertions(+), 29 deletions(-)
  create mode 100644 arch/wasm/include/asm/auxvec.h
  create mode 100644 arch/wasm/include/asm/compat.h
  create mode 100644 arch/wasm/include/asm/ldt.h
@@ -1464,7 +1464,7 @@ diff --git a/arch/wasm/include/asm/x86.h b/arch/wasm/include/asm/x86.h
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/include/asm/x86.h
-@@ -0,0 +1,356 @@
+@@ -0,0 +1,357 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +/*
 + * x86-64 user space beside arm64 (CONFIG_WASM_X86): the x86 user ABI's
@@ -1793,6 +1793,7 @@ new file mode 100644
 +/* x86_fpu.c */
 +void kw_save_fxsave(const struct kw_x64_regs *r, struct user_fpregs_struct *fx);
 +void kw_restore_fxsave(struct kw_x64_regs *r, const struct user_fpregs_struct *fx);
++u16 kw_x87_tag_word(const struct kw_x64_regs *r);
 +struct user32_fxsr_struct;
 +void kw_save_fxsave32(const struct kw_x64_regs *, struct user32_fxsr_struct *);
 +void kw_restore_fxsave32(struct kw_x64_regs *, const struct user32_fxsr_struct *);
@@ -4057,7 +4058,7 @@ diff --git a/arch/wasm/kernel/x86_fpu.c b/arch/wasm/kernel/x86_fpu.c
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/kernel/x86_fpu.c
-@@ -0,0 +1,112 @@
+@@ -0,0 +1,138 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * x86 tasks (CONFIG_WASM_X86): the FXSAVE image of struct kw_x64_regs, for
@@ -4070,6 +4071,37 @@ new file mode 100644
 +#include <linux/string.h>
 +#include <asm/x86.h>
 +#include <asm/user32.h>
++
++/* An x87 register's tag from its contents: 0 valid, 1 zero, 2 special
++ * (NaN, infinity, denormal, unnormal or pseudo-denormal). */
++static unsigned int kw_x87_classify(u64 sig, u16 exp)
++{
++	exp &= 0x7fff;
++	if (!exp)
++		return sig ? 2 : 1;
++	return exp == 0x7fff || !(sig >> 63) ? 2 : 0;
++}
++
++/*
++ * The full tag word FSTENV, FSAVE and the legacy i386 views store: empty
++ * (3) where fpu_tw says so, else classified from the register's contents.
++ * fpu_tw itself only tells empty from non-empty reliably: MMX instructions
++ * set it to 0, and FLDENV loads it as given.
++ */
++u16 kw_x87_tag_word(const struct kw_x64_regs *r)
++{
++	u16 tw = 0;
++	int i;
++
++	for (i = 0; i < 8; i++) {
++		unsigned int tag = (r->fpu_tw >> (i * 2)) & 3;
++
++		if (tag != 3)
++			tag = kw_x87_classify(r->st[i].sig, r->st[i].exp);
++		tw |= tag << (i * 2);
++	}
++	return tw;
++}
 +
 +static u16 kw_abridged_tw(const struct kw_x64_regs *r)
 +{
@@ -4121,15 +4153,10 @@ new file mode 100644
 +
 +		memcpy(&r->st[phys].sig, &fx->st_space[i * 4], 8);
 +		memcpy(&r->st[phys].exp, (const u8 *)&fx->st_space[i * 4] + 8, 2);
-+		if (fx->twd & BIT(phys)) {
-+			u16 exp = r->st[phys].exp & 0x7fff;
-+			u64 sig = r->st[phys].sig;
-+			unsigned int tag = !exp && !sig ? 1 :
-+				(!exp || exp == 0x7fff || !(sig >> 63)) ? 2 : 0;
-+
++		if (fx->twd & BIT(phys))
 +			r->fpu_tw = (r->fpu_tw & ~(3U << (phys * 2))) |
-+				    (tag << (phys * 2));
-+		}
++				    (kw_x87_classify(r->st[phys].sig,
++						     r->st[phys].exp) << (phys * 2));
 +	}
 +	for (i = 0; i < 16; i++)
 +		memcpy(&r->ymm[i][0], &fx->xmm_space[i * 4], 16);
@@ -4512,7 +4539,7 @@ new file mode 100644
 +	int i, top = (r->fpu_sw >> 11) & 7;
 +	fp.cwd = r->fpu_cw | 0xffff0000U;
 +	fp.swd = r->fpu_sw | 0xffff0000U;
-+	fp.twd = r->fpu_tw | 0xffff0000U;
++	fp.twd = kw_x87_tag_word(r) | 0xffff0000U;
 +	fp.fip = r->fpu_rip;
 +	fp.fcs = r->cs;
 +	fp.foo = r->fpu_rdp;
@@ -5146,7 +5173,7 @@ new file mode 100644
 +	memset(&x32, 0, sizeof(x32));
 +	x32.fpstate.cw = r->fpu_cw;
 +	x32.fpstate.sw = r->fpu_sw;
-+	x32.fpstate.tag = r->fpu_tw;
++	x32.fpstate.tag = kw_x87_tag_word(r);
 +	x32.fpstate.cssel = r->cs;
 +	x32.fpstate.ipoff = r->fpu_rip;
 +	x32.fpstate.dataoff = r->fpu_rdp;

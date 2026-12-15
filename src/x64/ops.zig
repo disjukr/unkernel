@@ -171,6 +171,131 @@ pub const MmxKind = enum(u7) {
     punpckldq,
     punpckhdq,
     emms,
+    /// the two-operand ops of sse_avx.zig execIntAluVec on MMX registers
+    /// (mmxAluOpcode), mm/m64 the second operand
+    punpcklbw,
+    punpcklwd,
+    packsswb,
+    pcmpgtb,
+    pcmpgtw,
+    pcmpgtd,
+    packuswb,
+    punpckhbw,
+    punpckhwd,
+    packssdw,
+    pcmpeqb,
+    pcmpeqw,
+    pcmpeqd,
+    psrlw,
+    psrld,
+    pmullw,
+    psubusb,
+    psubusw,
+    pminub,
+    paddusb,
+    paddusw,
+    pmaxub,
+    pavgb,
+    psraw,
+    psrad,
+    pavgw,
+    pmulhuw,
+    pmulhw,
+    psubsb,
+    psubsw,
+    pminsw,
+    paddsb,
+    paddsw,
+    pmaxsw,
+    psllw,
+    pslld,
+    pmaddwd,
+    psadbw,
+    /// arithmetic shifts of the r/m register by aux (0F 71 /4, 0F 72 /4)
+    psraw_i,
+    psrad_i,
+    /// PSHUFW mm, mm, imm8 (aux the immediate; the memory form stays generic)
+    pshufw,
+    /// PMOVMSKB r32, mm (d the GPR, e the MMX register)
+    pmovmskb,
+    /// PEXTRW r32, mm, imm8 (d the GPR, e the MMX register, aux the immediate)
+    pextrw,
+    /// PINSRW mm, r32, imm8 (e the GPR, aux the immediate; the memory form
+    /// stays generic)
+    pinsrw,
+    /// MOVNTQ m64, mm
+    movntq,
+};
+
+/// The 0F opcode of MMX op `k` that execIntAluVec runs, or null.
+pub fn mmxAluOpcode(k: MmxKind) ?u8 {
+    return switch (k) {
+        .paddq => 0xd4,
+        .psubq => 0xfb,
+        .pmuludq => 0xf4,
+        .pand => 0xdb,
+        .pandn => 0xdf,
+        .por => 0xeb,
+        .pxor => 0xef,
+        .psllq => 0xf3,
+        .psrlq => 0xd3,
+        .paddd => 0xfe,
+        .psubd => 0xfa,
+        .paddb => 0xfc,
+        .paddw => 0xfd,
+        .psubb => 0xf8,
+        .psubw => 0xf9,
+        .punpckldq => 0x62,
+        .punpckhdq => 0x6a,
+        .punpcklbw => 0x60,
+        .punpcklwd => 0x61,
+        .packsswb => 0x63,
+        .pcmpgtb => 0x64,
+        .pcmpgtw => 0x65,
+        .pcmpgtd => 0x66,
+        .packuswb => 0x67,
+        .punpckhbw => 0x68,
+        .punpckhwd => 0x69,
+        .packssdw => 0x6b,
+        .pcmpeqb => 0x74,
+        .pcmpeqw => 0x75,
+        .pcmpeqd => 0x76,
+        .psrlw => 0xd1,
+        .psrld => 0xd2,
+        .pmullw => 0xd5,
+        .psubusb => 0xd8,
+        .psubusw => 0xd9,
+        .pminub => 0xda,
+        .paddusb => 0xdc,
+        .paddusw => 0xdd,
+        .pmaxub => 0xde,
+        .pavgb => 0xe0,
+        .psraw => 0xe1,
+        .psrad => 0xe2,
+        .pavgw => 0xe3,
+        .pmulhuw => 0xe4,
+        .pmulhw => 0xe5,
+        .psubsb => 0xe8,
+        .psubsw => 0xe9,
+        .pminsw => 0xea,
+        .paddsb => 0xec,
+        .paddsw => 0xed,
+        .pmaxsw => 0xee,
+        .psllw => 0xf1,
+        .pslld => 0xf2,
+        .pmaddwd => 0xf5,
+        .psadbw => 0xf6,
+        else => null,
+    };
+}
+
+const mmx_alu_kinds = blk: {
+    var m: [256]?MmxKind = @splat(null);
+    for (@typeInfo(MmxKind).@"enum".fields) |f| {
+        const k: MmxKind = @enumFromInt(f.value);
+        if (mmxAluOpcode(k)) |op| m[op] = k;
+    }
+    break :blk m;
 };
 
 pub inline fn mmxKind(o: Op) MmxKind {
@@ -192,7 +317,7 @@ pub fn mmxMemBytes(o: Op) u64 {
 /// Whether MMX op `o`'s memory operand is written (else read).
 pub fn mmxMemWrites(o: Op) bool {
     return switch (mmxKind(o)) {
-        .movd_out, .movq_out, .mov_store => true,
+        .movd_out, .movq_out, .mov_store, .movntq => true,
         else => false,
     };
 }
@@ -208,38 +333,35 @@ fn mmxDecode(insn: d.Insn, next_raw: u64, off: u16) ?Dec {
         0x7e => if (w) .movq_out else .movd_out,
         0x6f => .mov_load,
         0x7f => .mov_store,
-        0xd4 => .paddq,
-        0xfb => .psubq,
-        0xf4 => .pmuludq,
-        0xdb => .pand,
-        0xdf => .pandn,
-        0xeb => .por,
-        0xef => .pxor,
-        0xf3 => .psllq,
-        0xd3 => .psrlq,
-        0xfe => .paddd,
-        0xfa => .psubd,
-        0xfc => .paddb,
-        0xfd => .paddw,
-        0xf8 => .psubb,
-        0xf9 => .psubw,
-        0x62 => .punpckldq,
-        0x6a => .punpckhdq,
         0x71, 0x72, 0x73 => blk: {
             if (!insn.isReg()) return null;
             const sub = (insn.modrm >> 3) & 7;
             count = @truncate(insn.imm);
             break :blk switch (sub) {
                 2 => if (insn.op == 0x73) MmxKind.psrlq_i else if (insn.op == 0x72) MmxKind.psrld_i else MmxKind.psrlw_i,
+                4 => if (insn.op == 0x72) MmxKind.psrad_i else if (insn.op == 0x71) MmxKind.psraw_i else return null,
                 6 => if (insn.op == 0x73) MmxKind.psllq_i else if (insn.op == 0x72) MmxKind.pslld_i else MmxKind.psllw_i,
                 else => return null,
             };
         },
-        else => return null,
+        0x70, 0xc4, 0xc5, 0xd7 => blk: {
+            if (!insn.isReg()) return null;
+            count = @truncate(insn.imm);
+            break :blk switch (insn.op) {
+                0x70 => MmxKind.pshufw,
+                0xc4 => MmxKind.pinsrw,
+                0xc5 => MmxKind.pextrw,
+                else => MmxKind.pmovmskb,
+            };
+        },
+        0xe7 => if (insn.isReg()) return null else .movntq,
+        else => mmx_alu_kinds[insn.op] orelse return null,
     };
-    const gpr = kind == .movd_in or kind == .movq_in or kind == .movd_out or kind == .movq_out;
+    const gpr = kind == .movd_in or kind == .movq_in or kind == .movd_out or kind == .movq_out or kind == .pinsrw;
+    // the GPR in the reg field
+    const gpr_d = kind == .pmovmskb or kind == .pextrw;
     if (insn.isReg()) return .{
-        .op = .{ .h = .mmx, .d = insn.regField() & 7, .e = if (gpr) insn.rmField() else insn.rmField() & 7, .sz = @intFromEnum(kind), .len = insn.len, .aux = count, .off = off },
+        .op = .{ .h = .mmx, .d = if (gpr_d) insn.regField() else insn.regField() & 7, .e = if (gpr) insn.rmField() else insn.rmField() & 7, .sz = @intFromEnum(kind), .len = insn.len, .aux = count, .off = off },
         .ends = false,
     };
     const me = encodeMem(insn, next_raw, false) orelse return null;
@@ -475,6 +597,13 @@ pub fn memSegment(o: Op) u8 {
     if ((o.aux & mem_gs) != 0) return 6;
     const base = o.e & 0x1f;
     return if (base == 4 or base == 5 or base == 12 or base == 13) 3 else 4;
+}
+
+/// The memory operand of `insn` as alu_m's (e, aux, imm), for compiled code
+/// that runs a generic op's form itself (jit/x87.zig); null if none.
+pub fn memOperand(insn: d.Insn, next_raw: u64) ?Op {
+    const me = encodeMem(insn, next_raw, false) orelse return null;
+    return .{ .h = .alu_m, .e = me.e, .aux = me.idx_seg, .len = insn.len, .imm = me.disp };
 }
 
 pub fn encodeMem(insn: d.Insn, next_raw: u64, is_lea: bool) ?MemEnc {
