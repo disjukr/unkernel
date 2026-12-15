@@ -577,6 +577,27 @@ test("sparse image import and file-backed reads finish short transfers", async (
 	assert.equal(fs.existsSync(stalled), false);
 });
 
+test("FileDisk gathers writes and scatters reads with one vectored call, including short transfers", (t) => {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "kwblk-vector-"));
+	const file = path.join(dir, "img");
+	fs.writeFileSync(file, new Uint8Array(2 * B));
+	const disk = new FileDisk(file);
+	t.after(() => { disk.close(); fs.rmSync(dir, { recursive: true, force: true }); });
+	const readv = fs.readvSync, writev = fs.writevSync;
+	const read = t.mock.method(fs, "readvSync", (fd: number, buf: Uint8Array[], pos: number) =>
+		readv(fd, [buf[0]!, buf[1]!.subarray(0, 511)], pos));
+	const write = t.mock.method(fs, "writevSync", (fd: number, buf: Uint8Array[], pos: number) =>
+		writev(fd, [buf[0]!, buf[1]!.subarray(0, 509)], pos));
+	disk.write(0, [fill(1), fill(2)]);
+	const a = fill(9), b = fill(9), c = fill(9);
+	disk.read(0, [a, b, c]);
+	assert.equal(write.mock.callCount(), 1);
+	assert.equal(read.mock.callCount(), 1);
+	assert.deepEqual(a, fill(1));
+	assert.deepEqual(b, fill(2));
+	assert.deepEqual(c, fill(0));
+});
+
 test("FileDisk.directRead: only a read-only image read through FileDisk's own read() names its descriptor; DirectBlocks counts failed reads too", () => {
 	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "kwblk-test-"));
 	const open: Array<InstanceType<typeof FileDisk>> = [];

@@ -140,8 +140,11 @@ export class FileDisk implements BlockDevice {
 			this.gen++;
 			this.#sealed = false;
 		}
+		let covered = views.length > 1 ? fs.writevSync(this.fd, views, off) : 0;
 		for (const v of views) {
-			writeAt(this.fd, v, off);
+			const done = Math.min(covered, v.length);
+			covered -= done;
+			if (done < v.length) writeAt(this.fd, done ? v.subarray(done) : v, off + done);
 			off += v.length;
 		}
 	}

@@ -39,6 +39,12 @@ fails, `lower` fails and removes a stale `vmlinux32.wasm`.
 
 ## Zig 0.16
 
+`kernel/tools/env.sh` picks `$ZIG`, else `vendor/toolchain/zig`, else the
+first real Zig 0.16 on `PATH` (other versions, and wrapper scripts, are
+skipped); with none, `need_zig` fetches the pinned release (`ZIG_VERSION`
+and its checksums in env.sh) into `vendor/toolchain/zig`. A `$ZIG` of
+another version is an error.
+
 The API differs from 0.13-0.15. Examples of all of these are in
 `src/emu/harness_native.zig` and `build.zig`:
 
