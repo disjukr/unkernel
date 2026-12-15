@@ -441,13 +441,18 @@ fn execShd(r: *Regs, op: Op) void {
     r.rflags = f;
 }
 
+/// bit_r `op`: the r/m source is register e (the low four bits of e).
 inline fn execBit(r: *Regs, op: Op) void {
+    execBitSrc(r, op, r.gpr[op.e & 0xf]);
+}
+
+/// bit_r `op` with its r/m source `src` (bit_m: the memory operand).
+fn execBitSrc(r: *Regs, op: Op, src: u64) void {
     const bk: ops.BitKind = @enumFromInt(op.aux);
     const size = op.sz;
     const m = widthMask(size);
     const sb = signBit(size);
     const s1_reg: u8 = op.e >> 4;
-    const s2_reg: u8 = op.e & 0xf;
     switch (bk) {
         .bswap => {
             if (size == 64) {
@@ -458,7 +463,7 @@ inline fn execBit(r: *Regs, op: Op) void {
             }
         },
         .popcnt => {
-            const v = r.gpr[op.e] & m;
+            const v = src & m;
             const cnt: u64 = @popCount(v);
             writeGprSized(r, op.d, size, cnt);
             var f = r.rflags & ~(c.CF | c.OF | c.SF | c.ZF | c.AF | c.PF);
@@ -466,7 +471,7 @@ inline fn execBit(r: *Regs, op: Op) void {
             r.rflags = f;
         },
         .lzcnt => {
-            const v = r.gpr[op.e] & m;
+            const v = src & m;
             const cnt: u64 = if (v == 0) size else if (size == 32) @clz(@as(u32, @truncate(v))) else @clz(v);
             writeGprSized(r, op.d, size, cnt);
             var f = r.rflags & ~(c.CF | c.ZF);
@@ -475,7 +480,7 @@ inline fn execBit(r: *Regs, op: Op) void {
             r.rflags = f;
         },
         .tzcnt => {
-            const v = r.gpr[op.e] & m;
+            const v = src & m;
             const cnt: u64 = if (v == 0) size else if (size == 32) @ctz(@as(u32, @truncate(v))) else @ctz(v);
             writeGprSized(r, op.d, size, cnt);
             var f = r.rflags & ~(c.CF | c.ZF);
@@ -485,7 +490,7 @@ inline fn execBit(r: *Regs, op: Op) void {
         },
         .andn => {
             const v1 = r.gpr[s1_reg] & m;
-            const v2 = r.gpr[s2_reg] & m;
+            const v2 = src & m;
             const res = ((~v1) & v2) & m;
             writeGprSized(r, op.d, size, res);
             var f = r.rflags & ~(c.CF | c.OF | c.ZF | c.SF);
@@ -493,10 +498,10 @@ inline fn execBit(r: *Regs, op: Op) void {
             if ((res & sb) != 0) f |= c.SF;
             r.rflags = f;
         },
-        .mulx => execMulx(r, op.d, s1_reg, r.gpr[s2_reg], size),
+        .mulx => execMulx(r, op.d, s1_reg, src, size),
         .bzhi => {
             const idx: u8 = @truncate(r.gpr[s1_reg]);
-            const v = r.gpr[s2_reg] & m;
+            const v = src & m;
             const res = if (idx >= size) v else v & ((@as(u64, 1) << @intCast(idx)) - 1);
             writeGprSized(r, op.d, size, res);
             var f = r.rflags & ~(c.CF | c.OF | c.ZF | c.SF);
@@ -505,30 +510,60 @@ inline fn execBit(r: *Regs, op: Op) void {
             if ((res & sb) != 0) f |= c.SF;
             r.rflags = f;
         },
+        .bextr => {
+            const ctl = r.gpr[s1_reg] & m;
+            const start: u8 = @truncate(ctl & 0xff);
+            const len: u8 = @truncate((ctl >> 8) & 0xff);
+            const v = src & m;
+            var res: u64 = 0;
+            if (start < size and len > 0) {
+                const shifted = v >> @intCast(start);
+                res = if (len >= size) shifted else shifted & ((@as(u64, 1) << @intCast(len)) - 1);
+            }
+            writeGprSized(r, op.d, size, res);
+            var f = r.rflags & ~(c.CF | c.OF | c.ZF);
+            if (res == 0) f |= c.ZF;
+            r.rflags = f;
+        },
+        .pdep, .pext => {
+            const v = r.gpr[s1_reg] & m;
+            var res: u64 = 0;
+            var mask = src & m;
+            var bit: u64 = 1;
+            while (mask != 0) {
+                const lsb = mask & (0 -% mask);
+                if (bk == .pdep) {
+                    if ((v & bit) != 0) res |= lsb;
+                } else if ((v & lsb) != 0) res |= bit;
+                bit <<= 1;
+                mask &= mask -% 1;
+            }
+            writeGprSized(r, op.d, size, res);
+        },
         .shlx => {
             const sh: u6 = @intCast(r.gpr[s1_reg] & (size - 1));
-            const res = ((r.gpr[s2_reg] & m) << sh) & m;
+            const res = ((src & m) << sh) & m;
             writeGprSized(r, op.d, size, res);
         },
         .shrx => {
             const sh: u6 = @intCast(r.gpr[s1_reg] & (size - 1));
-            const res = (r.gpr[s2_reg] & m) >> sh;
+            const res = (src & m) >> sh;
             writeGprSized(r, op.d, size, res);
         },
         .sarx => {
             const sh: u6 = @intCast(r.gpr[s1_reg] & (size - 1));
-            const sx = sextVal(r.gpr[s2_reg] & m, size);
+            const sx = sextVal(src & m, size);
             const res = @as(u64, @bitCast(@as(i64, @bitCast(sx)) >> sh)) & m;
             writeGprSized(r, op.d, size, res);
         },
         .rorx => {
-            const v = r.gpr[op.e] & m;
+            const v = src & m;
             const cnt: u6 = @intCast(op.imm & (size - 1));
             const res = if (size == 64) std.math.rotr(u64, v, cnt) else std.math.rotr(u32, @truncate(v), @as(u5, @intCast(cnt)));
             writeGprSized(r, op.d, size, res);
         },
         .blsi, .blsmsk, .blsr => {
-            const v = r.gpr[op.e] & m;
+            const v = src & m;
             const res = switch (bk) {
                 .blsr => (v & (v -% 1)) & m,
                 .blsmsk => (v ^ (v -% 1)) & m,
@@ -591,6 +626,357 @@ inline fn saturatingAddSub(comptime T: type, comptime subtract: bool, a: T, b: T
     return if (subtract) a -| b else a +| b;
 }
 
+/// vec_f `op` (ops_f.zig) with its r/m source `b`, as sse_avx.zig execSimd
+/// computes the instruction: false, changing nothing, for a float kind with
+/// an MXCSR exception unmasked (the reference executor then raises #XM
+/// exactly).
+noinline fn execVecF(r: *Regs, op: Op, b: [4]u64) bool {
+    const F = ops.vf;
+    const k = F.kind(op);
+    switch (k) {
+        .arith, .minmax, .sqrt, .cmp, .cvt2si, .comi, .cvt, .round => if (!fpMasked(r)) return false,
+        else => {},
+    }
+    const is_vex = (op.sz & 0x80) != 0;
+    const wide = (op.sz & 0x40) != 0;
+    const dst: u4 = @truncate(op.d);
+    const a = r.ymm[@as(u4, @truncate(op.e >> 4))];
+    const imm = op.imm;
+    const f64k = (imm & 8) != 0;
+    const n32: usize = if (wide) 8 else 4;
+    const n64: usize = if (wide) 4 else 2;
+    switch (k) {
+        .arith => {
+            var out = a;
+            switch (@as(F.Arith, @enumFromInt(@as(u3, @truncate(imm))))) {
+                inline .add, .sub, .mul, .div => |ar| {
+                    const o2 = switch (ar) {
+                        .add => .add,
+                        .sub => .sub,
+                        .mul => .mul,
+                        else => .div,
+                    };
+                    if (f64k) {
+                        for (0..n64) |i| out[i] = so.f64Op(r, a[i], b[i], o2);
+                    } else for (0..n32) |i| setL32(&out, i, so.f32Op(r, getL32(a, i), getL32(b, i), o2));
+                },
+                .addsub => {
+                    out = .{ 0, 0, 0, 0 };
+                    if (f64k) {
+                        for (0..n64) |i| out[i] = if ((i & 1) == 0) so.f64Op(r, a[i], b[i], .sub) else so.f64Op(r, a[i], b[i], .add);
+                    } else for (0..n32) |i| setL32(&out, i, if ((i & 1) == 0) so.f32Op(r, getL32(a, i), getL32(b, i), .sub) else so.f32Op(r, getL32(a, i), getL32(b, i), .add));
+                },
+                .hadd, .hsub => |ar| {
+                    out = .{ 0, 0, 0, 0 };
+                    const sub = ar == .hsub;
+                    for (0..(if (wide) @as(usize, 2) else 1)) |h| {
+                        if (f64k) {
+                            const q = h * 2;
+                            out[q] = if (sub) so.f64Op(r, a[q], a[q + 1], .sub) else so.f64Op(r, a[q], a[q + 1], .add);
+                            out[q + 1] = if (sub) so.f64Op(r, b[q], b[q + 1], .sub) else so.f64Op(r, b[q], b[q + 1], .add);
+                        } else {
+                            const q = h * 4;
+                            inline for (0..4) |j| {
+                                const v = if (j < 2) a else b;
+                                const x = getL32(v, q + (j & 1) * 2);
+                                const y = getL32(v, q + (j & 1) * 2 + 1);
+                                setL32(&out, q + j, if (sub) so.f32Op(r, x, y, .sub) else so.f32Op(r, x, y, .add));
+                            }
+                        }
+                    }
+                },
+            }
+            writeVecOut(r, dst, is_vex, wide, out);
+        },
+        .minmax => {
+            const is_max = (imm & 1) != 0;
+            var out = a;
+            if (f64k) {
+                for (0..n64) |i| out[i] = so.f64MinMax(r, a[i], b[i], is_max);
+            } else for (0..n32) |i| setL32(&out, i, so.f32MinMax(r, getL32(a, i), getL32(b, i), is_max));
+            writeVecOut(r, dst, is_vex, wide, out);
+        },
+        .sqrt => {
+            var out: [4]u64 = .{ 0, 0, 0, 0 };
+            if (f64k) {
+                for (0..n64) |i| out[i] = so.f64Sqrt(r, b[i]);
+            } else for (0..n32) |i| setL32(&out, i, so.f32Sqrt(r, getL32(b, i)));
+            writeVecOut(r, dst, is_vex, wide, out);
+        },
+        .cmp => {
+            const pred: u5 = @truncate(imm >> 4);
+            var out = a;
+            if (f64k) {
+                for (0..n64) |i| out[i] = if (so.f64Cmp(r, a[i], b[i], pred)) 0xffff_ffff_ffff_ffff else 0;
+            } else for (0..n32) |i| setL32(&out, i, if (so.f32Cmp(r, getL32(a, i), getL32(b, i), pred)) 0xffff_ffff else 0);
+            writeVecOut(r, dst, is_vex, wide, out);
+        },
+        .cvt2si => {
+            const rm = if ((imm & 1) != 0) c.fpu.RTZ else so.mxcsrRm(r.mxcsr);
+            const sz: u8 = if ((imm & 2) != 0) 64 else 32;
+            const res = if (f64k)
+                (if (sz == 32) so.f64ToInt(r, b[0], rm, 32) else so.f64ToInt(r, b[0], rm, 64))
+            else
+                (if (sz == 32) so.f32ToInt(r, getL32(b, 0), rm, 32) else so.f32ToInt(r, getL32(b, 0), rm, 64));
+            c.setGpr(r, dst, sz, true, res);
+        },
+        .comi => {
+            const sig = (imm & 1) != 0;
+            var unord = false;
+            var lt = false;
+            var eq = false;
+            if (!f64k) {
+                const x = getL32(a, 0);
+                const y = getL32(b, 0);
+                if (c.fpu.F32.isNan(x) or c.fpu.F32.isNan(y)) {
+                    unord = true;
+                    if (sig or c.fpu.F32.isSnan(x) or c.fpu.F32.isSnan(y)) r.mxcsr |= 1;
+                } else {
+                    const fa: f32 = @bitCast(so.input32(r, x));
+                    const fb: f32 = @bitCast(so.input32(r, y));
+                    eq = fa == fb;
+                    lt = fa < fb;
+                }
+            } else {
+                if (c.fpu.F64.isNan(a[0]) or c.fpu.F64.isNan(b[0])) {
+                    unord = true;
+                    if (sig or c.fpu.F64.isSnan(a[0]) or c.fpu.F64.isSnan(b[0])) r.mxcsr |= 1;
+                } else {
+                    const fa: f64 = @bitCast(so.input64(r, a[0]));
+                    const fb: f64 = @bitCast(so.input64(r, b[0]));
+                    eq = fa == fb;
+                    lt = fa < fb;
+                }
+            }
+            var f = r.rflags & ~(c.ZF | c.PF | c.CF | c.OF | c.SF | c.AF);
+            if (unord) f |= (c.ZF | c.PF | c.CF) else if (eq) f |= c.ZF else if (lt) f |= c.CF;
+            r.rflags = f;
+        },
+        .cvt => {
+            var out: [4]u64 = .{ 0, 0, 0, 0 };
+            var fl: u32 = 0;
+            const mrm = so.mxcsrRm(r.mxcsr);
+            switch (@as(F.Cvt, @enumFromInt(@as(u4, @truncate(imm))))) {
+                .dq2ps => {
+                    for (0..n32) |i| {
+                        const x: i32 = @bitCast(getL32(b, i));
+                        const mag: u64 = if (x < 0) 0 -% @as(u64, @bitCast(@as(i64, x))) else @intCast(x);
+                        setL32(&out, i, c.fpu.F32.fromInt(x < 0, mag, mrm, &fl));
+                    }
+                    so.mergeMxcsr(r, fl);
+                },
+                .ttps2dq, .ps2dq => |cv| {
+                    const rm = if (cv == .ttps2dq) c.fpu.RTZ else mrm;
+                    for (0..n32) |i| setL32(&out, i, @truncate(so.f32ToInt(r, getL32(b, i), rm, 32)));
+                },
+                .dq2pd => {
+                    for (0..n64) |i| {
+                        const x: i32 = @bitCast(getL32(b, i));
+                        const mag: u64 = if (x < 0) 0 -% @as(u64, @bitCast(@as(i64, x))) else @intCast(x);
+                        out[i] = c.fpu.F64.fromInt(x < 0, mag, mrm, &fl);
+                    }
+                    so.mergeMxcsr(r, fl);
+                },
+                .ttpd2dq, .pd2dq => |cv| {
+                    const rm = if (cv == .ttpd2dq) c.fpu.RTZ else mrm;
+                    for (0..n64) |i| setL32(&out, i, @truncate(so.f64ToInt(r, b[i], rm, 32)));
+                    writeVecOut(r, dst, is_vex, false, out);
+                    return true;
+                },
+                .ps2pd => {
+                    for (0..n64) |i| out[i] = c.fpu.F64.fromOther(u32, getL32(b, i), mrm, &fl);
+                    so.mergeMxcsr(r, fl);
+                },
+                .pd2ps => {
+                    for (0..n64) |i| setL32(&out, i, c.fpu.F32.fromOther(u64, b[i], mrm, &fl));
+                    so.mergeMxcsr(r, fl);
+                    writeVecOut(r, dst, is_vex, false, out);
+                    return true;
+                },
+                .ss2sd, .sd2ss => |cv| {
+                    out = a;
+                    if (cv == .ss2sd) {
+                        out[0] = c.fpu.F64.fromOther(u32, getL32(b, 0), mrm, &fl);
+                    } else setL32(&out, 0, c.fpu.F32.fromOther(u64, b[0], mrm, &fl));
+                    so.mergeMxcsr(r, fl);
+                },
+            }
+            writeVecOut(r, dst, is_vex, wide, out);
+        },
+        .round => {
+            const ri: u8 = @truncate(imm & 0xf);
+            const rm: u32 = if ((ri & 4) != 0) so.mxcsrRm(r.mxcsr) else switch (ri & 3) {
+                0 => c.fpu.RNE,
+                1 => c.fpu.RDN,
+                2 => c.fpu.RUP,
+                else => c.fpu.RTZ,
+            };
+            const nx = (ri & 8) == 0;
+            const is64 = (imm & 0x10) != 0;
+            var out = a;
+            if ((imm & 0x20) != 0) {
+                if (is64) {
+                    out[0] = so.round64(r, b[0], rm, nx);
+                } else setL32(&out, 0, so.round32(r, getL32(b, 0), rm, nx));
+            } else if (is64) {
+                for (0..n64) |i| out[i] = so.round64(r, b[i], rm, nx);
+            } else for (0..n32) |i| setL32(&out, i, so.round32(r, getL32(b, i), rm, nx));
+            writeVecOut(r, dst, is_vex, wide, out);
+        },
+        .shuf => {
+            const i8v: u8 = @truncate(imm);
+            var out: [4]u64 = .{ 0, 0, 0, 0 };
+            if ((imm & 0x100) != 0) {
+                out[0] = a[i8v & 1];
+                out[1] = b[(i8v >> 1) & 1];
+                if (wide) {
+                    out[2] = a[2 + ((i8v >> 2) & 1)];
+                    out[3] = b[2 + ((i8v >> 3) & 1)];
+                }
+            } else for (0..(if (wide) @as(usize, 2) else 1)) |h| {
+                const q = h * 4;
+                setL32(&out, q, getL32(a, q + (i8v & 3)));
+                setL32(&out, q + 1, getL32(a, q + ((i8v >> 2) & 3)));
+                setL32(&out, q + 2, getL32(b, q + ((i8v >> 4) & 3)));
+                setL32(&out, q + 3, getL32(b, q + ((i8v >> 6) & 3)));
+            }
+            writeVecOut(r, dst, is_vex, wide, out);
+        },
+        .movq2 => {
+            var out = a;
+            out[imm & 1] = b[(imm >> 1) & 1];
+            writeVecOut(r, dst, is_vex, false, out);
+        },
+        .dup => {
+            var out: [4]u64 = .{ 0, 0, 0, 0 };
+            if (imm == 0) {
+                out = .{ b[0], b[0], b[2], b[2] };
+            } else for (0..n32 / 2) |i| {
+                const v = getL32(b, i * 2 + @as(usize, @intFromBool(imm == 2)));
+                setL32(&out, i * 2, v);
+                setL32(&out, i * 2 + 1, v);
+            }
+            writeVecOut(r, dst, is_vex, wide, out);
+        },
+        .movmsk => {
+            var mask: u32 = 0;
+            if (f64k) {
+                for (0..n64) |i| mask |= @as(u32, @intCast(b[i] >> 63)) << @intCast(i);
+            } else for (0..n32) |i| mask |= (getL32(b, i) >> 31) << @intCast(i);
+            c.setGpr(r, dst, 32, true, mask);
+        },
+        .ptest => {
+            const mask: u64 = switch (imm) {
+                1 => 0x8000_0000_8000_0000,
+                2 => 0x8000_0000_0000_0000,
+                else => std.math.maxInt(u64),
+            };
+            var and_bits: u64 = 0;
+            var andn_bits: u64 = 0;
+            for (0..n64) |i| {
+                and_bits |= a[i] & b[i] & mask;
+                andn_bits |= ~a[i] & b[i] & mask;
+            }
+            r.rflags = (r.rflags & ~(c.ZF | c.CF | c.OF | c.SF | c.AF | c.PF)) |
+                (if (and_bits == 0) c.ZF else @as(u64, 0)) |
+                (if (andn_bits == 0) c.CF else @as(u64, 0));
+        },
+        .halves => {
+            const sel = struct {
+                fn f(x: [4]u64, y: [4]u64, q: u64) [2]u64 {
+                    return switch (q & 7) {
+                        0 => .{ x[0], x[1] },
+                        1 => .{ x[2], x[3] },
+                        2 => .{ y[0], y[1] },
+                        3 => .{ y[2], y[3] },
+                        else => .{ 0, 0 },
+                    };
+                }
+            }.f;
+            const lo = sel(a, b, imm);
+            const hi = sel(a, b, imm >> 4);
+            r.ymm[dst] = .{ lo[0], lo[1], hi[0], hi[1] };
+        },
+        .perm4x64 => {
+            var out: [4]u64 = .{ 0, 0, 0, 0 };
+            for (0..4) |i| out[i] = b[(imm >> @intCast(i * 2)) & 3];
+            r.ymm[dst] = out;
+        },
+        .permd => {
+            var out: [4]u64 = .{ 0, 0, 0, 0 };
+            for (0..8) |i| setL32(&out, i, getL32(b, getL32(a, i) & 7));
+            r.ymm[dst] = out;
+        },
+        .permilpd => {
+            var out: [4]u64 = .{ 0, 0, 0, 0 };
+            for (0..n64) |i| out[i] = b[(i & ~@as(usize, 1)) + ((imm >> @intCast(i)) & 1)];
+            writeVecOut(r, dst, true, wide, out);
+        },
+        .permilv => {
+            var out: [4]u64 = .{ 0, 0, 0, 0 };
+            if ((imm & 0x100) == 0) {
+                for (0..(if (wide) @as(usize, 2) else 1)) |h| {
+                    const q = h * 4;
+                    for (0..4) |i| setL32(&out, q + i, getL32(a, q + (getL32(b, q + i) & 3)));
+                }
+            } else for (0..n64) |i| {
+                out[i] = a[(i & ~@as(usize, 1)) + ((b[i] >> 1) & 1)];
+            }
+            writeVecOut(r, dst, true, wide, out);
+        },
+        .insertps => {
+            var out = a;
+            setL32(&out, (imm >> 4) & 3, getL32(b, (imm >> 6) & 3));
+            for (0..4) |i| {
+                if ((imm & (@as(u64, 1) << @intCast(i))) != 0) setL32(&out, i, 0);
+            }
+            writeVecOut(r, dst, is_vex, false, out);
+        },
+    }
+    return true;
+}
+
+/// FMA op `op` with every MXCSR exception masked: its memory operand read
+/// as the reference executor reads it (sse_avx.zig readVecBytes), then
+/// jitFma's computation.
+noinline fn execFmaOp(s: c.St, op: Op, next_pc: u64, is_compat: bool) c.Error!void {
+    const is_mem = (op.aux & 0x80) != 0;
+    var buf: [32]u8 = @splat(0);
+    if (is_mem) {
+        const va = try c.checkAccessVa(s, calcEa(s, ops.immediateMemAddress(op, next_pc, is_compat)));
+        switch (ops.fmaBytes(op)) {
+            4 => std.mem.writeInt(u32, buf[0..4], try c.readMem(s, u32, va), .little),
+            8 => std.mem.writeInt(u64, buf[0..8], try c.readMem(s, u64, va), .little),
+            16 => {
+                const x = try c.readMem128(s, va);
+                std.mem.writeInt(u64, buf[0..8], x[0], .little);
+                std.mem.writeInt(u64, buf[8..16], x[1], .little);
+            },
+            else => {
+                const x = try c.readMem256(s, va);
+                for (0..4) |i| std.mem.writeInt(u64, buf[i * 8 ..][0..8], x[i], .little);
+            },
+        }
+    }
+    const vvvv: u64 = (op.imm >> 32) & 0xf;
+    const rm: u64 = if (is_mem) 0 else op.e & 0xf;
+    const meta: u64 = @as(u64, op.d) | (rm << 4) | (vvvv << 8) | (((op.imm >> 40) & 0xff) << 16) | (((op.imm >> 48) & 3) << 24) | (@as(u64, @intFromBool(is_mem)) << 26);
+    _ = jitFma(@intFromPtr(s.r), @intFromPtr(s.m), meta, @intFromPtr(&buf));
+}
+
+/// A vec_f memory operand as compiled code loads it (jit/vec.zig emitMem):
+/// up to 8 bytes splat across the low 128 bits.
+fn splatVecF(v: [4]u64, n: u8) [4]u64 {
+    return switch (n) {
+        4 => blk: {
+            const x = (v[0] & 0xffff_ffff) | (v[0] << 32);
+            break :blk .{ x, x, 0, 0 };
+        },
+        8 => .{ v[0], v[0], 0, 0 },
+        else => v,
+    };
+}
+
 /// The memory operand of vec_m `op` (ops.vecMemOp), zero-extended.
 noinline fn readVecMem(s: c.St, va: u64, op: Op) c.Error![4]u64 {
     const n = ops.vecMemBytes(op);
@@ -648,7 +1034,7 @@ noinline fn execFpX(r: *Regs, op: Op) void {
             } else setL32(&out, 0, so.f32MinMax(r, getL32(out, 0), getL32(b, 0), is_max));
         },
         .fcmp => {
-            const pred: u5 = @truncate((op.imm >> 4) & 7);
+            const pred: u5 = @truncate(op.imm >> 4);
             if (is_f64) {
                 out[0] = if (so.f64Cmp(r, out[0], b[0], pred)) 0xffff_ffff_ffff_ffff else 0;
             } else setL32(&out, 0, if (so.f32Cmp(r, getL32(out, 0), getL32(b, 0), pred)) 0xffff_ffff else 0);
@@ -1406,6 +1792,11 @@ pub fn runOps(
                 const v = readScalar(s, calcEa(s, op), op.sz) catch |err| return accessError(s, err, o, cap);
                 execBitScan(r, op.d, v, op.sz);
             },
+            .bit_m => {
+                const op = o[0];
+                const v = readScalar(s, calcEa(s, ops.immediateMemAddress(op, c.maskVa(r, vpage + op.off + op.len), is_compat)), op.sz) catch |err| return accessError(s, err, o, cap);
+                execBitSrc(r, ops.bitMemOp(op), v);
+            },
             .mulx_m => {
                 const op = o[0];
                 const v = readScalar(s, calcEa(s, op), op.sz) catch |err| return accessError(s, err, o, cap);
@@ -1633,7 +2024,25 @@ pub fn runOps(
             .vec_x => if (ops.isFpX(o[0]) and fpMasked(r)) {
                 execFpX(r, o[0]);
             } else if (genericOp(s, o, first_op, raw_base, vpage, cap)) |res| return res,
-            .fma, .vec_f => if (genericOp(s, o, first_op, raw_base, vpage, cap)) |res| return res,
+            .fma => if (!fpMasked(r)) {
+                if (genericOp(s, o, first_op, raw_base, vpage, cap)) |res| return res;
+            } else {
+                execFmaOp(s, o[0], c.maskVa(r, vpage + o[0].off + o[0].len), is_compat) catch |err| return accessError(s, err, o, cap);
+            },
+            .vec_f => if (!execVecF(r, o[0], r.ymm[@as(u4, @truncate(o[0].e & 0xf))])) {
+                if (genericOp(s, o, first_op, raw_base, vpage, cap)) |res| return res;
+            },
+            .vec_h => {
+                const op = o[0];
+                const va: u64 = if (ops.vh.isMem(op)) calcEa(s, ops.immediateMemAddress(op, c.maskVa(r, vpage + op.off + op.len), is_compat)) else 0;
+                const ran = ops.vh.exec(s, op, va) catch |err| return accessError(s, err, o, cap);
+                if (!ran) {
+                    if (genericOp(s, o, first_op, raw_base, vpage, cap)) |res| return res;
+                } else if (cpu.priv.smc != 0) {
+                    r.rip = c.maskVa(r, vpage + op.off + op.len);
+                    return .{ .next = .side, .op = o, .left = cap };
+                }
+            },
             .mmx => {
                 execMmx(s, o[0]) catch |err| return accessError(s, err, o, cap);
                 if (cpu.priv.smc != 0) {
@@ -1641,7 +2050,20 @@ pub fn runOps(
                     return .{ .next = .side, .op = o, .left = cap };
                 }
             },
-            .vec_m => if (!ops.vecMemIsFp(o[0]) and ops.vecMemIsX(o[0])) {
+            .vec_m => if (ops.vecMemIsF(o[0])) {
+                const op = o[0];
+                const next_pc = c.maskVa(r, vpage + op.off + op.len);
+                const va = c.checkAccessVa(s, calcEa(s, ops.vecMemAddress(op, next_pc, is_compat))) catch |err| return accessError(s, err, o, cap);
+                if ((op.aux & 0x80) != 0 and (va & 15) != 0) {
+                    _ = c.gpf(s);
+                    return .{ .next = .trap, .op = o, .left = cap };
+                }
+                const v = readVecMem(s, va, op) catch |err| return accessError(s, err, o, cap);
+                // (the scratch register, neither s1 nor the destination, is not read)
+                if (!execVecF(r, ops.vecMemOp(op, ops.vecMemScratch(op)), splatVecF(v, ops.vecMemBytes(op)))) {
+                    if (genericOp(s, o, first_op, raw_base, vpage, cap)) |res| return res;
+                }
+            } else if (!ops.vecMemIsFp(o[0]) and ops.vecMemIsX(o[0])) {
                 if (genericOp(s, o, first_op, raw_base, vpage, cap)) |res| return res;
             } else {
                 const op = o[0];
@@ -1914,6 +2336,7 @@ pub fn jitX87(regs_ptr: u64, cpu_ptr: u64, meta: u64, host: u64) callconv(.c) u6
 /// other op, an unmasked MXCSR exception or an interrupt shadow (then the
 /// reference executor runs it). Their effects are jit/emit.zig nativeEffects.
 fn jitScalarFp(s: c.St, op: Op, pc_va: u64) ?u64 {
+    // (also vec_f, FMA and the vec_h forms that write no memory)
     const r = s.r;
     if (!fpMasked(r) or r.interrupt_shadow != 0) return null;
     switch (op.h) {
@@ -1925,7 +2348,35 @@ fn jitScalarFp(s: c.St, op: Op, pc_va: u64) ?u64 {
             if (!ops.isFpX(op)) return null;
             execFpX(r, op);
         },
+        .vec_f => if (!execVecF(r, op, r.ymm[@as(u4, @truncate(op.e & 0xf))])) return null,
+        .fma => execFmaOp(s, op, c.maskVa(r, pc_va +% op.len), r.is_compat != 0) catch {
+            s.m.finishSmc();
+            return 1;
+        },
+        .vec_h => {
+            if (ops.vh.memWrites(ops.vh.kind(op))) return null;
+            const va: u64 = if (ops.vh.isMem(op)) calcEa(s, ops.immediateMemAddress(op, c.maskVa(r, pc_va +% op.len), r.is_compat != 0)) else 0;
+            const ran = ops.vh.exec(s, op, va) catch {
+                s.m.finishSmc();
+                return 1;
+            };
+            if (!ran) return null;
+        },
         .vec_m => {
+            if (ops.vecMemIsF(op)) {
+                const next_pc = c.maskVa(r, pc_va +% op.len);
+                const va = c.checkAccessVa(s, calcEa(s, ops.vecMemAddress(op, next_pc, r.is_compat != 0))) catch {
+                    s.m.finishSmc();
+                    return 1;
+                };
+                if ((op.aux & 0x80) != 0 and (va & 15) != 0) return 1;
+                const v = readVecMem(s, va, op) catch {
+                    s.m.finishSmc();
+                    return 1;
+                };
+                if (!execVecF(r, ops.vecMemOp(op, ops.vecMemScratch(op)), splatVecF(v, ops.vecMemBytes(op)))) return null;
+                return 0;
+            }
             if (!ops.vecMemIsFp(op)) return null;
             const next_pc = c.maskVa(r, pc_va +% op.len);
             // a fault hands back (as jitGeneric's): the decoded tier raises it

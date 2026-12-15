@@ -99,7 +99,7 @@ test "x64 jit fp: scalar SQRT, MIN, MAX, CMP and CVTSI2SS/SD match the reference
         var ms: [2]Machine = .{ try Machine.init(t.allocator, compat), try Machine.init(t.allocator, compat) };
         defer for (&ms) |*m| m.deinit();
         const initial = ms[0].regs;
-        for ([_]bool{ false, true }) |wide| for ([_]bool{ false, true }) |vex| for ([_]u8{ 0x51, 0x5d, 0x5f, 0x2a, 0xc2 }) |opcode| for ([_]bool{ false, true }) |w| for ([_]u8{ 0, 1, 2, 3, 4, 5, 6, 7, 0x0d, 0x4a }) |imm| {
+        for ([_]bool{ false, true }) |wide| for ([_]bool{ false, true }) |vex| for ([_]u8{ 0x51, 0x5d, 0x5f, 0x2a, 0xc2 }) |opcode| for ([_]bool{ false, true }) |w| for ([_]u8{ 0, 1, 2, 3, 4, 5, 6, 7, 0x0d, 0x4a, 0x08, 0x09, 0x0b, 0x0f, 0x13, 0x1c }) |imm| {
             if (w and opcode != 0x2a) continue;
             if (imm != 0 and opcode != 0xc2) continue;
             var code: [8]u8 = undefined;

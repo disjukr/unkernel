@@ -19,9 +19,10 @@ const At = jit.At;
 const Cpu = kwemu.Cpu;
 const W = jc.W;
 
-pub const kinds = [_]H{ .vec_op, .vec_m, .vec_x, .fma, .mmx, .vec_f };
+pub const kinds = [_]H{ .vec_op, .vec_m, .vec_x, .fma, .mmx, .vec_f, .vec_h };
 pub const mmx = @import("mmx.zig");
 const vecf = @import("vecf.zig");
+const vech = @import("vech.zig");
 
 pub const Ext = struct {
     mxcsr_cached: bool = false,
@@ -51,7 +52,7 @@ pub fn supported(o: Op) bool {
 /// The ops of this family that need host SIMD (else generic calls; mmx ops
 /// do not).
 pub fn isSimd(h: H) bool {
-    return h == .vec_op or h == .vec_m or h == .vec_x or h == .fma or h == .vec_f;
+    return h == .vec_op or h == .vec_m or h == .vec_x or h == .fma or h == .vec_f or h == .vec_h;
 }
 
 /// The locations of a vec_op's s2 operand: its register's locals, or
@@ -74,6 +75,7 @@ pub fn usage(o: Op) Use {
     }
     if (o.h == .vec_x) return xUsage(o);
     if (o.h == .vec_f) return vecf.usage(o);
+    if (o.h == .vec_h) return vech.usage(o);
     if (o.h == .fma) {
         const vvvv: u8 = @truncate((o.imm >> 32) & 0xf);
         if ((o.aux & 0x80) != 0) return jit.mem.memAddrUse(o).with(.{ .vread = cm.vbit(o.d) | cm.vbit(vvvv), .vwrite = cm.vbit(o.d) });
@@ -780,6 +782,7 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
     if (o.h == .vec_m) return emitMem(e, o, at);
     if (o.h == .vec_x) return emitX(e, o, at, regSrc(o.e & 0xf));
     if (o.h == .vec_f) return vecf.emit(e, o, at, regSrc(o.e & 0xf));
+    if (o.h == .vec_h) return vech.emit(e, o, at);
     if (o.h == .fma) return emitFma(e, o, at);
     emitKind(e, o, at, regSrc(o.e & 0xf));
 }
@@ -1712,7 +1715,10 @@ fn emitFpX(e: *Emit, o: Op, at: At, k: ops.VecXKind, b: Src) void {
                 else
                     (if (is_max) op_f32_gt else op_f32_lt));
             } else {
-                // no NaN on this path: EQ LT LE UNORD NEQ NLT NLE ORD
+                // no NaN on this path: EQ LT LE UNORD NEQ NLT NLE ORD (VEX's
+                // 8-15 and 16-31 then equal 0-7: NGE is LT, NGT LE, FALSE
+                // UNORD, GE NLT, GT NLE, TRUE ORD; the signalling ones differ
+                // on NaN only)
                 const pred: u8 = @truncate((o.imm >> 4) & 7);
                 if (wide) e.k64(std.math.maxInt(u64)) else e.k32(-1);
                 if (wide) e.k64(0) else e.k32(0);

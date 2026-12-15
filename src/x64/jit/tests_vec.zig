@@ -581,12 +581,12 @@ test "x64 jit vec: further integer kinds with a memory operand at every alignmen
 
 test "x64 jit vec: generic vector calls between compiled ops keep every register" {
     defer freePool();
-    // Compiled PADDD/VPADDD around generic DPPS, BLENDVPS (xmm0),
-    // VPERMILPS, PHMINPOSUW, a PTEST (flags, all state) and a MOVMSKPS
-    // (GPR write, all state) on the same registers.
+    // Compiled PADDD/VPADDD around a generic VSQRTSS (VEX.L=1), BLENDVPS
+    // (xmm0), VPERMILPS, PHMINPOSUW, a PTEST (flags, all state) and a
+    // MOVMSKPS (GPR write, all state) on the same registers.
     const seq = [_][]const u8{
         &.{ 0x66, 0x0f, 0xfe, 0xca }, // paddd xmm1, xmm2
-        &.{ 0x66, 0x0f, 0x3a, 0x40, 0xca, 0xf1 }, // dpps xmm1, xmm2, 0xf1
+        &.{ 0xc5, 0xf6, 0x51, 0xca }, // vsqrtss xmm1, xmm1, xmm2 (VEX.L=1)
         &.{ 0x66, 0x0f, 0xfe, 0xd1 }, // paddd xmm2, xmm1
         &.{ 0x66, 0x0f, 0x38, 0x14, 0xd9 }, // blendvps xmm3, xmm1, xmm0
         &.{ 0xc5, 0xe5, 0xfe, 0xc3 }, // vpaddd ymm0, ymm3, ymm3
