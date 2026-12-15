@@ -35,6 +35,10 @@ const Form = struct {
     mem_only: bool = false,
     /// a GPR reg operand (PMOVMSKB, PEXTRW)
     gpr_reg: bool = false,
+    /// 0F 38 or 0F 3A: the escape byte after 0F
+    map: u8 = 0,
+    /// a generic op that compiled code runs itself (mmx.genericForm)
+    compiled: bool = false,
 };
 
 const forms = [_]Form{
@@ -109,6 +113,32 @@ const forms = [_]Form{
     .{ .op = 0xc4, .imm = 2, .gpr = true, .kind = .pinsrw, .reg_only = true },
     .{ .op = 0xc4, .imm = 0xfd, .gpr = true, .kind = .pinsrw, .reg_only = true },
     .{ .op = 0xe7, .kind = .movntq, .mem_only = true },
+    .{ .map = 0x38, .op = 0x00, .kind = null, .compiled = true },
+    .{ .map = 0x38, .op = 0x01, .kind = null, .compiled = true },
+    .{ .map = 0x38, .op = 0x02, .kind = null, .compiled = true },
+    .{ .map = 0x38, .op = 0x03, .kind = null, .compiled = true },
+    .{ .map = 0x38, .op = 0x04, .kind = null, .compiled = true },
+    .{ .map = 0x38, .op = 0x05, .kind = null, .compiled = true },
+    .{ .map = 0x38, .op = 0x06, .kind = null, .compiled = true },
+    .{ .map = 0x38, .op = 0x07, .kind = null, .compiled = true },
+    .{ .map = 0x38, .op = 0x08, .kind = null, .compiled = true },
+    .{ .map = 0x38, .op = 0x09, .kind = null, .compiled = true },
+    .{ .map = 0x38, .op = 0x0a, .kind = null, .compiled = true },
+    .{ .map = 0x38, .op = 0x0b, .kind = null, .compiled = true },
+    .{ .map = 0x38, .op = 0x1c, .kind = null, .compiled = true },
+    .{ .map = 0x38, .op = 0x1d, .kind = null, .compiled = true },
+    .{ .map = 0x38, .op = 0x1e, .kind = null, .compiled = true },
+    .{ .map = 0x3a, .op = 0x0f, .imm = 0, .kind = null, .compiled = true },
+    .{ .map = 0x3a, .op = 0x0f, .imm = 3, .kind = null, .compiled = true },
+    .{ .map = 0x3a, .op = 0x0f, .imm = 8, .kind = null, .compiled = true },
+    .{ .map = 0x3a, .op = 0x0f, .imm = 9, .kind = null, .compiled = true },
+    .{ .map = 0x3a, .op = 0x0f, .imm = 15, .kind = null, .compiled = true },
+    .{ .map = 0x3a, .op = 0x0f, .imm = 16, .kind = null, .compiled = true },
+    .{ .map = 0x3a, .op = 0x0f, .imm = 255, .kind = null, .compiled = true },
+    .{ .op = 0x70, .imm = 0x1b, .kind = null, .compiled = true, .mem_only = true },
+    .{ .op = 0x70, .imm = 0xc6, .kind = null, .compiled = true, .mem_only = true },
+    .{ .op = 0xc4, .imm = 1, .kind = null, .compiled = true, .mem_only = true },
+    .{ .op = 0xc4, .imm = 6, .kind = null, .compiled = true, .mem_only = true },
     .{ .op = 0x2a, .kind = null }, // CVTPI2PS: generic
     .{ .op = 0xf7, .kind = null, .reg_only = true }, // MASKMOVQ: generic
     .{ .op = 0x73, .reg = 6, .imm = 1, .kind = .psllq_i, .reg_only = true },
@@ -151,8 +181,13 @@ fn encode(buf: []u8, f: Form, rm: ?u4, compat: bool) usize {
         n += 1;
     }
     buf[n] = 0x0f;
-    buf[n + 1] = f.op;
-    n += 2;
+    n += 1;
+    if (f.map != 0) {
+        buf[n] = f.map;
+        n += 1;
+    }
+    buf[n] = f.op;
+    n += 1;
     if (rm) |r| {
         buf[n] = 0xc0 | (@as(u8, f.reg) << 3) | @as(u8, r & 7);
         n += 1;
@@ -202,7 +237,10 @@ test "x64 jit mmx: MMX forms decode to mmx ops, others stay generic" {
                 std.debug.print("{x} compat={}: {s}\n", .{ buf[0..n], compat, @tagName(o.h) });
                 return error.TestUnexpectedResult;
             }
-        } else try t.expect(o.h != .mmx);
+        } else {
+            try t.expect(o.h != .mmx);
+            try t.expectEqual(f.compiled, @import("mmx.zig").genericForm(o) != null);
+        }
     };
     try t.expectEqual(xops.H.mmx, decodeBytes(&.{ 0x0f, 0x77 }, false).?.h);
     // prefixed (SSE) forms, LOCK, 16-bit addressing and memory immediate
@@ -368,7 +406,7 @@ test "x64 jit mmx: register forms match the reference with x87 state and interle
         if (compat and (rm >= 8 or f.w)) continue;
         // RBX, RSI, RDI and RCX belong to the loop
         if (f.gpr and (rm == 3 or rm == 1)) continue;
-        if (f.mem_only or f.kind == null) continue;
+        if (f.mem_only or (f.kind == null and !f.compiled)) continue;
         var g = f;
         if (!f.reg_only) g.reg = reg else if (reg != 2) continue;
         var code: [48]u8 = undefined;
@@ -396,7 +434,7 @@ test "x64 jit mmx: memory forms match the reference at every alignment, page spl
     };
     var seed: u64 = 0x33_0002;
     for ([_]bool{ false, true }) |compat| for (scs, 0..) |sc, si| for (forms, 0..) |f, fi| for (0..mixes.len) |mix| {
-        if (f.reg_only or (compat and f.w) or f.kind == null) continue;
+        if (f.reg_only or (compat and f.w) or (f.kind == null and !f.compiled)) continue;
         if (mix == 2 or mix == 4) continue;
         var code: [48]u8 = undefined;
         const n = loopCode(&code, f, null, compat, mix);

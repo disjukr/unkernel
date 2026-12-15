@@ -585,3 +585,154 @@ fn simdAlu(e: *Emit, k: MmxKind) void {
         else => unreachable,
     }
 }
+
+// ---- MMX forms that stay generic ops in the decoded tier ------------------
+//
+// The SSSE3 MMX forms, PALIGNR and the memory forms of PSHUFW and PINSRW
+// carry an immediate or a map no mmx op encodes: compiled code recognises
+// them from the generic op's packing (as jit/x87.zig does x87 forms) and
+// runs them as mmx ops are run.
+
+pub const GKind = enum { ssse3, palignr, pshufw_m, pinsrw_m };
+
+pub const GForm = struct {
+    kind: GKind,
+    op: u8,
+    /// the MMX register of the reg field
+    d: u8,
+    /// the r/m MMX register (register forms)
+    rm: u8,
+    mem: bool,
+};
+
+pub fn genericForm(o: Op) ?GForm {
+    if (o.h != .generic) return null;
+    const zero: [16]u8 = @splat(0);
+    const insn = ops.unpackGeneric(o, &zero) orelse return null;
+    if (insn.is_vex or insn.p_66 or insn.p_f2 or insn.p_f3 or insn.p_lock or !insn.has_modrm) return null;
+    const mem = !insn.isReg();
+    if (mem and (insn.addr_size == 16 or ops.memOperand(insn, 0) == null)) return null;
+    const kind: GKind = switch (insn.map) {
+        .of38 => if (insn.op <= 0x0b or (insn.op >= 0x1c and insn.op <= 0x1e)) .ssse3 else return null,
+        .of3a => if (insn.op == 0x0f) .palignr else return null,
+        .of => if (mem and insn.op == 0x70) .pshufw_m else if (mem and insn.op == 0xc4) .pinsrw_m else return null,
+        else => return null,
+    };
+    return .{ .kind = kind, .op = insn.op, .d = insn.regField() & 7, .rm = insn.rmField() & 7, .mem = mem };
+}
+
+pub fn genericUsage(o: Op) ?Use {
+    const f = genericForm(o) orelse return null;
+    if (!f.mem) return .{};
+    const zero: [16]u8 = @splat(0);
+    return jit.mem.memAddrUse(ops.memOperand(ops.unpackGeneric(o, &zero).?, 0).?).with(.{ .flags_read = true });
+}
+
+/// Whether form `f` runs compiled on this CPU (the SSSE3 forms are #UD
+/// without SSSE3; changing the ISA drops the compiled blocks).
+pub fn genericSupported(f: GForm, isa: u64) bool {
+    return f.kind != .ssse3 and f.kind != .palignr or isa & state.featureBit(.ssse3) != 0;
+}
+
+pub fn emitGeneric(e: *Emit, o: Op, at: At, f: GForm, raw: [*]const u8) void {
+    const insn = ops.unpackGeneric(o, raw).?;
+    const imm: u8 = @truncate(insn.imm);
+    // the second operand into l_b
+    if (f.mem) {
+        var next = jit.branch.stripKey(jit.nextPc(o, at.pc));
+        if (e.x.is_compat) next &= 0xffff_ffff;
+        jit.mem.loadScalar(e, ops.memOperand(insn, next).?, at, if (f.kind == .pinsrw_m) 2 else 8);
+    } else loadMm(e, f.rm);
+    e.set(l_b);
+    switch (f.kind) {
+        .pshufw_m => {
+            e.k64(0);
+            for (0..4) |i| {
+                const sel: u6 = @intCast((imm >> @intCast(i * 2)) & 3);
+                e.get(l_b);
+                if (sel != 0) {
+                    e.k64(@as(u64, sel) * 16);
+                    e.op(W.i64_shr_u);
+                }
+                e.k64(0xffff);
+                e.op(W.i64_and);
+                if (i != 0) {
+                    e.k64(i * 16);
+                    e.op(W.i64_shl);
+                }
+                e.op(W.i64_or);
+            }
+        },
+        .pinsrw_m => {
+            const sh: u6 = @intCast(@as(u64, imm & 3) * 16);
+            loadMm(e, f.d);
+            e.k64(~(@as(u64, 0xffff) << sh));
+            e.op(W.i64_and);
+            e.get(l_b);
+            if (sh != 0) {
+                e.k64(sh);
+                e.op(W.i64_shl);
+            }
+            e.op(W.i64_or);
+        },
+        .palignr => {
+            // the low 64 bits of (dst:src) >> 8 * imm
+            const n: u64 = imm;
+            if (n >= 16) {
+                e.k64(0);
+            } else if (n >= 8) {
+                loadMm(e, f.d);
+                if (n > 8) {
+                    e.k64((n - 8) * 8);
+                    e.op(W.i64_shr_u);
+                }
+            } else if (n == 0) {
+                e.get(l_b);
+            } else {
+                e.get(l_b);
+                e.k64(n * 8);
+                e.op(W.i64_shr_u);
+                loadMm(e, f.d);
+                e.k64(64 - n * 8);
+                e.op(W.i64_shl);
+                e.op(W.i64_or);
+            }
+        },
+        .ssse3 => {
+            loadMm(e, f.d);
+            e.set(l_a);
+            if (e.simd and (f.op == 0x00 or (f.op >= 0x1c and f.op <= 0x1e))) {
+                if (f.op == 0x00) {
+                    // PSHUFB: index bits 2-0, or 0 with bit 7
+                    splat(e, l_a);
+                    splat(e, l_b);
+                    cm.k128(e, 0x8787_8787_8787_8787, 0x8787_8787_8787_8787);
+                    e.vop(cm.S.v128_and);
+                    e.vop(cm.S.i8x16_swizzle);
+                } else {
+                    splat(e, l_b);
+                    e.vop(switch (f.op) {
+                        0x1c => i8x16_abs,
+                        0x1d => i16x8_abs,
+                        else => i32x4_abs,
+                    });
+                }
+                lane0(e);
+            } else {
+                e.get(l_a);
+                e.get(l_b);
+                e.k64(f.op);
+                e.k64(0);
+                e.callTable(@intFromPtr(&opexec.jitMmxSsse3));
+            }
+        },
+    }
+    e.set(l_a);
+    writeMm(e, f.d, l_a);
+    enterMmx(e);
+    if (at.k + 1 == at.b.n) e.exit(jit.nextPc(o, at.pc), jc.code_done);
+}
+
+const i8x16_abs = 0x60;
+const i16x8_abs = 0x80;
+const i32x4_abs = 0xa0;

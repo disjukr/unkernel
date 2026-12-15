@@ -20,7 +20,7 @@ const Cpu = kwemu.Cpu;
 const W = jc.W;
 
 pub const kinds = [_]H{ .vec_op, .vec_m, .vec_x, .fma, .mmx, .vec_f };
-const mmx = @import("mmx.zig");
+pub const mmx = @import("mmx.zig");
 const vecf = @import("vecf.zig");
 
 pub const Ext = struct {

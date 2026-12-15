@@ -693,6 +693,12 @@ pub fn jitMmxAlu(a: u64, b: u64, opcode: u64, _: u64) callconv(.c) u64 {
     return (sse.execIntAluVec(@truncate(opcode), .{ a, 0, 0, 0 }, .{ b, 0, 0, 0 }, 8) orelse unreachable)[0];
 }
 
+/// Compiled code's SSSE3 MMX op (0F 38 `opcode`): sse_avx.zig execSsse3 on
+/// 64-bit lanes, as the reference.
+pub fn jitMmxSsse3(a: u64, b: u64, opcode: u64, _: u64) callconv(.c) u64 {
+    return (sse.execSsse3(@truncate(opcode), .{ a, 0, 0, 0 }, .{ b, 0, 0, 0 }, 8) orelse unreachable)[0];
+}
+
 /// MMX op `op` (ops.mmxDecode) as the reference executor (sse_avx.zig
 /// execMmx): a memory operand is read or written before any register
 /// changes, so a fault changes nothing; then every op but EMMS makes all

@@ -159,7 +159,7 @@ pub fn usage(o: Op) Use {
         .mem => mem.usage(o),
         .branch => branch.usage(o),
         .vec => vec.usage(o),
-        .none => if (o.h == .cross) crossUse(o) else x87.usage(o) orelse .{},
+        .none => if (o.h == .cross) crossUse(o) else x87.usage(o) orelse vec.mmx.genericUsage(o) orelse .{},
         .intx => intx.usage(o),
     };
 }
@@ -273,6 +273,14 @@ pub fn emitOp(e: *Emit, o: Op, k: usize, pc: u64, b: *const Block, self_loop: bo
         }
         const raw: [*]const u8 = @ptrCast(ops(e.cpu(), b).ptr + b.n);
         return x87.emit(e, o, at, f, raw + cur_raw_off);
+    };
+    if (o.h == .generic and e.table) if (vec.mmx.genericForm(o)) |f| if (vec.mmx.genericSupported(f, e.cpu().priv.x64.isa)) {
+        if (e.x.stale.any()) {
+            reload(e);
+            e.x.stale = .{};
+        }
+        const raw: [*]const u8 = @ptrCast(ops(e.cpu(), b).ptr + b.n);
+        return vec.mmx.emitGeneric(e, o, at, f, raw + cur_raw_off);
     };
     if ((fam == .none and o.h != .cross) or (is_simd_op and !e.simd)) {
         if (e.table) {
