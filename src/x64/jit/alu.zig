@@ -176,13 +176,13 @@ pub fn usage(o: Op) Use {
                     // The product uses the lazy flags' locals.
                     .flags_read = true,
                 },
-                .andn, .bzhi => .{
+                .andn, .bzhi, .bextr => .{
                     .read = cm.xbit(o.e >> 4) | cm.xbit(o.e & 0xf),
                     .write = cm.gprCodeBit(o.d),
                     .flags_read = true,
                     .flags_write = true,
                 },
-                .shlx, .shrx, .sarx => .{
+                .shlx, .shrx, .sarx, .pdep, .pext => .{
                     .read = cm.xbit(o.e >> 4) | cm.xbit(o.e & 0xf),
                     .write = cm.gprCodeBit(o.d),
                 },
@@ -1777,11 +1777,139 @@ fn emitIncDec(e: *Emit, o: Op) void {
     e.x.alu.cf_kept = true;
 }
 
+/// BEXTR (opexec.zig execBitSrc): (src >> start) & ((1 << len) - 1), 0
+/// when start >= the size; ZF from the result, CF and OF clear.
+fn emitBextr(e: *Emit, o: Op, src: u32) void {
+    exactNow(e);
+    const size: u64 = o.sz;
+    const m = widthMask(o.sz);
+    // lt0 start, lt1 length, lt2 result (src read before any write)
+    e.get(cm.localGpr(o.e >> 4));
+    e.set(lt1);
+    e.get(lt1);
+    e.k64(0xff);
+    e.op(W.i64_and);
+    e.set(lt0);
+    e.get(lt1);
+    e.k64(8);
+    e.op(W.i64_shr_u);
+    e.k64(0xff);
+    e.op(W.i64_and);
+    e.set(lt1);
+    e.get(src);
+    e.k64(m);
+    e.op(W.i64_and);
+    e.get(lt0);
+    e.op(W.i64_shr_u);
+    e.k64(std.math.maxInt(u64));
+    e.k64(1);
+    e.get(lt1);
+    e.op(W.i64_shl);
+    e.k64(1);
+    e.op(W.i64_sub);
+    e.get(lt1);
+    e.k64(64);
+    e.op(W.i64_ge_u);
+    e.op(W.select);
+    e.op(W.i64_and);
+    e.k64(0);
+    e.get(lt0);
+    e.k64(size);
+    e.op(W.i64_lt_u);
+    e.op(W.select);
+    e.tee(lt2);
+    e.set(cm.localGpr(o.d));
+
+    e.get(cm.l_rflags);
+    e.k64(~(state.CF | state.OF | state.ZF));
+    e.op(W.i64_and);
+    e.get(lt2);
+    e.op(W.i64_eqz);
+    e.op(W.i64_ext_u);
+    e.k64(6);
+    e.op(W.i64_shl);
+    e.op(W.i64_or);
+    e.set(cm.l_rflags);
+}
+
+/// PDEP / PEXT (opexec.zig execBitSrc): a loop over the mask's set bits.
+fn emitDepExt(e: *Emit, o: Op, src: u32) void {
+    const bk: ops.BitKind = @enumFromInt(o.aux);
+    const m = widthMask(o.sz);
+    // lt0 the source, lt1 the mask left, lt2 the moving bit, lt3 the result
+    e.get(cm.localGpr(o.e >> 4));
+    e.k64(m);
+    e.op(W.i64_and);
+    e.set(lt0);
+    e.get(src);
+    e.k64(m);
+    e.op(W.i64_and);
+    e.set(lt1);
+    e.k64(1);
+    e.set(lt2);
+    e.k64(0);
+    e.set(lt3);
+    e.open(W.block, W.void_t);
+    e.open(W.loop, W.void_t);
+    e.get(lt1);
+    e.op(W.i64_eqz);
+    e.op(W.br_if);
+    e.uleb(1);
+    e.get(lt3);
+    // PDEP: the mask's lowest bit if the source's moving bit is set;
+    // PEXT: the moving bit if the source has the mask's lowest bit
+    if (bk == .pdep) {
+        e.get(lt1);
+        e.k64(0);
+        e.get(lt1);
+        e.op(W.i64_sub);
+        e.op(W.i64_and);
+        e.k64(0);
+        e.get(lt0);
+        e.get(lt2);
+    } else {
+        e.get(lt2);
+        e.k64(0);
+        e.get(lt0);
+        e.get(lt1);
+        e.k64(0);
+        e.get(lt1);
+        e.op(W.i64_sub);
+        e.op(W.i64_and);
+    }
+    e.op(W.i64_and);
+    e.k64(0);
+    e.op(W.i64_ne);
+    e.op(W.select);
+    e.op(W.i64_or);
+    e.set(lt3);
+    e.get(lt2);
+    e.k64(1);
+    e.op(W.i64_shl);
+    e.set(lt2);
+    e.get(lt1);
+    e.get(lt1);
+    e.k64(1);
+    e.op(W.i64_sub);
+    e.op(W.i64_and);
+    e.set(lt1);
+    e.op(W.br);
+    e.uleb(0);
+    e.close();
+    e.close();
+    e.get(lt3);
+    e.set(cm.localGpr(o.d));
+}
+
 fn emitBit(e: *Emit, o: Op) void {
+    emitBitSrc(e, o, cm.localGpr(o.e & 0xf));
+}
+
+/// bit_r `o` with its r/m source in local `src` (bit_m: the memory operand).
+pub fn emitBitSrc(e: *Emit, o: Op, src: u32) void {
     const bk: ops.BitKind = @enumFromInt(o.aux);
     const is_32 = o.sz == 32;
     const s1_reg: u8 = o.e >> 4;
-    const s2_reg: u8 = o.e & 0xf;
     switch (bk) {
         .bswap => {
             e.get(cm.localGpr(o.d));
@@ -1824,7 +1952,7 @@ fn emitBit(e: *Emit, o: Op) void {
         },
         .popcnt => {
             exactNow(e);
-            e.get(cm.localGpr(o.e));
+            e.get(src);
             if (is_32) {
                 e.op(W.i32_wrap);
                 e.op(W.i32_popcnt);
@@ -1848,7 +1976,7 @@ fn emitBit(e: *Emit, o: Op) void {
         },
         .lzcnt, .tzcnt => {
             exactNow(e);
-            e.get(cm.localGpr(o.e));
+            e.get(src);
             if (is_32) {
                 e.k64(0xffff_ffff);
                 e.op(W.i64_and);
@@ -1884,7 +2012,7 @@ fn emitBit(e: *Emit, o: Op) void {
             e.get(cm.localGpr(s1_reg));
             e.k64(std.math.maxInt(u64));
             e.op(W.i64_xor);
-            e.get(cm.localGpr(s2_reg));
+            e.get(src);
             e.op(W.i64_and);
             if (is_32) {
                 e.k64(0xffff_ffff);
@@ -1910,7 +2038,9 @@ fn emitBit(e: *Emit, o: Op) void {
             e.op(W.i64_or);
             e.set(cm.l_rflags);
         },
-        .mulx => emitMulx(e, o.d, o.e >> 4, cm.localGpr(s2_reg), o.sz),
+        .mulx => emitMulx(e, o.d, o.e >> 4, src, o.sz),
+        .bextr => emitBextr(e, o, src),
+        .pdep, .pext => emitDepExt(e, o, src),
         .bzhi => {
             // res = src & (index < size ? (1 << index) - 1 : ~0), CF when
             // index >= size (opexec.zig execBit).
@@ -1919,7 +2049,7 @@ fn emitBit(e: *Emit, o: Op) void {
             e.k64(0xff);
             e.op(W.i64_and);
             e.set(lt0);
-            e.get(cm.localGpr(s2_reg));
+            e.get(src);
             e.k64(1);
             e.get(lt0);
             e.op(W.i64_shl);
@@ -1961,7 +2091,7 @@ fn emitBit(e: *Emit, o: Op) void {
             e.set(cm.l_rflags);
         },
         .shlx, .shrx, .sarx => {
-            e.get(cm.localGpr(s2_reg));
+            e.get(src);
             if (is_32) {
                 e.op(W.i32_wrap);
                 e.get(cm.localGpr(s1_reg));
@@ -1975,7 +2105,7 @@ fn emitBit(e: *Emit, o: Op) void {
             e.set(cm.localGpr(o.d));
         },
         .rorx => {
-            e.get(cm.localGpr(o.e));
+            e.get(src);
             if (is_32) {
                 e.op(W.i32_wrap);
                 e.k32(@intCast(o.imm & 31));
@@ -1989,7 +2119,7 @@ fn emitBit(e: *Emit, o: Op) void {
         },
         .blsi, .blsmsk, .blsr => {
             exactNow(e);
-            e.get(cm.localGpr(o.e));
+            e.get(src);
             if (is_32) {
                 e.k64(0xffff_ffff);
                 e.op(W.i64_and);

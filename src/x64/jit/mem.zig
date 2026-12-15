@@ -38,6 +38,7 @@ pub const kinds = [_]H{
     .setcc_m,
     .mulx_m,
     .bscan_m,
+    .bit_m,
 };
 
 /// The member's coalesced TLB checks (`planMember`).
@@ -54,7 +55,7 @@ const lt0 = cm.l_mem;
 pub fn supported(o: Op) bool {
     return switch (o.h) {
         .lea_m, .load_u, .load_s, .store_r, .store_i, .push_r, .push_m, .pop_r, .alu_m, .alu_mem, .unary_m, .imul_m, .mul_m => true,
-        .cmov_m, .setcc_m, .mulx_m, .bscan_m => true,
+        .cmov_m, .setcc_m, .mulx_m, .bscan_m, .bit_m => true,
         .load_v, .store_v => true,
         .atomic => true,
         else => false,
@@ -202,6 +203,15 @@ pub fn usage(o: Op) Use {
         .setcc_m => memAddrUse(o).with(.{ .flags_read = true }),
         .bscan_m => memAddrUse(o).with(.{ .read = cm.xbit(o.d & 15), .write = cm.xbit(o.d & 15), .flags_read = true, .flags_write = true }),
         .mulx_m => memAddrUse(o).with(.{ .read = cm.xbit(state.RDX), .write = cm.xbit(o.d & 15) | cm.xbit(o.d >> 4), .flags_read = true }),
+        .bit_m => blk: {
+            // the bit_r form's registers, its r/m source aside (the access reads RFLAGS.AC)
+            var u = jit.alu.usage(ops.bitMemOp(o));
+            u.read &= ~cm.xbit(0);
+            const op = ops.bitMemOp(o);
+            if (ops.bitHasS1(@enumFromInt(op.aux))) u.read |= cm.xbit(op.e >> 4);
+            u.flags_read = true;
+            break :blk memAddrUse(o).with(u);
+        },
         else => unreachable,
     };
 }
@@ -626,6 +636,12 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
             loadScalar(e, o, at, o.sz >> 3);
             e.set(b);
             jit.alu.emitBitScan(e, o.d, b, o.sz);
+        },
+        .bit_m => {
+            const b = cm.l_u + 3;
+            loadScalar(e, ops.immediateMemAddress(o, jit.branch.stripKey(at.pc) +% o.len, e.x.is_compat), at, o.sz >> 3);
+            e.set(b);
+            jit.alu.emitBitSrc(e, ops.bitMemOp(o), b);
         },
         .mulx_m => {
             const b = cm.l_u + 3;
@@ -1410,6 +1426,7 @@ fn descOf(o: Op, pc: u64, compat: bool) ?Desc {
         .store_r => operandDesc(o, compat, @as(u64, 1) << @as(u2, @truncate(o.aux >> 6)), true),
         .store_i => operandDesc(ops.immediateMemAddress(o, next, compat), compat, o.sz >> 3, true),
         .alu_m, .mul_m, .cmov_m, .mulx_m, .bscan_m => operandDesc(o, compat, o.sz >> 3, false),
+        .bit_m => operandDesc(ops.immediateMemAddress(o, next, compat), compat, o.sz >> 3, false),
         .imul_m => operandDesc(if (o.aux & 0x80 != 0) ops.immediateMemAddress(o, next, compat) else o, compat, o.sz >> 3, false),
         .setcc_m => operandDesc(o, compat, 1, true),
         .alu_mem => blk: {

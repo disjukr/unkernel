@@ -13,8 +13,10 @@
 // L << 6 | the kind, imm (and aux, its low byte) the kind's parameter of at
 // most 12 bits. A kind that reads its r/m operand as s2 only takes memory
 // operands as vec_m (ops.zig vecMemDecode, vec_m imm bit 57).
-// The decoded tier runs vec_f through the reference executor (opexec.zig
-// genericOp); compiled code without wasm SIMD calls opexec.jitGeneric.
+// The decoded tier runs vec_f as the reference executor computes it
+// (opexec.zig execVecF; a float kind with an MXCSR exception unmasked
+// through the reference executor); compiled code without wasm SIMD calls
+// opexec.jitGeneric.
 const std = @import("std");
 const d = @import("decode.zig");
 const ops = @import("ops.zig");

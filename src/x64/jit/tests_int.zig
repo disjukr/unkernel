@@ -334,3 +334,72 @@ test "x64 jit int: string instructions between compiled ops keep registers and f
         if (jc.enabled) try t.expectEqual(@as(u64, 0), ms[0].cpu.priv.jit.fails);
     }
 }
+
+/// BMI1, BMI2, POPCNT, LZCNT and TZCNT: EAX (EDX: VEX.vvvv) from ESI or
+/// [rbx+8], 32 and 64 bits (VEX.W also in compatibility mode).
+const bmi_forms = [_]Form{
+    f(&.{ 0xf3, 0x0f, 0xb8, 0xc6 }, .bit_r),             f(&.{ 0xf3, 0x0f, 0xb8, 0x43, 0x08 }, .bit_m),
+    fw(&.{ 0xf3, 0x48, 0x0f, 0xb8, 0x43, 0x08 }, .bit_m), f(&.{ 0xf3, 0x0f, 0xbc, 0x43, 0x08 }, .bit_m),
+    f(&.{ 0xf3, 0x0f, 0xbd, 0x43, 0x08 }, .bit_m),       fw(&.{ 0xf3, 0x48, 0x0f, 0xbd, 0x43, 0x08 }, .bit_m),
+    fw(&.{ 0xf3, 0x48, 0x0f, 0xbc, 0x43, 0x08 }, .bit_m),
+    // ANDN, BLSR, BLSMSK, BLSI, BZHI, PEXT, PDEP, BEXTR, SHLX, SARX, SHRX, RORX
+    f(&.{ 0xc4, 0xe2, 0x68, 0xf2, 0x43, 0x08 }, .bit_m), f(&.{ 0xc4, 0xe2, 0xe8, 0xf2, 0x43, 0x08 }, .bit_m),
+    f(&.{ 0xc4, 0xe2, 0x68, 0xf3, 0x4b, 0x08 }, .bit_m), f(&.{ 0xc4, 0xe2, 0x68, 0xf3, 0x53, 0x08 }, .bit_m),
+    f(&.{ 0xc4, 0xe2, 0xe8, 0xf3, 0x5b, 0x08 }, .bit_m), f(&.{ 0xc4, 0xe2, 0x68, 0xf3, 0x5b, 0x08 }, .bit_m),
+    f(&.{ 0xc4, 0xe2, 0x68, 0xf5, 0x43, 0x08 }, .bit_m), f(&.{ 0xc4, 0xe2, 0xe8, 0xf5, 0x43, 0x08 }, .bit_m),
+    f(&.{ 0xc4, 0xe2, 0x6a, 0xf5, 0x43, 0x08 }, .bit_m), f(&.{ 0xc4, 0xe2, 0xea, 0xf5, 0x43, 0x08 }, .bit_m),
+    f(&.{ 0xc4, 0xe2, 0x6b, 0xf5, 0x43, 0x08 }, .bit_m), f(&.{ 0xc4, 0xe2, 0xeb, 0xf5, 0x43, 0x08 }, .bit_m),
+    f(&.{ 0xc4, 0xe2, 0x68, 0xf7, 0x43, 0x08 }, .bit_m), f(&.{ 0xc4, 0xe2, 0xe8, 0xf7, 0x43, 0x08 }, .bit_m),
+    f(&.{ 0xc4, 0xe2, 0x69, 0xf7, 0x43, 0x08 }, .bit_m), f(&.{ 0xc4, 0xe2, 0xea, 0xf7, 0x43, 0x08 }, .bit_m),
+    f(&.{ 0xc4, 0xe2, 0x6b, 0xf7, 0x43, 0x08 }, .bit_m), f(&.{ 0xc4, 0xe2, 0xeb, 0xf7, 0x43, 0x08 }, .bit_m),
+    f(&.{ 0xc4, 0xe3, 0x7b, 0xf0, 0x43, 0x08, 0x05 }, .bit_m), f(&.{ 0xc4, 0xe3, 0xfb, 0xf0, 0x43, 0x08, 0x3d }, .bit_m),
+    // the register forms new with bit_m: PEXT, PDEP, BEXTR (and the
+    // source register as the destination)
+    f(&.{ 0xc4, 0xe2, 0x6a, 0xf5, 0xc6 }, .bit_r), f(&.{ 0xc4, 0xe2, 0xeb, 0xf5, 0xc6 }, .bit_r),
+    f(&.{ 0xc4, 0xe2, 0x68, 0xf7, 0xc6 }, .bit_r), f(&.{ 0xc4, 0xe2, 0xe8, 0xf7, 0xc6 }, .bit_r),
+    f(&.{ 0xc4, 0xe2, 0x6b, 0xf5, 0xf6 }, .bit_r), f(&.{ 0xc4, 0xe2, 0x6a, 0xf5, 0xd6 }, .bit_r),
+    f(&.{ 0xc4, 0xe2, 0x68, 0xf7, 0xd6 }, .bit_r),
+};
+
+test "x64 jit int: BMI, POPCNT, LZCNT and TZCNT memory forms match the reference at page splits and faults" {
+    defer freePool();
+    const Sc = struct { addr: u64, next: bool, writable: bool = true };
+    const scs = [_]Sc{
+        .{ .addr = 0x20010, .next = true },
+        .{ .addr = 0x20023, .next = true },
+        .{ .addr = 0x20ff8, .next = true },
+        .{ .addr = 0x20ff8, .next = false },
+        .{ .addr = 0x30010, .next = false },
+        .{ .addr = 0x20010, .next = false, .writable = false },
+    };
+    // EDX: a BEXTR control or a PDEP/PEXT source in range (else random)
+    const pre_bextr = [_]u8{ 0x81, 0xe2, 0x3f, 0x3f, 0x00, 0x00 }; // and edx, 0x3f3f
+    var seed: u64 = 0x1e_0b01;
+    for ([_]bool{ false, true }) |compat| for (scs) |sc| for (bmi_forms) |form| for ([_][]const u8{ &.{}, &pre_bextr }) |pre| for (0..2) |_| {
+        if (compat and form.w) continue;
+        seed +%= 0x9e37_79b9;
+        try checkForm(form, compat, pre, sc.addr, sc.next, sc.writable, seed, 6, 3);
+    };
+}
+
+test "x64 jit int: BMI memory forms stay compiled in a loop" {
+    if (!jc.enabled) return;
+    defer freePool();
+    for (bmi_forms) |form| {
+        if (form.h != .bit_m) continue;
+        var buf: [64]u8 = undefined;
+        const c = loopCode(&buf, &.{}, form.b, false);
+        freePool();
+        const ms = try pair(false, true, true);
+        for (ms) |*m| setup(m, buf[0..c.n], 0x20010, true, true, 0x77, 400, 0);
+        ms[0].cpu.budget = 100_000;
+        const a = xrun.run(ms[0].cpu, &ms[0].regs);
+        ms[1].cpu.budget = 100_000;
+        const b = xrun.runRef(ms[1].cpu, &ms[1].regs);
+        try expectSame(&ms[0], &ms[1], a, b);
+        if (ms[0].cpu.priv.jit.handbacks > 2) {
+            std.debug.print("form {x}: {} hand-backs\n", .{ form.b, ms[0].cpu.priv.jit.handbacks });
+            return error.TestUnexpectedResult;
+        }
+    }
+}
