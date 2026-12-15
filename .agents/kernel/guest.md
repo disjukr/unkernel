@@ -487,12 +487,14 @@ layer: boot to a prompt 0.25 s (Alpine) and 0.32 s (Debian) from
   root's overlay, on which overlay2 cannot put its upper layers:
   `/data/distros/debian/docker` with a data disk (a `kw-overlay discard`
   keeps it), else a tmpfs on `/var/lib/docker`. The runtime is
-  `/usr/local/libexec/kw-docker-runtime`: crun after two edits of the
+  `/usr/local/libexec/kw-docker-runtime`: crun after three edits of the
   bundle's config.json, one rule allowing every device (the device
   cgroup is a BPF program, the UP kernel has no bpf(2), and crun goes on
-  without it when no rule denies; runc adds rules of its own and fails) and no
+  without it when no rule denies; runc adds rules of its own and fails), no
   empty `blockIO` (crun then wants the io controller; the UP kernel's
-  cgroup2 has only pids). So containers can open any device node they
+  cgroup2 has only pids), and x86_64, x86 and `arch_prctl` in the default
+  seccomp profile, so that amd64 and 386 images run (`--platform`; x64.md).
+  So containers can open any device node they
   make, and Docker drops `--memory` with a warning. The SMP kernel (2 or
   more CPUs) has a bpf(2) for device filters and the cpuset, cpu and memory controllers
   (config.md); Docker has not been run on it. On the default bridge, `-p` publishes
