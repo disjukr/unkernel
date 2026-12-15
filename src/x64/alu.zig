@@ -515,21 +515,27 @@ pub fn execShift(s: c.St, insn: d.Insn, next_rip: u64) c.Error!c.Exit {
         0xd0, 0xd1 => 1,
         else => @truncate(s.r.gpr[c.RCX] & 0xff),
     };
-    const mask_cnt: u8 = if (size == 64) 63 else 31;
-    const count = raw_cnt & mask_cnt;
     const kind: u3 = @truncate((insn.modrm >> 3) & 7);
     // (a write access even with a count of 0)
     const old_val = try readRmForWrite(s, insn, next_rip, size);
-    if (count == 0) {
-        try writeRm(s, insn, next_rip, size, old_val);
-        return .next;
-    }
+    const res = shiftResult(s.r.rflags, kind, size, raw_cnt, old_val);
+    try writeRm(s, insn, next_rip, size, res.v);
+    s.r.rflags = res.f;
+    return .next;
+}
+
+/// Group 2 (C0/C1/D0-D3) /kind of the size-bit value `old_val` by the
+/// unmasked count `raw_cnt`: the result and the flags (`rflags` with CF, OF
+/// and, for shifts, SZAP replaced; unchanged for a masked count of 0).
+pub fn shiftResult(rflags: u64, kind: u3, size: u8, raw_cnt: u8, old_val: u64) struct { v: u64, f: u64 } {
+    const mask_cnt: u8 = if (size == 64) 63 else 31;
+    const count = raw_cnt & mask_cnt;
+    if (count == 0) return .{ .v = old_val, .f = rflags };
     const m = widthMask(size);
     const sb = signBit(size);
-    const bits: u7 = @intCast(size);
     var v = old_val & m;
-    var cf = (s.r.rflags & c.CF) != 0;
-    var of = (s.r.rflags & c.OF) != 0;
+    var cf = (rflags & c.CF) != 0;
+    var of = (rflags & c.OF) != 0;
     switch (kind) {
         0 => {
             const c_mod = count % size;
@@ -608,8 +614,7 @@ pub fn execShift(s: c.St, insn: d.Insn, next_rip: u64) c.Error!c.Exit {
             }
         },
     }
-    try writeRm(s, insn, next_rip, size, v);
-    var f = s.r.rflags;
+    var f = rflags;
     if (kind >= 4) {
         f &= ~(c.CF | c.OF | c.SF | c.ZF | c.PF | c.AF);
         if (cf) f |= c.CF;
@@ -622,9 +627,7 @@ pub fn execShift(s: c.St, insn: d.Insn, next_rip: u64) c.Error!c.Exit {
         if (cf) f |= c.CF;
         if (count == 1 and of) f |= c.OF;
     }
-    _ = bits;
-    s.r.rflags = f;
-    return .next;
+    return .{ .v = v, .f = f };
 }
 
 pub fn execShldShrd(s: c.St, insn: d.Insn, next_rip: u64) c.Error!c.Exit {
@@ -678,7 +681,7 @@ fn mulSigned64(a: u64, b: u64) struct { hi: u64, lo: u64 } {
     return .{ .hi = hi, .lo = p.lo };
 }
 
-fn divmod128(hi_in: u64, lo_in: u64, den: u64) ?struct { q: u64, r: u64 } {
+pub fn divmod128(hi_in: u64, lo_in: u64, den: u64) ?struct { q: u64, r: u64 } {
     if (den == 0 or hi_in >= den) return null;
     var rem = hi_in;
     var lo = lo_in;
@@ -698,7 +701,7 @@ fn divmod128(hi_in: u64, lo_in: u64, den: u64) ?struct { q: u64, r: u64 } {
     return .{ .q = q, .r = rem };
 }
 
-fn idiv128(hi_in: u64, lo_in: u64, d_in: u64) ?struct { q: u64, r: u64 } {
+pub fn idiv128(hi_in: u64, lo_in: u64, d_in: u64) ?struct { q: u64, r: u64 } {
     if (d_in == 0) return null;
     const neg_num = (hi_in >> 63) != 0;
     const neg_den = (d_in >> 63) != 0;
@@ -773,6 +776,15 @@ pub fn execGrp3(s: c.St, insn: d.Insn, next_rip: u64) c.Error!c.Exit {
             const res = subWithBorrow(s.r, 0, val, 0, size);
             try writeRm(s, insn, next_rip, size, res);
         },
+        else => return mulDivAcc(s, sub, size, val),
+    }
+    return .next;
+}
+
+/// Group 3 /4-/7 (MUL, IMUL, DIV, IDIV) of rAX (and rDX) by the size-bit
+/// operand `val`; #DE for a zero divisor or a quotient that does not fit.
+pub fn mulDivAcc(s: c.St, sub: u3, size: u8, val: u64) c.Exit {
+    switch (sub) {
         4 => {
             const a = c.getGpr(s.r, c.RAX, size, false);
             if (size == 8) {
@@ -888,6 +900,7 @@ pub fn execGrp3(s: c.St, insn: d.Insn, next_rip: u64) c.Error!c.Exit {
                 s.r.gpr[c.RDX] = dm.r;
             }
         },
+        else => unreachable,
     }
     return .next;
 }

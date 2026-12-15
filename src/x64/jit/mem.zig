@@ -97,6 +97,14 @@ pub fn storeOperand(e: *Emit, o: Op, at: At, size: u64) u64 {
     return access(e, o, at, memorySegment(o), size, true, 0);
 }
 
+/// The checks of an access of `size` bytes at the address in l_va, made by
+/// the caller (segment `segment`): leaves the host address on the stack.
+pub fn accessVa(e: *Emit, at: At, segment: u8, size: u64, writing: bool) void {
+    segmentCheck(e, at, segment, size, writing);
+    alignmentCheck(e, at, size);
+    e.tlbCheck(at.k, at.pc, if (writing) jc.tlb_w_off else jc.tlb_r_off, size);
+}
+
 /// The checks of an access of `size` bytes at memory operand `a` (segment
 /// `segment`, a write if `writing`): leaves the host address on the stack
 /// and returns the offset the access adds to it. Op k's plan may take the

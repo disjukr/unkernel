@@ -4,6 +4,7 @@
 const std = @import("std");
 const c = @import("state.zig");
 const d = @import("decode.zig");
+const intops = @import("intops.zig");
 
 pub const H = enum(u8) {
     nop = 0,
@@ -99,6 +100,19 @@ pub const H = enum(u8) {
     /// operand, the memory operand as alu_m's (aux, imm); aux the count of
     /// an immediate shift.
     mmx,
+    // Integer forms of intops.zig (jit/intx.zig), laid out there.
+    muldiv_r,
+    muldiv_m,
+    shift_m,
+    rc_r,
+    sign_fill,
+    bt_r,
+    bt_m,
+    push_i,
+    leave,
+    movbe_m,
+    xchg_rr,
+    flag_op,
 };
 
 /// The MMX instructions compiled code runs (jit/mmx.zig); the decoded tier
@@ -404,7 +418,7 @@ inline fn sextVal(v: u64, bits: u8) u64 {
     };
 }
 
-inline fn gpr8Code(reg: u4, has_rex: bool) u8 {
+pub inline fn gpr8Code(reg: u4, has_rex: bool) u8 {
     if (!has_rex and reg >= 4 and reg < 8) return 16 + (@as(u8, reg) - 4);
     return reg;
 }
@@ -413,7 +427,7 @@ inline fn hasFeat(isa: u64, f: c.Feature) bool {
     return (c.implemented & c.featureBit(f) != 0) and (isa & c.featureBit(f) != 0);
 }
 
-const MemEnc = struct {
+pub const MemEnc = struct {
     e: u8,
     idx_seg: u8,
     disp: u64,
@@ -443,7 +457,7 @@ pub fn memSegment(o: Op) u8 {
     return if (base == 4 or base == 5 or base == 12 or base == 13) 3 else 4;
 }
 
-fn encodeMem(insn: d.Insn, next_raw: u64, is_lea: bool) ?MemEnc {
+pub fn encodeMem(insn: d.Insn, next_raw: u64, is_lea: bool) ?MemEnc {
     if (!insn.has_modrm or insn.isReg() or insn.addr_size == 16 or insn.p_lock) return null;
     const m = insn.mod();
     const rm = insn.modrm & 7;
@@ -1798,6 +1812,7 @@ pub fn decode(insn: d.Insn, pc: u64, off: u16, raw_off: u16, isa: u64) Dec {
         }
     }
 
+    if (intops.decode(insn, next_raw, off, isa)) |dec| return dec;
     if (vecXDecode(insn, isa, off)) |dec| return dec;
     if (fpXDecode(insn, isa, off)) |dec| return dec;
     if (fmaDecode(insn, pc, isa, off)) |dec| return dec;
