@@ -2172,6 +2172,18 @@ fn fbstp(s: c.St, va: u64, rm: u32) c.Error!void {
     popSt(s.r);
 }
 
+/// The tag word FSTENV and FSAVE store: empty as kept, every other register
+/// classified from its contents (MMX instructions and FLDENV leave tags
+/// that need not match the contents).
+pub fn fullTagWord(r: *const c.Regs) u16 {
+    var tw: u16 = 0;
+    for (0..8) |i| {
+        const t: u16 = if ((r.fpu_tw >> @intCast(i * 2)) & 3 == 3) 3 else classifyTag(r.st[i].sig, r.st[i].exp);
+        tw |= t << @intCast(i * 2);
+    }
+    return tw;
+}
+
 fn fstenv(s: c.St, va: u64, is_16: bool) c.Error!void {
     const step: u64 = if (is_16) 2 else 4;
     try s.m.probe(va, .write);
@@ -2179,7 +2191,7 @@ fn fstenv(s: c.St, va: u64, is_16: bool) c.Error!void {
     if (is_16) {
         try c.writeMemNoAlign(s, u16, va, s.r.fpu_cw);
         try c.writeMemNoAlign(s, u16, va +% 2, s.r.fpu_sw);
-        try c.writeMemNoAlign(s, u16, va +% 4, s.r.fpu_tw);
+        try c.writeMemNoAlign(s, u16, va +% 4, fullTagWord(s.r));
         try c.writeMemNoAlign(s, u16, va +% 6, @truncate(s.r.fpu_rip));
         try c.writeMemNoAlign(s, u16, va +% 8, s.r.cs);
         try c.writeMemNoAlign(s, u16, va +% 10, @truncate(s.r.fpu_rdp));
@@ -2187,7 +2199,7 @@ fn fstenv(s: c.St, va: u64, is_16: bool) c.Error!void {
     } else {
         try c.writeMemNoAlign(s, u32, va, s.r.fpu_cw);
         try c.writeMemNoAlign(s, u32, va +% 4, s.r.fpu_sw);
-        try c.writeMemNoAlign(s, u32, va +% 8, s.r.fpu_tw);
+        try c.writeMemNoAlign(s, u32, va +% 8, fullTagWord(s.r));
         try c.writeMemNoAlign(s, u32, va +% 12, @truncate(s.r.fpu_rip));
         try c.writeMemNoAlign(s, u32, va +% 16, @as(u32, s.r.cs) | (@as(u32, s.r.fpu_fop) << 16));
         try c.writeMemNoAlign(s, u32, va +% 20, @truncate(s.r.fpu_rdp));
