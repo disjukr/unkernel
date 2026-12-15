@@ -1805,9 +1805,10 @@ const inline_kinds = [_]H{
     // mem.zig
     .lea_m,     .load_u,  .load_s,   .store_r,  .store_i,    .push_r,    .push_m,
     .pop_r,     .load_v,  .store_v,  .alu_m,    .alu_mem,    .unary_m,   .imul_m,
-    .mul_m,     .atomic,  .cmov_m,   .setcc_m,  .mulx_m,     .bscan_m,
+    .mul_m,     .atomic,  .cmov_m,   .setcc_m,  .mulx_m,     .bscan_m,   .bit_m,
     // vec.zig
-    .vec_op,    .vec_m,   .vec_x,    .fma,      .mmx,        .vec_f,
+    // (jitVecH only looks entries up; LDMXCSR is inline)
+    .vec_op,    .vec_m,   .vec_x,    .fma,      .mmx,        .vec_f,     .vec_h,
     // intx.zig (jitDiv128 takes values only)
     .muldiv_r,  .muldiv_m, .shift_m, .rc_r,     .sign_fill,  .bt_r,      .bt_m,
     .push_i,    .leave,   .movbe_m,  .xchg_rr,  .flag_op,
