@@ -443,6 +443,13 @@ pub fn memSegment(o: Op) u8 {
     return if (base == 4 or base == 5 or base == 12 or base == 13) 3 else 4;
 }
 
+/// The memory operand of `insn` as alu_m's (e, aux, imm), for compiled code
+/// that runs a generic op's form itself (jit/x87.zig); null if none.
+pub fn memOperand(insn: d.Insn, next_raw: u64) ?Op {
+    const me = encodeMem(insn, next_raw, false) orelse return null;
+    return .{ .h = .alu_m, .e = me.e, .aux = me.idx_seg, .len = insn.len, .imm = me.disp };
+}
+
 fn encodeMem(insn: d.Insn, next_raw: u64, is_lea: bool) ?MemEnc {
     if (!insn.has_modrm or insn.isReg() or insn.addr_size == 16 or insn.p_lock) return null;
     const m = insn.mod();

@@ -1852,6 +1852,33 @@ pub fn jitGeneric(regs_ptr: u64, cpu_ptr: u64, meta: u64, pc_va: u64) callconv(.
     }
 }
 
+/// An x87 instruction from compiled code (jit/x87.zig), with all x87
+/// exceptions masked (so none is pending) and its memory operand checked:
+/// meta bits 0-7 the opcode, 8-15 ModR/M; `host` the operand's host
+/// address (a memory form, x87.isMemoryData) or 0. Runs it as x87.exec
+/// does but for FIP, FOP and FDP, which the caller stores. Returns 1,
+/// changing nothing, for an unmasked exception or FISTTP without SSE3 (the
+/// decoded tier then runs it); else 0.
+pub fn jitX87(regs_ptr: u64, cpu_ptr: u64, meta: u64, host: u64) callconv(.c) u64 {
+    const r: *Regs = @ptrFromInt(@as(usize, @intCast(regs_ptr)));
+    const cpu: *Cpu = @ptrFromInt(@as(usize, @intCast(cpu_ptr)));
+    if ((r.fpu_cw & 0x3f) != 0x3f) return 1;
+    const op: u8 = @truncate(meta);
+    const modrm: u8 = @truncate(meta >> 8);
+    if (modrm < 0xc0) {
+        const reg: u3 = @truncate(modrm >> 3);
+        if (reg == 1 and (op == 0xdb or op == 0xdd or op == 0xdf) and !c.has(.{ .r = r, .h = &cpu.priv.hart, .m = cpu }, .sse3)) return 1;
+        r.fpu_sw &= ~@as(u16, 0x200);
+        const p: [*]u8 = @ptrFromInt(@as(usize, @intCast(host)));
+        const done = x87.memData(x87.HostMem, .{ .p = p }, r, op, reg) catch unreachable;
+        std.debug.assert(done);
+    } else {
+        const ok = x87.regOp(r, op, modrm);
+        std.debug.assert(ok);
+    }
+    return 0;
+}
+
 /// The scalar float ops a JIT without wasm SIMD calls jitGeneric for (fp_s
 /// vec_op, scalar float vec_x and vec_m), run as the decoded tier runs them
 /// instead of decoding them again: jitGeneric's result, or null for any
