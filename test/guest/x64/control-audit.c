@@ -17,8 +17,15 @@ static void flags_audit(void) {
         printf("popf-flags: requested=%lx observed=%lx\n",(unsigned long)bits[i],(unsigned long)(observed & 0x3d7000));
     }
 }
-int main(void) {
+// With an argument ("amd", x64-test.mjs on an AMD host), leaves out what AMD
+// CPUs lack and kwemu does as Intel: m16:64 far pointers (REX.W FF /3) and
+// VEX.W1 VPEXTRD outside long mode.
+int main(int argc,char **argv) {
+    (void)argv;
     uintptr_t before,inside,after;
+#ifdef __x86_64__
+    if(argc<2) {
+#endif
 #ifdef __x86_64__
     struct { uint64_t ip;uint16_t cs; } __attribute__((packed)) ptr;
     __asm__ volatile("mov %%cs,%0; lea 1f(%%rip),%%rax; mov %%rax,%1; mov %%rsp,%2; lcallq *%3; jmp 2f; "
@@ -32,6 +39,7 @@ int main(void) {
 #endif
     printf("far-call: stack=%lu restored=%u\n",(unsigned long)(before-inside),before==after);
 #ifdef __x86_64__
+    }
     uint64_t syscall_rcx, syscall_r11, syscall_expected;
     __asm__ volatile("pushq $0x202; popfq; lea 6f(%%rip),%2; mov $39,%%eax; syscall; "
         "6: mov %%rcx,%0; mov %%r11,%1"
@@ -67,9 +75,11 @@ int main(void) {
  printf("movd-w1-load=%016llx\n",(unsigned long long)got);
  __asm__ volatile("movdqu %1,%%xmm0; .byte 0xc4,0xe1,0xf9,0x7e,0x00" : "+m"(dest) : "m"(source),"a"(&dest) : "xmm0","memory");
  printf("movd-w1-store=%016llx\n",(unsigned long long)dest);
+ if(sizeof(void*)==8||argc<2) {
  dest=0xa5a5a5a5a5a5a5a5ull;
  __asm__ volatile("movdqu %1,%%xmm0; .byte 0xc4,0xe3,0xf9,0x16,0x00,0x01" : "+m"(dest) : "m"(source),"a"(&dest) : "xmm0","memory");
  printf("pextrd-w1-store=%016llx\n",(unsigned long long)dest);
+ }
     flags_audit();
     return 0;
 }

@@ -66,6 +66,10 @@ const caseFlags = {
   "rng-audit": ["rdrand", "rdseed"],
 };
 
+// Guests that leave out, given the argument "amd", what an AMD CPU does
+// otherwise than Intel's, which kwemu follows.
+const amdGuests = new Set(["edgetest", "control-audit", "x87-fp-audit"]);
+
 /** Why this host cannot be the reference at all, or null. */
 function hostUnsupported() {
   if (process.platform !== "linux" || process.arch !== "x64")
@@ -79,6 +83,14 @@ function hostFlags() {
     return line ? new Set(line.slice(line.indexOf(":") + 1).trim().split(/\s+/)) : null;
   } catch {
     return null;
+  }
+}
+
+function hostIsAmd() {
+  try {
+    return /^vendor_id\s*:\s*(AuthenticAMD|HygonGenuine)$/m.test(readFileSync("/proc/cpuinfo", "utf8"));
+  } catch {
+    return false;
   }
 }
 
@@ -197,7 +209,9 @@ if (!isMainThread) {
   // Skip what this host cannot run as the reference.
   const unsupported = hostUnsupported();
   const flags = unsupported ? null : hostFlags();
+  const amd = hostIsAmd();
   for (const c of cases) {
+    if (amd && amdGuests.has(c.guest)) c.args = ["amd"];
     if (unsupported) c.skip = unsupported;
     else if (flags) {
       const missing = [...v3Flags, ...(caseFlags[c.guest] ?? [])].filter((f) => !flags.has(f));
