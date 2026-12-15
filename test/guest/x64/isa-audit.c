@@ -129,6 +129,29 @@ static void pextrw_mm(void) {
                      : "=r"(x) : "m"(b) : "mm1");
     out[0] = x; out[1] = out[2] = out[3] = 0;
 }
+static void pinsrw_mm_r(void) {
+    __asm__ volatile("movq %1, %%mm0; pinsrw $2, %k2, %%mm0; movq %%mm0, %0; emms"
+                     : "=m"(out[0]) : "m"(a[0]), "r"((uint32_t)b[0]) : "mm0");
+    out[1] = out[2] = out[3] = 0;
+}
+static void pshufw_mm_r(void) { MM("pshufw $0x1b, %%mm1, %%mm0"); }
+static void pshufw_mm_m(void) { MM("pshufw $0x9c, %2, %%mm0"); }
+static void pmovmskb_mm(void) {
+    uint32_t x;
+    __asm__ volatile("movq %1, %%mm1; pmovmskb %%mm1, %0; emms"
+                     : "=r"(x) : "m"(b) : "mm1");
+    out[0] = x; out[1] = out[2] = out[3] = 0;
+}
+/* An SSSE3 MMX form is an MMX instruction: no tag empty, TOS 0 (FSW and
+   which tags are empty; the stored tags' classes are left out). */
+static void pshufb_mm_tags(void) {
+    uint16_t env[14];
+    __asm__ volatile("fninit; fld1; fld1; movq %1, %%mm0; movq %2, %%mm1; pshufb %%mm1, %%mm0; fnstenv %0; emms"
+                     : "=m"(env) : "m"(a[0]), "m"(b[0]) : "mm0", "mm1", "st", "st(1)");
+    unsigned empty = 0;
+    for (unsigned i = 0; i < 8; ++i) empty |= ((env[4] >> 2 * i & 3) == 3) << i;
+    out[0] = (uint64_t)empty << 16 | env[2]; out[1] = out[2] = out[3] = 0;
+}
 static void movntq_mm(void) {
     __asm__ volatile("movq %1, %%mm0; movntq %%mm0, %0; sfence; emms"
                      : "=m"(out[0]) : "m"(a) : "mm0", "memory");
@@ -243,6 +266,8 @@ static const struct form forms[] = {
     IMM_VALUES(IMM_ENTRIES, mpsadbw) IMM_VALUES(ALIGN_ENTRIES, palignr)
     SHIFT_OPS(SHIFT_ENTRIES)
     ENTRY(pinsrw_mm) ENTRY(pextrw_mm) ENTRY(movntq_mm)
+    ENTRY(pinsrw_mm_r) ENTRY(pshufw_mm_r) ENTRY(pshufw_mm_m) ENTRY(pmovmskb_mm)
+    ENTRY(pshufb_mm_tags)
     ENTRY(vmovss_store_reg) ENTRY(vmovsd_store_reg)
     STRING_OPS(STRING_ENTRIES)
     UNPACK_QUAD_OPS(SIMD_ENTRIES)

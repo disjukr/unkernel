@@ -2,7 +2,9 @@
 // Copyright (C) 2026 Pooya Parsa
 //
 // MMX ops (ops.MmxKind) in compiled code, on 64-bit integers: no host SIMD
-// needed. The MMX registers are the x87 significands, which compiled code
+// needed. The ops SWAR does badly (saturating, multiplying, comparing,
+// packing ops; execIntAluVec's rows) use v128 with host SIMD and else call
+// opexec.jitMmxAlu, the reference's own code. The MMX registers are the x87 significands, which compiled code
 // never keeps in locals: each op reads and writes the CPU state in memory,
 // so MMX, x87 and generic ops interleave in any order. As the reference
 // (sse_avx.zig execMmx, x87.setMm): a written register's exponent becomes
@@ -14,6 +16,7 @@ const ops = @import("../ops.zig");
 const state = @import("../state.zig");
 const jc = @import("../../emu/jitcore.zig");
 const jit = @import("emit.zig");
+const opexec = @import("../opexec.zig");
 const cm = @import("common.zig");
 const Op = ops.Op;
 const MmxKind = ops.MmxKind;
@@ -49,8 +52,9 @@ pub fn usage(o: Op) Use {
     // A memory operand may hand back, which needs the flags.
     if (ops.mmxIsMem(o)) return jit.mem.memAddrUse(o).with(.{ .flags_read = true });
     return switch (k) {
-        .movd_in, .movq_in => .{ .read = cm.xbit(o.e) },
+        .movd_in, .movq_in, .pinsrw => .{ .read = cm.xbit(o.e) },
         .movd_out, .movq_out => .{ .write = cm.xbit(o.e) },
+        .pmovmskb, .pextrw => .{ .write = cm.xbit(o.d) },
         else => .{},
     };
 }
@@ -116,6 +120,11 @@ fn topBits(bytes: u8) u64 {
 pub fn emit(e: *Emit, o: Op, at: At) void {
     const k = ops.mmxKind(o);
     const mem = ops.mmxIsMem(o);
+    if (@intFromEnum(k) > @intFromEnum(MmxKind.emms) and !e.simd and !e.table) switch (k) {
+        .pshufw, .pmovmskb, .pextrw, .pinsrw, .movntq => {},
+        // needs jitMmxAlu
+        else => return e.handBack(at.k, at.pc),
+    };
     switch (k) {
         .emms => {
             base(e);
@@ -154,6 +163,89 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
         .mov_load => {
             source(e, o, at, l_a);
             writeMm(e, o.d, l_a);
+        },
+        .pshufw => {
+            e.k64(0);
+            for (0..4) |i| {
+                const sel: u6 = @intCast((o.aux >> @intCast(i * 2)) & 3);
+                loadMm(e, o.e);
+                if (sel != 0) {
+                    e.k64(@as(u64, sel) * 16);
+                    e.op(W.i64_shr_u);
+                }
+                e.k64(0xffff);
+                e.op(W.i64_and);
+                if (i != 0) {
+                    e.k64(i * 16);
+                    e.op(W.i64_shl);
+                }
+                e.op(W.i64_or);
+            }
+            e.set(l_a);
+            writeMm(e, o.d, l_a);
+        },
+        .pmovmskb => {
+            loadMm(e, o.e);
+            e.k64(7);
+            e.op(W.i64_shr_u);
+            e.k64(0x0101_0101_0101_0101);
+            e.op(W.i64_and);
+            e.k64(0x0102_0408_1020_4080);
+            e.op(W.i64_mul);
+            e.k64(56);
+            e.op(W.i64_shr_u);
+            e.set(cm.localGpr(o.d));
+        },
+        .pextrw => {
+            loadMm(e, o.e);
+            if (o.aux & 3 != 0) {
+                e.k64(@as(u64, o.aux & 3) * 16);
+                e.op(W.i64_shr_u);
+            }
+            e.k64(0xffff);
+            e.op(W.i64_and);
+            e.set(cm.localGpr(o.d));
+        },
+        .pinsrw => {
+            const sh: u6 = @intCast(@as(u64, o.aux & 3) * 16);
+            loadMm(e, o.d);
+            e.k64(~(@as(u64, 0xffff) << sh));
+            e.op(W.i64_and);
+            e.get(cm.localGpr(o.e));
+            e.k64(0xffff);
+            e.op(W.i64_and);
+            if (sh != 0) {
+                e.k64(sh);
+                e.op(W.i64_shl);
+            }
+            e.op(W.i64_or);
+            e.set(l_a);
+            writeMm(e, o.d, l_a);
+        },
+        .psraw_i, .psrad_i => {
+            const word = k == .psraw_i;
+            const n: u64 = @min(o.aux, @as(u64, if (word) 15 else 31));
+            loadMm(e, o.e);
+            e.set(l_a);
+            if (e.simd) {
+                splat(e, l_a);
+                e.k32(@intCast(n));
+                e.vop(if (word) cm.S.i16x8_shr_s else cm.S.i32x4_shr_s);
+                lane0(e);
+            } else {
+                e.get(l_a);
+                e.k64(n);
+                e.k64(if (word) 0xe1 else 0xe2);
+                e.k64(0);
+                e.callTable(@intFromPtr(&opexec.jitMmxAlu));
+            }
+            e.set(l_a);
+            writeMm(e, o.e, l_a);
+        },
+        .movntq => {
+            const off = jit.mem.storeOperand(e, o, at, 8);
+            loadMm(e, o.d);
+            e.mem(W.i64_store, 0, off);
         },
         .mov_store => {
             if (mem) {
@@ -308,11 +400,188 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
                     e.op(W.i64_and);
                     e.op(W.i64_or);
                 },
-                else => unreachable,
+                else => if (e.simd) simdAlu(e, k) else {
+                    e.get(l_a);
+                    e.get(l_b);
+                    e.k64(ops.mmxAluOpcode(k).?);
+                    e.k64(0);
+                    e.callTable(@intFromPtr(&opexec.jitMmxAlu));
+                },
             }
             e.set(l_a);
             writeMm(e, o.d, l_a);
         },
     }
     enterMmx(e);
+}
+
+// SIMD opcodes cm.S does not name
+const i8x16_narrow_i16x8_s = 0x65;
+const i8x16_narrow_i16x8_u = 0x66;
+const i16x8_narrow_i32x4_s = 0x85;
+const i8x16_avgr_u = 0x7b;
+const i16x8_avgr_u = 0x9b;
+const i16x8_extadd_pairwise_i8x16_u = 0x7d;
+const i32x4_extadd_pairwise_i16x8_u = 0x7f;
+const i16x8_mul = 0x95;
+const i32x4_extmul_low_i16x8_s = 0xbc;
+const i32x4_extmul_low_i16x8_u = 0xbe;
+const i64x2_add = 0xce;
+
+/// The i64 in `l` in both lanes of a v128.
+fn splat(e: *Emit, l: u32) void {
+    e.get(l);
+    e.vop(cm.S.i64x2_splat);
+}
+
+fn lane0(e: *Emit) void {
+    e.vop(cm.S.i64x2_extract_lane);
+    e.op(0);
+}
+
+/// v128 lane 0 l_a, lane 1 l_b: packs narrow it as one source.
+fn pair(e: *Emit) void {
+    splat(e, l_a);
+    e.get(l_b);
+    e.vop(cm.S.i64x2_replace_lane);
+    e.op(1);
+}
+
+/// The 64-bit result of two-operand op `k` of l_a and l_b, on host SIMD.
+fn simdAlu(e: *Emit, k: MmxKind) void {
+    const S = cm.S;
+    const lanewise: ?u32 = switch (k) {
+        .pcmpgtb => S.i8x16_gt_s,
+        .pcmpgtw => S.i16x8_gt_s,
+        .pcmpgtd => S.i32x4_gt_s,
+        .pcmpeqb => S.i8x16_eq,
+        .pcmpeqw => S.i16x8_eq,
+        .pcmpeqd => S.i32x4_eq,
+        .pmullw => i16x8_mul,
+        .psubusb => S.i8x16_sub_sat_u,
+        .psubusw => S.i16x8_sub_sat_u,
+        .psubsb => S.i8x16_sub_sat_s,
+        .psubsw => S.i16x8_sub_sat_s,
+        .paddusb => S.i8x16_add_sat_u,
+        .paddusw => S.i16x8_add_sat_u,
+        .paddsb => S.i8x16_add_sat_s,
+        .paddsw => S.i16x8_add_sat_s,
+        .pminub => S.i8x16_min_u,
+        .pmaxub => S.i8x16_max_u,
+        .pminsw => S.i16x8_min_s,
+        .pmaxsw => S.i16x8_max_s,
+        .pavgb => i8x16_avgr_u,
+        .pavgw => i16x8_avgr_u,
+        // the four products' 32-bit pair sums: lanes 0 and 1
+        .pmaddwd => S.i32x4_dot_i16x8_s,
+        else => null,
+    };
+    if (lanewise) |v| {
+        splat(e, l_a);
+        splat(e, l_b);
+        e.vop(v);
+        return lane0(e);
+    }
+    switch (k) {
+        .punpcklbw, .punpckhbw, .punpcklwd, .punpckhwd => {
+            // bytes of a (0-7) and b (16-23) interleaved
+            const from: u8 = if (k == .punpckhbw or k == .punpckhwd) 4 else 0;
+            const wide = k == .punpcklwd or k == .punpckhwd;
+            var perm: [16]u8 = undefined;
+            for (0..8) |i| {
+                const unit: u8 = if (wide) 2 else 1;
+                const n: u8 = @intCast(i);
+                const pairs = n / (2 * unit);
+                const which = (n / unit) & 1;
+                perm[i] = from + pairs * unit + n % unit + which * 16;
+                perm[i + 8] = perm[i];
+            }
+            splat(e, l_a);
+            splat(e, l_b);
+            e.vop(S.i8x16_shuffle);
+            e.ops(&perm);
+            lane0(e);
+        },
+        .packsswb, .packuswb, .packssdw => {
+            pair(e);
+            cm.k128(e, 0, 0);
+            e.vop(switch (k) {
+                .packsswb => i8x16_narrow_i16x8_s,
+                .packuswb => i8x16_narrow_i16x8_u,
+                else => i16x8_narrow_i32x4_s,
+            });
+            lane0(e);
+        },
+        .pmulhw, .pmulhuw => {
+            splat(e, l_a);
+            splat(e, l_b);
+            e.vop(if (k == .pmulhw) i32x4_extmul_low_i16x8_s else i32x4_extmul_low_i16x8_u);
+            cm.k128(e, 0, 0);
+            e.vop(S.i8x16_shuffle);
+            e.ops(&.{ 2, 3, 6, 7, 10, 11, 14, 15, 2, 3, 6, 7, 10, 11, 14, 15 });
+            lane0(e);
+        },
+        .psadbw => {
+            // |a - b| per byte, summed: bytes 0-3 in lane 0, 4-7 in lane 1
+            splat(e, l_a);
+            splat(e, l_b);
+            e.vop(S.i8x16_sub_sat_u);
+            splat(e, l_b);
+            splat(e, l_a);
+            e.vop(S.i8x16_sub_sat_u);
+            e.vop(S.v128_or);
+            e.vop(i16x8_extadd_pairwise_i8x16_u);
+            e.vop(i32x4_extadd_pairwise_i16x8_u);
+            e.vop(S.i32x4_extract_lane);
+            e.op(0);
+            e.op(W.i64_ext_u);
+            splat(e, l_a);
+            splat(e, l_b);
+            e.vop(S.i8x16_sub_sat_u);
+            splat(e, l_b);
+            splat(e, l_a);
+            e.vop(S.i8x16_sub_sat_u);
+            e.vop(S.v128_or);
+            e.vop(i16x8_extadd_pairwise_i8x16_u);
+            e.vop(i32x4_extadd_pairwise_i16x8_u);
+            e.vop(S.i32x4_extract_lane);
+            e.op(1);
+            e.op(W.i64_ext_u);
+            e.op(W.i64_add);
+        },
+        .psrlw, .psrld, .psllw, .pslld => {
+            // a count past the lane width clears the register
+            const width: u64 = if (k == .psrlw or k == .psllw) 16 else 32;
+            splat(e, l_a);
+            e.get(l_b);
+            e.op(W.i32_wrap);
+            e.vop(switch (k) {
+                .psrlw => S.i16x8_shr_u,
+                .psllw => S.i16x8_shl,
+                .psrld => S.i32x4_shr_u,
+                else => S.i32x4_shl,
+            });
+            lane0(e);
+            e.k64(0);
+            e.get(l_b);
+            e.k64(width);
+            e.op(W.i64_lt_u);
+            e.op(W.select);
+        },
+        .psraw, .psrad => {
+            // a count past the lane width fills with the sign
+            const max: u64 = if (k == .psraw) 15 else 31;
+            splat(e, l_a);
+            e.get(l_b);
+            e.k64(max);
+            e.get(l_b);
+            e.k64(max);
+            e.op(W.i64_lt_u);
+            e.op(W.select);
+            e.op(W.i32_wrap);
+            e.vop(if (k == .psraw) S.i16x8_shr_s else S.i32x4_shr_s);
+            lane0(e);
+        },
+        else => unreachable,
+    }
 }

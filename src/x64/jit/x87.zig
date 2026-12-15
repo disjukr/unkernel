@@ -18,7 +18,12 @@
 //   path accepts; anything else (special operands, stack faults, other
 //   precision or rounding where the fast path needs them) and all other
 //   forms call opexec.jitX87, which runs the reference's own code for the
-//   form (x87.memData, x87.regOp) on the operand's host address.
+//   form (x87.memData, x87.regOp) on the operand's host address. The fast
+//   path has the loads (FLD, FILD m16/m32/m64, constants 0 and 1), the
+//   stores (FST/FSTP m32/m64/m80 and st(i)), FXCH, FCHS, FABS, the compares
+//   (FCOM*, FUCOM*, FCOMI*, FUCOMI*, FTST) and FADD/FSUB/FSUBR/FMUL of
+//   normal numbers with normal results; FDIV, FSQRT, the integer stores,
+//   FPREM, FRNDINT, FSCALE, FXAM and the transcendentals always call.
 // - Then FIP, FOP and FDP are written as the reference writes them.
 //
 // The control forms FNSTSW, FNSTCW, FLDCW and FNCLEX are inline in full. The
@@ -323,7 +328,18 @@ pub fn emit(e: *Emit, o: Op, at: At, f: Form, raw: [*]const u8) void {
                 e.get(cm.l_rflags);
                 e.mem(W.i64_store, 3, cm.rflags_off);
             }
-            call(e, at, f);
+            if (fastKind(f)) |fk| {
+                e.open(W.block, W.void_t);
+                const out = e.nest;
+                e.open(W.block, W.void_t);
+                const slow = e.nest;
+                fast(e, f, fk, slow);
+                e.op(W.br);
+                e.uleb(e.nest - out);
+                e.close();
+                call(e, at, f);
+                e.close();
+            } else call(e, at, f);
             if (f.flags_write) {
                 base(e);
                 e.mem(W.i64_load, 3, cm.rflags_off);
@@ -333,4 +349,1282 @@ pub fn emit(e: *Emit, o: Op, at: At, f: Form, raw: [*]const u8) void {
         },
     }
     if (at.k + 1 == at.b.n) e.exit(jit.nextPc(o, at.pc), jc.code_done);
+}
+
+// ---- inline fast paths ---------------------------------------------------
+//
+// Each reads the x87 state into locals, takes the slow path (the call) on
+// anything it does not handle before it writes anything, and else commits:
+// the registers it changes, the tag word and the status word (C1 cleared as
+// every non-control form clears it; TOP; PE and C1 of a rounded store).
+
+const Fast = enum {
+    fld_m32,
+    fld_m64,
+    fld_m80,
+    fild_m16,
+    fild_m32,
+    fild_m64,
+    fld_st,
+    fldz,
+    fld1,
+    fst_st,
+    fstp_st,
+    fxch,
+    fchs,
+    fabs,
+    fst_m32,
+    fstp_m32,
+    fst_m64,
+    fstp_m64,
+    fstp_m80,
+    /// FCOM, FCOMP, FUCOM, FUCOMP st(i); FCOMPP, FUCOMPP; FTST; FCOM(P) m32/m64
+    fcom,
+    /// FCOMI, FUCOMI, FCOMIP, FUCOMIP
+    fcomi,
+    /// FADD, FMUL, FSUB, FSUBR: ST0 op= ST(i) (D8), ST(i) op= ST0 (DC,
+    /// and DE with a pop), ST0 op= m32 (D8) or m64 (DC)
+    arith,
+};
+
+fn fastKind(f: Form) ?Fast {
+    const reg: u3 = @truncate(f.modrm >> 3);
+    if (f.kind == .mem) return switch (f.op) {
+        0xd9 => switch (reg) {
+            0 => .fld_m32,
+            2 => .fst_m32,
+            3 => .fstp_m32,
+            else => null,
+        },
+        0xdd => switch (reg) {
+            0 => .fld_m64,
+            2 => .fst_m64,
+            3 => .fstp_m64,
+            else => null,
+        },
+        0xdb => switch (reg) {
+            0 => .fild_m32,
+            5 => .fld_m80,
+            7 => .fstp_m80,
+            else => null,
+        },
+        0xdf => switch (reg) {
+            0 => .fild_m16,
+            5 => .fild_m64,
+            else => null,
+        },
+        0xd8, 0xdc => switch (reg) {
+            2, 3 => .fcom,
+            0, 1, 4, 5 => .arith,
+            else => null,
+        },
+        else => null,
+    };
+    const m = f.modrm;
+    return switch (f.op) {
+        0xd8 => switch (reg) {
+            2, 3 => .fcom,
+            0, 1, 4, 5 => .arith,
+            else => null,
+        },
+        0xdc => switch (reg) {
+            0, 1, 4, 5 => .arith,
+            else => null,
+        },
+        0xd9 => switch (m) {
+            0xc0...0xc7 => .fld_st,
+            0xc8...0xcf => .fxch,
+            0xe0 => .fchs,
+            0xe1 => .fabs,
+            0xe4 => .fcom,
+            0xe8 => .fld1,
+            0xee => .fldz,
+            else => null,
+        },
+        0xdd => switch (reg) {
+            2 => .fst_st,
+            3 => .fstp_st,
+            4, 5 => .fcom,
+            else => null,
+        },
+        0xde => if (m == 0xd9) .fcom else switch (reg) {
+            0, 1, 4, 5 => .arith,
+            else => null,
+        },
+        0xda => if (m == 0xe9) .fcom else null,
+        0xdb, 0xdf => if (reg == 5 or reg == 6) .fcomi else null,
+        else => null,
+    };
+}
+
+const l_top = cm.l_u + 3;
+const l_tw = cm.l_u + 4;
+const l_p = cm.l_u + 5;
+const l_q = cm.l_u + 6;
+const l_tag = cm.l_u + 7;
+const l_a = cm.l_t;
+const l_b = cm.l_t + 1;
+const l_c = cm.l_t + 2;
+const l_d = cm.l_t + 3;
+const l_f = cm.l_t + 4;
+const l_g = cm.l_t + 5;
+const l_h = cm.l_t + 6;
+const l_k = cm.l_t + 7;
+
+/// Branch to the slow path if the i32 on the stack is nonzero.
+fn slowIf(e: *Emit, slow: u32) void {
+    e.op(W.br_if);
+    e.uleb(e.nest - slow);
+}
+
+/// l_sw (C1 cleared), l_top, l_tw.
+fn loadState(e: *Emit) void {
+    loadField(e, sw_off, l_sw);
+    e.get(l_sw);
+    e.k64(0xffff & ~@as(u64, 0x200));
+    e.op(W.i64_and);
+    e.set(l_sw);
+    e.get(l_sw);
+    e.k64(11);
+    e.op(W.i64_shr_u);
+    e.k64(7);
+    e.op(W.i64_and);
+    e.set(l_top);
+    loadField(e, tw_off, l_tw);
+}
+
+/// dst = the byte offset of st(i)'s physical register in `st`.
+fn phys(e: *Emit, i: u8, dst: u32) void {
+    e.get(l_top);
+    if (i != 0) {
+        e.k64(i);
+        e.op(W.i64_add);
+        e.k64(7);
+        e.op(W.i64_and);
+    }
+    e.k64(4);
+    e.op(W.i64_shl);
+    e.set(dst);
+}
+
+/// The tag of the physical register at byte offset `p` (i64).
+fn tagOf(e: *Emit, p: u32) void {
+    e.get(l_tw);
+    e.get(p);
+    e.k64(3);
+    e.op(W.i64_shr_u);
+    e.op(W.i64_shr_u);
+    e.k64(3);
+    e.op(W.i64_and);
+}
+
+/// Slow path unless register `p` is empty (`empty`) or not empty.
+fn need(e: *Emit, p: u32, empty: bool, slow: u32) void {
+    tagOf(e, p);
+    e.k64(3);
+    e.op(if (empty) W.i64_ne else W.i64_eq);
+    slowIf(e, slow);
+}
+
+/// l_tw: register `p`'s tag = the i64 left on the stack by `pushTag`.
+fn setTag(e: *Emit, p: u32, comptime pushTag: fn (*Emit) void) void {
+    e.get(l_tw);
+    e.k64(3);
+    e.get(p);
+    e.k64(3);
+    e.op(W.i64_shr_u);
+    e.op(W.i64_shl);
+    e.k64(~@as(u64, 0));
+    e.op(W.i64_xor);
+    e.op(W.i64_and);
+    pushTag(e);
+    e.get(p);
+    e.k64(3);
+    e.op(W.i64_shr_u);
+    e.op(W.i64_shl);
+    e.op(W.i64_or);
+    e.set(l_tw);
+}
+
+fn tagLocal(e: *Emit) void {
+    e.get(l_tag);
+}
+
+fn tagEmpty(e: *Emit) void {
+    e.k64(3);
+}
+
+fn regAddr(e: *Emit, p: u32) void {
+    e.get(jc.l_x);
+    e.get(p);
+    e.op(W.i64_add);
+    e.addr();
+}
+
+fn loadReg(e: *Emit, p: u32, sig: u32, exp: u32) void {
+    regAddr(e, p);
+    e.mem(W.i64_load, 3, st_off);
+    e.set(sig);
+    regAddr(e, p);
+    e.mem(W.i64_load16_u, 1, st_off + 8);
+    e.set(exp);
+}
+
+fn storeReg(e: *Emit, p: u32, sig: u32, exp: u32) void {
+    regAddr(e, p);
+    e.get(sig);
+    e.mem(W.i64_store, 3, st_off);
+    regAddr(e, p);
+    e.get(exp);
+    e.mem(W.i64_store16, 1, st_off + 8);
+}
+
+/// l_sw's TOP = (l_top + delta) & 7.
+fn moveTop(e: *Emit, delta: u8) void {
+    e.get(l_sw);
+    e.k64(0xffff & ~@as(u64, 0x3800));
+    e.op(W.i64_and);
+    e.get(l_top);
+    e.k64(delta);
+    e.op(W.i64_add);
+    e.k64(7);
+    e.op(W.i64_and);
+    e.k64(11);
+    e.op(W.i64_shl);
+    e.op(W.i64_or);
+    e.set(l_sw);
+}
+
+fn commit(e: *Emit) void {
+    storeField(e, sw_off, l_sw);
+    storeField(e, tw_off, l_tw);
+}
+
+/// Push l_a (significand) and l_b (exponent) with tag l_tag: register
+/// l_p (st(7), the new top) must be empty.
+fn pushCommit(e: *Emit) void {
+    storeReg(e, l_p, l_a, l_b);
+    setTag(e, l_p, tagLocal);
+    moveTop(e, 7);
+    commit(e);
+}
+
+/// Pop: the top register empty, TOP + 1.
+fn popTop(e: *Emit) void {
+    phys(e, 0, l_q);
+    setTag(e, l_q, tagEmpty);
+    moveTop(e, 1);
+}
+
+/// l_tag = x87.classifyTag(l_a, l_b): the tag the reference gives a value
+/// it writes (setSt, pushSt), whatever the tag word said before.
+fn classify(e: *Emit) void {
+    classifyOf(e, l_a, l_b, l_tag);
+}
+
+fn classifyOf(e: *Emit, sig: u32, exp: u32, dst: u32) void {
+    // exponent 0x7fff or no integer bit: 2, else 0
+    e.k64(2);
+    e.k64(0);
+    e.get(exp);
+    e.k64(0x7fff);
+    e.op(W.i64_and);
+    e.k64(0x7fff);
+    e.op(W.i64_eq);
+    e.get(sig);
+    e.k64(0);
+    e.op(W.i64_ge_s);
+    e.op(W.i32_or);
+    e.op(W.select);
+    // exponent 0: 1 for a zero, else 2
+    e.k64(2);
+    e.get(sig);
+    e.op(W.i64_eqz);
+    e.op(W.i64_ext_u);
+    e.op(W.i64_sub);
+    e.get(exp);
+    e.k64(0x7fff);
+    e.op(W.i64_and);
+    e.k64(0);
+    e.op(W.i64_ne);
+    e.op(W.select);
+    e.set(dst);
+}
+
+fn loadHost(e: *Emit, opc: u8) void {
+    e.get(l_host);
+    e.addr();
+    e.mem(opc, 0, 0);
+}
+
+/// FLD m32 (`bits` 32) or m64: l_a/l_b/l_tag from the value in l_c, a
+/// normal number or a zero (else the slow path: denormals, infinities and
+/// NaNs, which report exceptions).
+fn fromFloat(e: *Emit, bits: u7, slow: u32) void {
+    const mbits: u7 = if (bits == 32) 23 else 52;
+    const emax: u64 = if (bits == 32) 0xff else 0x7ff;
+    const bias: u64 = if (bits == 32) 127 else 1023;
+    // l_d = biased exponent, l_f = zero (i64 0/1)
+    e.get(l_c);
+    e.k64(mbits);
+    e.op(W.i64_shr_u);
+    e.k64(emax);
+    e.op(W.i64_and);
+    e.set(l_d);
+    e.get(l_c);
+    e.k64(65 - @as(u64, bits));
+    e.op(W.i64_shl);
+    e.op(W.i64_eqz);
+    e.op(W.i64_ext_u);
+    e.set(l_f);
+    e.get(l_f);
+    e.op(W.i64_eqz);
+    e.get(l_d);
+    e.k64(1);
+    e.op(W.i64_sub);
+    e.k64(emax - 1);
+    e.op(W.i64_ge_u);
+    e.op(W.i32_and);
+    slowIf(e, slow);
+    // significand: the integer bit and the fraction, or 0
+    e.get(l_c);
+    e.k64(64 - @as(u64, mbits) - 1);
+    e.op(W.i64_shl);
+    e.k64(@as(u64, 1) << 63);
+    e.op(W.i64_or);
+    e.k64(0);
+    e.get(l_f);
+    e.op(W.i64_eqz);
+    e.op(W.select);
+    e.set(l_a);
+    // exponent: sign << 15 | (e + 16383 - bias), or the sign alone
+    e.get(l_c);
+    e.k64(bits - 1);
+    e.op(W.i64_shr_u);
+    e.k64(1);
+    e.op(W.i64_and);
+    e.k64(15);
+    e.op(W.i64_shl);
+    e.get(l_d);
+    e.k64(16383 - bias);
+    e.op(W.i64_add);
+    e.k64(0);
+    e.get(l_f);
+    e.op(W.i64_eqz);
+    e.op(W.select);
+    e.op(W.i64_or);
+    e.set(l_b);
+    e.get(l_f);
+    e.set(l_tag);
+}
+
+/// FILD: l_a/l_b/l_tag from the signed integer in l_c.
+fn fromInt(e: *Emit) void {
+    // l_d = sign (0 or -1), l_f = magnitude
+    e.get(l_c);
+    e.k64(63);
+    e.op(W.i64_shr_s);
+    e.set(l_d);
+    e.get(l_c);
+    e.get(l_d);
+    e.op(W.i64_xor);
+    e.get(l_d);
+    e.op(W.i64_sub);
+    e.set(l_f);
+    e.get(l_f);
+    e.get(l_f);
+    e.op(W.i64_clz);
+    e.set(l_g);
+    e.get(l_g);
+    e.op(W.i64_shl);
+    e.set(l_a);
+    e.get(l_d);
+    e.k64(0x8000);
+    e.op(W.i64_and);
+    e.k64(16383 + 63);
+    e.get(l_g);
+    e.op(W.i64_sub);
+    e.k64(0);
+    e.get(l_c);
+    e.k64(0);
+    e.op(W.i64_ne);
+    e.op(W.select);
+    e.op(W.i64_or);
+    e.set(l_b);
+    e.get(l_c);
+    e.op(W.i64_eqz);
+    e.op(W.i64_ext_u);
+    e.set(l_tag);
+}
+
+/// i64 1 if the value rounds away (x87.roundInc80): sign in l_d (0/1),
+/// discarded bits in l_f, the kept value's low bit in l_g, `half` the
+/// discarded bits' half; rounding control in l_cw bits 10-11.
+fn roundInc(e: *Emit, half: u64) void {
+    // nearest even: rem > half or (rem == half and lsb)
+    e.get(l_f);
+    e.k64(half);
+    e.op(W.i64_gt_u);
+    e.get(l_f);
+    e.k64(half);
+    e.op(W.i64_eq);
+    e.get(l_g);
+    e.op(W.i32_wrap);
+    e.op(W.i32_and);
+    e.op(W.i32_or);
+    e.op(W.i64_ext_u);
+    // down: negative and inexact; up: positive and inexact
+    e.get(l_d);
+    e.get(l_d);
+    e.k64(1);
+    e.op(W.i64_xor);
+    e.get(l_cw);
+    e.k64(1 << 10);
+    e.op(W.i64_and);
+    e.k64(0);
+    e.op(W.i64_ne);
+    e.op(W.select);
+    e.get(l_f);
+    e.k64(0);
+    e.op(W.i64_ne);
+    e.op(W.i64_ext_u);
+    e.op(W.i64_and);
+    // RC 0: nearest; 1 down, 2 up; 3 toward zero
+    e.get(l_cw);
+    e.k64(0xc00);
+    e.op(W.i64_and);
+    e.op(W.i64_eqz);
+    e.op(W.select);
+    e.k64(0);
+    e.get(l_cw);
+    e.k64(0xc00);
+    e.op(W.i64_and);
+    e.k64(0xc00);
+    e.op(W.i64_ne);
+    e.op(W.select);
+}
+
+/// FST m32/m64 of ST0 (l_a, l_b, tag l_tag 0 or 1): the stored bits in l_c
+/// and l_sw's PE and C1; else the slow path (results out of the format's
+/// normal range).
+fn toFloat(e: *Emit, bits: u7, slow: u32) void {
+    const mbits: u7 = if (bits == 32) 23 else 52;
+    const emax: u64 = if (bits == 32) 0xff else 0x7ff;
+    const bias: u64 = if (bits == 32) 127 else 1023;
+    const drop: u7 = 63 - mbits;
+    loadField(e, cw_off, l_cw);
+    // l_d sign, l_h biased exponent of the format
+    e.get(l_b);
+    e.k64(15);
+    e.op(W.i64_shr_u);
+    e.set(l_d);
+    e.get(l_b);
+    e.k64(0x7fff);
+    e.op(W.i64_and);
+    e.k64(16383 - bias);
+    e.op(W.i64_sub);
+    e.set(l_h);
+    // a normal number outside the format's normal exponents: slow
+    e.get(l_tag);
+    e.op(W.i64_eqz);
+    e.get(l_h);
+    e.k64(1);
+    e.op(W.i64_sub);
+    e.k64(emax - 1);
+    e.op(W.i64_ge_u);
+    e.op(W.i32_and);
+    slowIf(e, slow);
+    // l_f discarded bits, l_g kept fraction's low bit
+    e.get(l_a);
+    e.k64((@as(u64, 1) << @intCast(drop)) - 1);
+    e.op(W.i64_and);
+    e.set(l_f);
+    e.get(l_a);
+    e.k64(drop);
+    e.op(W.i64_shr_u);
+    e.k64(1);
+    e.op(W.i64_and);
+    e.set(l_g);
+    // l_k = (exponent << mbits | fraction) + inc (a carry runs into the
+    // exponent); a zero: 0
+    e.get(l_h);
+    e.k64(mbits);
+    e.op(W.i64_shl);
+    e.get(l_a);
+    e.k64(drop);
+    e.op(W.i64_shr_u);
+    e.k64((@as(u64, 1) << @intCast(mbits)) - 1);
+    e.op(W.i64_and);
+    e.op(W.i64_or);
+    roundInc(e, @as(u64, 1) << @intCast(drop - 1));
+    e.tee(l_q);
+    e.op(W.i64_add);
+    e.k64(0);
+    e.get(l_tag);
+    e.op(W.i64_eqz);
+    e.op(W.select);
+    e.set(l_k);
+    // overflow to the format's infinity: slow
+    e.get(l_k);
+    e.k64(mbits);
+    e.op(W.i64_shr_u);
+    e.k64(emax);
+    e.op(W.i64_eq);
+    slowIf(e, slow);
+    e.get(l_k);
+    e.get(l_d);
+    e.k64(bits - 1);
+    e.op(W.i64_shl);
+    e.op(W.i64_or);
+    e.set(l_c);
+    // PE if inexact, C1 if rounded up (a zero is exact: l_f 0, l_q 0)
+    e.get(l_sw);
+    e.get(l_f);
+    e.k64(0);
+    e.op(W.i64_ne);
+    e.op(W.i64_ext_u);
+    e.k64(5);
+    e.op(W.i64_shl);
+    e.op(W.i64_or);
+    e.get(l_q);
+    e.k64(9);
+    e.op(W.i64_shl);
+    e.op(W.i64_or);
+    e.set(l_sw);
+}
+
+/// Slow path unless the tag in l_tag is 0 or 1 (a normal number or a zero).
+fn needOrdinary(e: *Emit, slow: u32) void {
+    e.get(l_tag);
+    e.k64(1);
+    e.op(W.i64_gt_u);
+    slowIf(e, slow);
+}
+
+/// The compare of ST0 (l_a, l_b) with l_c, l_d (normal numbers or zeros):
+/// l_f = equal, l_g = less (i64 0/1).
+fn compare(e: *Emit) void {
+    // magnitudes: exponent then significand
+    e.get(l_b);
+    e.k64(0x7fff);
+    e.op(W.i64_and);
+    e.set(l_h);
+    e.get(l_d);
+    e.k64(0x7fff);
+    e.op(W.i64_and);
+    e.set(l_k);
+    e.get(l_h);
+    e.get(l_k);
+    e.op(W.i64_eq);
+    e.get(l_a);
+    e.get(l_c);
+    e.op(W.i64_eq);
+    e.op(W.i32_and);
+    e.op(W.i64_ext_u);
+    e.set(l_f);
+    // |a| < |b|
+    e.get(l_a);
+    e.get(l_c);
+    e.op(W.i64_lt_u);
+    e.get(l_h);
+    e.get(l_k);
+    e.op(W.i64_lt_u);
+    e.get(l_h);
+    e.get(l_k);
+    e.op(W.i64_eq);
+    e.op(W.select);
+    e.op(W.i64_ext_u);
+    // signs differ: a's sign; else a's sign ^ |a| < |b|
+    e.get(l_b);
+    e.k64(15);
+    e.op(W.i64_shr_u);
+    e.op(W.i64_xor);
+    e.get(l_b);
+    e.k64(15);
+    e.op(W.i64_shr_u);
+    e.get(l_b);
+    e.get(l_d);
+    e.op(W.i64_xor);
+    e.k64(0x8000);
+    e.op(W.i64_and);
+    e.op(W.i64_eqz);
+    e.op(W.select);
+    e.get(l_f);
+    e.op(W.i64_eqz);
+    e.op(W.i64_ext_u);
+    e.op(W.i64_and);
+    e.set(l_g);
+}
+
+fn fast(e: *Emit, f: Form, fk: Fast, slow: u32) void {
+    const i: u8 = f.modrm & 7;
+    const reg: u3 = @truncate(f.modrm >> 3);
+    loadState(e);
+    switch (fk) {
+        .fld_m32, .fld_m64, .fld_m80, .fild_m16, .fild_m32, .fild_m64, .fldz, .fld1, .fld_st => {
+            phys(e, 7, l_p);
+            need(e, l_p, true, slow);
+            switch (fk) {
+                .fld_m32 => {
+                    loadHost(e, W.i64_load32_u);
+                    e.set(l_c);
+                    fromFloat(e, 32, slow);
+                },
+                .fld_m64 => {
+                    loadHost(e, W.i64_load);
+                    e.set(l_c);
+                    fromFloat(e, 64, slow);
+                },
+                .fld_m80 => {
+                    loadHost(e, W.i64_load);
+                    e.set(l_a);
+                    e.get(l_host);
+                    e.addr();
+                    e.mem(W.i64_load16_u, 0, 8);
+                    e.set(l_b);
+                    classify(e);
+                },
+                .fild_m16, .fild_m32, .fild_m64 => {
+                    loadHost(e, switch (fk) {
+                        .fild_m16 => W.i64_load16_s,
+                        .fild_m32 => W.i64_load32_s,
+                        else => W.i64_load,
+                    });
+                    e.set(l_c);
+                    fromInt(e);
+                },
+                .fldz, .fld1 => {
+                    e.k64(if (fk == .fld1) @as(u64, 1) << 63 else 0);
+                    e.set(l_a);
+                    e.k64(if (fk == .fld1) 0x3fff else 0);
+                    e.set(l_b);
+                    e.k64(if (fk == .fld1) 0 else 1);
+                    e.set(l_tag);
+                },
+                .fld_st => {
+                    phys(e, i, l_q);
+                    need(e, l_q, false, slow);
+                    loadReg(e, l_q, l_a, l_b);
+                    classify(e);
+                },
+                else => unreachable,
+            }
+            pushCommit(e);
+        },
+        .fst_st, .fstp_st, .fxch, .fchs, .fabs, .fstp_m80 => {
+            phys(e, 0, l_p);
+            need(e, l_p, false, slow);
+            loadReg(e, l_p, l_a, l_b);
+            classify(e);
+            switch (fk) {
+                .fst_st, .fstp_st => {
+                    phys(e, i, l_q);
+                    storeReg(e, l_q, l_a, l_b);
+                    setTag(e, l_q, tagLocal);
+                    if (fk == .fstp_st) popTop(e);
+                },
+                .fxch => {
+                    phys(e, i, l_q);
+                    need(e, l_q, false, slow);
+                    loadReg(e, l_q, l_c, l_d);
+                    storeReg(e, l_p, l_c, l_d);
+                    storeReg(e, l_q, l_a, l_b);
+                    setTag(e, l_q, tagLocal);
+                    classifyOf(e, l_c, l_d, l_tag);
+                    setTag(e, l_p, tagLocal);
+                },
+                .fchs, .fabs => {
+                    e.get(l_b);
+                    if (fk == .fchs) {
+                        e.k64(0x8000);
+                        e.op(W.i64_xor);
+                    } else {
+                        e.k64(0x7fff);
+                        e.op(W.i64_and);
+                    }
+                    e.set(l_b);
+                    regAddr(e, l_p);
+                    e.get(l_b);
+                    e.mem(W.i64_store16, 1, st_off + 8);
+                    setTag(e, l_p, tagLocal);
+                },
+                .fstp_m80 => {
+                    e.get(l_host);
+                    e.addr();
+                    e.get(l_a);
+                    e.mem(W.i64_store, 0, 0);
+                    e.get(l_host);
+                    e.addr();
+                    e.get(l_b);
+                    e.mem(W.i64_store16, 0, 8);
+                    popTop(e);
+                },
+                else => unreachable,
+            }
+            commit(e);
+        },
+        .fst_m32, .fstp_m32, .fst_m64, .fstp_m64 => {
+            const wide = fk == .fst_m64 or fk == .fstp_m64;
+            phys(e, 0, l_p);
+            need(e, l_p, false, slow);
+            loadReg(e, l_p, l_a, l_b);
+            classify(e);
+            needOrdinary(e, slow);
+            toFloat(e, if (wide) 64 else 32, slow);
+            e.get(l_host);
+            e.addr();
+            e.get(l_c);
+            e.mem(if (wide) W.i64_store else W.i64_store32, 0, 0);
+            if (fk == .fstp_m32 or fk == .fstp_m64) popTop(e);
+            commit(e);
+        },
+        .arith => arith(e, f, slow),
+        .fcom, .fcomi => {
+            phys(e, 0, l_p);
+            need(e, l_p, false, slow);
+            loadReg(e, l_p, l_a, l_b);
+            classify(e);
+            needOrdinary(e, slow);
+            // the other operand: l_c, l_d
+            var pops: u8 = 0;
+            if (f.kind == .mem) {
+                const wide = f.op == 0xdc;
+                // fromFloat writes l_a, l_b, l_tag: keep ST0 in l_q, l_k
+                e.get(l_a);
+                e.set(l_q);
+                e.get(l_b);
+                e.set(l_k);
+                loadHost(e, if (wide) W.i64_load else W.i64_load32_u);
+                e.set(l_c);
+                fromFloat(e, if (wide) 64 else 32, slow);
+                e.get(l_a);
+                e.set(l_c);
+                e.get(l_b);
+                e.set(l_d);
+                e.get(l_q);
+                e.set(l_a);
+                e.get(l_k);
+                e.set(l_b);
+                if (reg == 3) pops = 1;
+            } else if (f.op == 0xd9) {
+                // FTST: +0
+                e.k64(0);
+                e.set(l_c);
+                e.k64(0);
+                e.set(l_d);
+            } else {
+                phys(e, i, l_q);
+                need(e, l_q, false, slow);
+                loadReg(e, l_q, l_c, l_d);
+                classifyOf(e, l_c, l_d, l_tag);
+                needOrdinary(e, slow);
+                pops = switch (f.op) {
+                    0xd8 => if (reg == 3) 1 else 0,
+                    0xdd => if (reg == 5) 1 else 0,
+                    0xde, 0xda => 2,
+                    0xdf => 1,
+                    else => 0,
+                };
+            }
+            compare(e);
+            if (fk == .fcomi) {
+                // ZF = equal, CF = less; PF, OF, SF, AF clear
+                base(e);
+                e.get(cm.l_rflags);
+                e.k64(~@as(u64, state.ZF | state.PF | state.CF | state.OF | state.SF | state.AF));
+                e.op(W.i64_and);
+                e.get(l_f);
+                e.k64(6);
+                e.op(W.i64_shl);
+                e.op(W.i64_or);
+                e.get(l_g);
+                e.op(W.i64_or);
+                e.mem(W.i64_store, 3, cm.rflags_off);
+            } else {
+                // C3 = equal, C2 = 0, C0 = less (C1 already clear)
+                e.get(l_sw);
+                e.k64(0xffff & ~@as(u64, 0x4500));
+                e.op(W.i64_and);
+                e.get(l_f);
+                e.k64(14);
+                e.op(W.i64_shl);
+                e.op(W.i64_or);
+                e.get(l_g);
+                e.k64(8);
+                e.op(W.i64_shl);
+                e.op(W.i64_or);
+                e.set(l_sw);
+            }
+            for (0..pops) |_| {
+                popTop(e);
+                // the next pop is of the new top
+                e.get(l_top);
+                e.k64(1);
+                e.op(W.i64_add);
+                e.k64(7);
+                e.op(W.i64_and);
+                e.set(l_top);
+            }
+            commit(e);
+        },
+    }
+}
+
+const m0 = cm.l_mem;
+const m1 = cm.l_mem + 1;
+const m2 = cm.l_mem + 2;
+const m3 = cm.l_mem + 3;
+
+/// The 128-bit product of the significands l_a and l_c: l_h high, l_k low;
+/// m0 exponent, m1 sign (the operands normal numbers, exponents in l_b, l_d).
+fn product(e: *Emit) void {
+    const lo32: u64 = 0xffff_ffff;
+    e.get(l_b);
+    e.get(l_d);
+    e.op(W.i64_xor);
+    e.k64(15);
+    e.op(W.i64_shr_u);
+    e.k64(1);
+    e.op(W.i64_and);
+    e.set(m1);
+    e.get(l_b);
+    e.k64(0x7fff);
+    e.op(W.i64_and);
+    e.get(l_d);
+    e.k64(0x7fff);
+    e.op(W.i64_and);
+    e.op(W.i64_add);
+    e.k64(16382);
+    e.op(W.i64_sub);
+    e.set(m0);
+    // halves: l_f a0, l_g a1, m2 b0, m3 b1
+    e.get(l_a);
+    e.k64(lo32);
+    e.op(W.i64_and);
+    e.set(l_f);
+    e.get(l_a);
+    e.k64(32);
+    e.op(W.i64_shr_u);
+    e.set(l_g);
+    e.get(l_c);
+    e.k64(lo32);
+    e.op(W.i64_and);
+    e.set(m2);
+    e.get(l_c);
+    e.k64(32);
+    e.op(W.i64_shr_u);
+    e.set(m3);
+    // l_tag p00, l_q p01, l_f p10, l_g p11
+    e.get(l_f);
+    e.get(m2);
+    e.op(W.i64_mul);
+    e.set(l_tag);
+    e.get(l_f);
+    e.get(m3);
+    e.op(W.i64_mul);
+    e.set(l_q);
+    e.get(l_g);
+    e.get(m2);
+    e.op(W.i64_mul);
+    e.set(l_f);
+    e.get(l_g);
+    e.get(m3);
+    e.op(W.i64_mul);
+    e.set(l_g);
+    // m2 = mid = (p00 >> 32) + (p01 & lo32) + (p10 & lo32)
+    e.get(l_tag);
+    e.k64(32);
+    e.op(W.i64_shr_u);
+    e.get(l_q);
+    e.k64(lo32);
+    e.op(W.i64_and);
+    e.op(W.i64_add);
+    e.get(l_f);
+    e.k64(lo32);
+    e.op(W.i64_and);
+    e.op(W.i64_add);
+    e.set(m2);
+    e.get(l_tag);
+    e.k64(lo32);
+    e.op(W.i64_and);
+    e.get(m2);
+    e.k64(32);
+    e.op(W.i64_shl);
+    e.op(W.i64_or);
+    e.set(l_k);
+    e.get(l_g);
+    e.get(l_q);
+    e.k64(32);
+    e.op(W.i64_shr_u);
+    e.op(W.i64_add);
+    e.get(l_f);
+    e.k64(32);
+    e.op(W.i64_shr_u);
+    e.op(W.i64_add);
+    e.get(m2);
+    e.k64(32);
+    e.op(W.i64_shr_u);
+    e.op(W.i64_add);
+    e.set(l_h);
+    // below 2^127: one bit left
+    e.get(l_h);
+    e.k64(0);
+    e.op(W.i64_ge_s);
+    e.open(W.@"if", W.void_t);
+    e.get(l_h);
+    e.k64(1);
+    e.op(W.i64_shl);
+    e.get(l_k);
+    e.k64(63);
+    e.op(W.i64_shr_u);
+    e.op(W.i64_or);
+    e.set(l_h);
+    e.get(l_k);
+    e.k64(1);
+    e.op(W.i64_shl);
+    e.set(l_k);
+    e.get(m0);
+    e.k64(1);
+    e.op(W.i64_sub);
+    e.set(m0);
+    e.close();
+}
+
+/// The sum of l_a/l_b and l_c/l_d (normal numbers) as x87.add80Controlled
+/// forms it before rounding: l_h high, l_k low (normalized), m0 exponent,
+/// m1 sign. The slow path for an exponent difference of 64 or more and for
+/// a cancellation that leaves the high word 0 (also an exact zero).
+fn sum(e: *Emit, slow: u32) void {
+    // the larger magnitude first: l_h, m0 its significand and exponent
+    // word, l_k, m1 the other's
+    e.get(l_b);
+    e.k64(0x7fff);
+    e.op(W.i64_and);
+    e.set(m2);
+    e.get(l_d);
+    e.k64(0x7fff);
+    e.op(W.i64_and);
+    e.set(m3);
+    e.get(l_a);
+    e.get(l_c);
+    e.op(W.i64_lt_u);
+    e.get(m2);
+    e.get(m3);
+    e.op(W.i64_lt_u);
+    e.get(m2);
+    e.get(m3);
+    e.op(W.i64_eq);
+    e.op(W.select);
+    e.op(W.i64_ext_u);
+    e.set(l_f);
+    inline for (.{ .{ l_h, l_c, l_a }, .{ l_k, l_a, l_c }, .{ m0, l_d, l_b }, .{ m1, l_b, l_d } }) |t| {
+        e.get(t[1]);
+        e.get(t[2]);
+        e.get(l_f);
+        e.op(W.i32_wrap);
+        e.op(W.select);
+        e.set(t[0]);
+    }
+    // l_g: signs differ; l_f: exponent difference (slow from 64)
+    e.get(m0);
+    e.get(m1);
+    e.op(W.i64_xor);
+    e.k64(0x8000);
+    e.op(W.i64_and);
+    e.set(l_g);
+    e.get(m0);
+    e.k64(0x7fff);
+    e.op(W.i64_and);
+    e.get(m1);
+    e.k64(0x7fff);
+    e.op(W.i64_and);
+    e.op(W.i64_sub);
+    e.tee(l_f);
+    e.k64(64);
+    e.op(W.i64_ge_u);
+    slowIf(e, slow);
+    e.get(m0);
+    e.k64(15);
+    e.op(W.i64_shr_u);
+    e.set(m1);
+    e.get(m0);
+    e.k64(0x7fff);
+    e.op(W.i64_and);
+    e.set(m0);
+    // aligned smaller operand: m2 high, m3 low
+    e.get(l_k);
+    e.get(l_f);
+    e.op(W.i64_shr_u);
+    e.set(m2);
+    e.get(l_k);
+    e.k64(64);
+    e.get(l_f);
+    e.op(W.i64_sub);
+    e.op(W.i64_shl);
+    e.k64(0);
+    e.get(l_f);
+    e.op(W.i64_eqz);
+    e.op(W.i32_eqz);
+    e.op(W.select);
+    e.set(m3);
+    e.get(l_g);
+    e.op(W.i64_eqz);
+    e.open(W.@"if", W.void_t);
+    {
+        // same signs: l_f = big + high; a carry shifts right by one
+        e.get(l_h);
+        e.get(m2);
+        e.op(W.i64_add);
+        e.set(l_f);
+        e.get(l_f);
+        e.get(l_h);
+        e.op(W.i64_lt_u);
+        e.open(W.@"if", W.void_t);
+        e.get(l_f);
+        e.k64(1);
+        e.op(W.i64_shr_u);
+        e.k64(@as(u64, 1) << 63);
+        e.op(W.i64_or);
+        e.set(l_h);
+        e.get(m3);
+        e.k64(1);
+        e.op(W.i64_shr_u);
+        e.get(l_f);
+        e.k64(63);
+        e.op(W.i64_shl);
+        e.op(W.i64_or);
+        e.get(m3);
+        e.k64(1);
+        e.op(W.i64_and);
+        e.op(W.i64_or);
+        e.set(l_k);
+        e.get(m0);
+        e.k64(1);
+        e.op(W.i64_add);
+        e.set(m0);
+        e.op(W.@"else");
+        e.get(l_f);
+        e.set(l_h);
+        e.get(m3);
+        e.set(l_k);
+        e.close();
+    }
+    e.op(W.@"else");
+    {
+        // different signs: big - aligned, then normalize
+        e.get(l_h);
+        e.get(m2);
+        e.op(W.i64_sub);
+        e.get(m3);
+        e.k64(0);
+        e.op(W.i64_ne);
+        e.op(W.i64_ext_u);
+        e.op(W.i64_sub);
+        e.set(l_h);
+        e.k64(0);
+        e.get(m3);
+        e.op(W.i64_sub);
+        e.set(l_k);
+        e.get(l_h);
+        e.op(W.i64_eqz);
+        slowIf(e, slow);
+        e.get(l_h);
+        e.op(W.i64_clz);
+        e.set(l_f);
+        e.get(l_h);
+        e.get(l_f);
+        e.op(W.i64_shl);
+        e.get(l_k);
+        e.k64(1);
+        e.op(W.i64_shr_u);
+        e.k64(63);
+        e.get(l_f);
+        e.op(W.i64_sub);
+        e.op(W.i64_shr_u);
+        e.op(W.i64_or);
+        e.set(l_h);
+        e.get(l_k);
+        e.get(l_f);
+        e.op(W.i64_shl);
+        e.set(l_k);
+        e.get(m0);
+        e.get(l_f);
+        e.op(W.i64_sub);
+        e.set(m0);
+    }
+    e.close();
+}
+
+/// x87.roundPack80Controlled of m1 (sign), m0 (exponent), l_h:l_k (the
+/// significand, high bit set) for results that stay normal: l_a, l_b the
+/// rounded value, l_sw's PE and C1; else the slow path (denormal results,
+/// underflow, overflow).
+fn round(e: *Emit, slow: u32) void {
+    e.get(m0);
+    e.k64(0);
+    e.op(W.i64_le_s);
+    slowIf(e, slow);
+    loadField(e, cw_off, l_cw);
+    // l_tag = bits dropped by precision control: 24 bits 40, 53 bits 11, else 0
+    e.k64(40);
+    e.k64(11);
+    e.k64(0);
+    e.get(l_cw);
+    e.k64(0x300);
+    e.op(W.i64_and);
+    e.k64(0x200);
+    e.op(W.i64_eq);
+    e.op(W.select);
+    e.get(l_cw);
+    e.k64(0x300);
+    e.op(W.i64_and);
+    e.op(W.i64_eqz);
+    e.op(W.select);
+    e.set(l_tag);
+    e.k64(1);
+    e.get(l_tag);
+    e.op(W.i64_shl);
+    e.k64(1);
+    e.op(W.i64_sub);
+    e.set(l_q);
+    // l_f the discarded bits as a 64-bit fraction (sticky bit 0), l_g lsb
+    e.get(l_k);
+    e.get(l_h);
+    e.get(l_q);
+    e.op(W.i64_and);
+    e.k64(64);
+    e.get(l_tag);
+    e.op(W.i64_sub);
+    e.op(W.i64_shl);
+    e.get(l_k);
+    e.k64(0);
+    e.op(W.i64_ne);
+    e.op(W.i64_ext_u);
+    e.op(W.i64_or);
+    e.get(l_tag);
+    e.op(W.i64_eqz);
+    e.op(W.select);
+    e.set(l_f);
+    e.get(l_h);
+    e.get(l_tag);
+    e.op(W.i64_shr_u);
+    e.k64(1);
+    e.op(W.i64_and);
+    e.set(l_g);
+    e.get(m1);
+    e.set(l_d);
+    roundInc(e, @as(u64, 1) << 63);
+    e.set(m2);
+    e.get(l_h);
+    e.get(l_q);
+    e.k64(~@as(u64, 0));
+    e.op(W.i64_xor);
+    e.op(W.i64_and);
+    e.get(m2);
+    e.get(l_tag);
+    e.op(W.i64_shl);
+    e.op(W.i64_add);
+    e.set(l_a);
+    // a carry out: 1.0 at the next exponent
+    e.get(l_a);
+    e.op(W.i64_eqz);
+    e.open(W.@"if", W.void_t);
+    e.k64(@as(u64, 1) << 63);
+    e.set(l_a);
+    e.get(m0);
+    e.k64(1);
+    e.op(W.i64_add);
+    e.set(m0);
+    e.close();
+    e.get(m0);
+    e.k64(0x7fff);
+    e.op(W.i64_ge_s);
+    slowIf(e, slow);
+    e.get(m1);
+    e.k64(15);
+    e.op(W.i64_shl);
+    e.get(m0);
+    e.op(W.i64_or);
+    e.set(l_b);
+    e.get(l_sw);
+    e.get(l_f);
+    e.k64(0);
+    e.op(W.i64_ne);
+    e.op(W.i64_ext_u);
+    e.k64(5);
+    e.op(W.i64_shl);
+    e.op(W.i64_or);
+    e.get(m2);
+    e.k64(9);
+    e.op(W.i64_shl);
+    e.op(W.i64_or);
+    e.set(l_sw);
+}
+
+/// Slow path unless l_a/l_b is a normal number (classifyTag 0).
+fn needNormal(e: *Emit, sig: u32, exp: u32, slow: u32) void {
+    classifyOf(e, sig, exp, l_tag);
+    e.get(l_tag);
+    e.k64(0);
+    e.op(W.i64_ne);
+    slowIf(e, slow);
+}
+
+/// FADD, FMUL, FSUB, FSUBR (fastKind .arith).
+fn arith(e: *Emit, f: Form, slow: u32) void {
+    const i: u8 = f.modrm & 7;
+    const reg: u3 = @truncate(f.modrm >> 3);
+    // l_p: ST0, l_q: the other register (the destination for DC and DE)
+    phys(e, 0, l_p);
+    need(e, l_p, false, slow);
+    if (f.kind == .mem) {
+        loadHost(e, if (f.op == 0xdc) W.i64_load else W.i64_load32_u);
+        e.set(l_c);
+        fromFloat(e, if (f.op == 0xdc) 64 else 32, slow);
+        e.get(l_tag);
+        e.op(W.i64_eqz);
+        e.op(W.i32_eqz);
+        slowIf(e, slow);
+        e.get(l_a);
+        e.set(l_c);
+        e.get(l_b);
+        e.set(l_d);
+    } else {
+        phys(e, i, l_q);
+        need(e, l_q, false, slow);
+        loadReg(e, l_q, l_c, l_d);
+        needNormal(e, l_c, l_d, slow);
+    }
+    loadReg(e, l_p, l_a, l_b);
+    needNormal(e, l_a, l_b, slow);
+    // operands in order (l_a/l_b first): /4 ST0 - x, /5 x - ST0 in every
+    // form (x87.zig arithOrCompare, regOp); /0 and /1 commute.
+    if (reg == 5) {
+        inline for (.{ .{ l_a, l_c }, .{ l_b, l_d } }) |t| {
+            e.get(t[0]);
+            e.get(t[1]);
+            e.set(t[0]);
+            e.set(t[1]);
+        }
+    }
+    if (reg == 1) product(e) else {
+        if (reg >= 4) {
+            e.get(l_d);
+            e.k64(0x8000);
+            e.op(W.i64_xor);
+            e.set(l_d);
+        }
+        sum(e, slow);
+    }
+    round(e, slow);
+    // the destination: ST0 (D8, memory) or ST(i) (product and round use
+    // l_q as a scratch)
+    const dst = if (f.op == 0xd8 or f.kind == .mem) l_p else l_q;
+    if (dst == l_q) phys(e, i, l_q);
+    storeReg(e, dst, l_a, l_b);
+    e.k64(0);
+    e.set(l_tag);
+    setTag(e, dst, tagLocal);
+    if (f.op == 0xde) popTop(e);
+    commit(e);
 }
