@@ -1193,6 +1193,7 @@ fn emitRotate(e: *Emit, dst: AluDest, right: bool, size: u8, immediate: ?u64) vo
 
 /// Before INC or DEC: the current CF into l_rflags, where the op keeps it.
 pub fn keepCf(e: *Emit) void {
+    if (e.x.alu.kind == .dynamic) return jit.flags.beforeIncDec(e);
     if (!e.x.alu.cf_kept and e.x.alu.kind != .exact) {
         pushCf(e);
         e.op(W.i64_ext_u);

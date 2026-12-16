@@ -6780,3 +6780,34 @@ test "x64 jit: region TLB checks are made again after their register changes" {
         if (jc.enabled) try t.expectEqual(@as(u64, 0), jitStats(&ms[0]).fails);
     };
 }
+
+test "x64 jit: INC and DEC keep both a newly produced carry and the one saved on a back edge" {
+    for ([_]bool{ false, true }) |compat| {
+        var ms: [2]Machine = .{ try Machine.init(t.allocator, compat), try Machine.init(t.allocator, compat) };
+        defer for (&ms) |*m| m.deinit();
+        for (&ms) |*m| m.code(0x10000, &.{
+            0x83, 0xc3, 1, // add ebx, 1
+            0xeb, 0, // jmp loop
+            0xff, 0xc2, // loop: inc edx
+            0xff, 0xc9, // dec ecx
+            0x75, 0xfa, // jnz loop
+            0xcc,
+        });
+        // First enter from ADD with the opposite of the initial CF. Then
+        // re-enter with CF already kept. Stop on either side of DEC as well.
+        for ([_]u64{ 0, 1 }) |carry| for ([_]u64{ 128, 6, 7, 8, 35, 128 }) |budget| {
+            for (&ms) |*m| {
+                m.regs.rip = 0x10000;
+                m.regs.rflags = 0x202 | (carry ^ 1);
+                m.regs.gpr[state.RBX] = if (carry != 0) 0xffff_ffff else 0;
+                m.regs.gpr[state.RCX] = 16;
+                m.regs.gpr[state.RDX] = 0x7fff_fffc;
+                m.cpu.icount = 0;
+            }
+            const actual = ms[0].run(budget);
+            try expectEqMachines(&ms[0], &ms[1], actual, ms[1].runRef(budget));
+            try t.expectEqual(carry, ms[0].regs.rflags & 1);
+        };
+        if (jc.enabled) try t.expect(ms[0].cpu.priv.jit.entries != 0);
+    }
+}
