@@ -808,7 +808,9 @@ pub const Machine = struct {
                 break :blk neg(ENOSYS);
             },
         };
-        m.regs.gpr[RAX] = ret & 0xffff_ffff;
+        // A long-mode caller of int 0x80 sees the full syscall result,
+        // including the high bits of a negative errno.
+        m.regs.gpr[RAX] = if (m.regs.is_compat != 0) ret & 0xffff_ffff else ret;
     }
 
     fn pageUp(v: u64) u64 {
