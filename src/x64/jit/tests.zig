@@ -6811,3 +6811,35 @@ test "x64 jit: INC and DEC keep both a newly produced carry and the one saved on
         if (jc.enabled) try t.expect(ms[0].cpu.priv.jit.entries != 0);
     }
 }
+
+test "x64 jit: ADC and SBB read both a newly produced carry and the one DEC kept on a back edge" {
+    for ([_]bool{ false, true }) |compat| {
+        var ms: [2]Machine = .{ try Machine.init(t.allocator, compat), try Machine.init(t.allocator, compat) };
+        defer for (&ms) |*m| m.deinit();
+        for (&ms) |*m| m.code(0x10000, &.{
+            0x83, 0xc3, 1, // add ebx, 1
+            0xeb, 0, // jmp loop
+            0x11, 0xf2, // loop: adc edx, esi
+            0x8d, 0x36, // lea esi, [rsi]
+            0xff, 0xc9, // dec ecx
+            0x75, 0xf8, // jnz loop
+            0x19, 0xd7, // sbb edi, edx
+            0xcc,
+        });
+        for ([_]u64{ 0, 1 }) |carry| for ([_]u64{ 0x7fff_fff0, 0xffff_fffd, 1 }) |step| for ([_]u64{ 160, 3, 4, 5, 6, 7, 8, 67, 160 }) |budget| {
+            for (&ms) |*m| {
+                m.regs.rip = 0x10000;
+                m.regs.rflags = 0x202 | (carry ^ 1);
+                m.regs.gpr[state.RBX] = if (carry != 0) 0xffff_ffff else 0;
+                m.regs.gpr[state.RCX] = 16;
+                m.regs.gpr[state.RDX] = 0x7fff_fffc;
+                m.regs.gpr[state.RSI] = step;
+                m.regs.gpr[state.RDI] = 5;
+                m.cpu.icount = 0;
+            }
+            const actual = ms[0].run(budget);
+            try expectEqMachines(&ms[0], &ms[1], actual, ms[1].runRef(budget));
+        };
+        if (jc.enabled) try t.expect(ms[0].cpu.priv.jit.entries != 0);
+    }
+}

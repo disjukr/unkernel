@@ -53,10 +53,11 @@ pub fn materialise(e: *Emit) void {
     resolve(e, false);
 }
 
-/// INC/DEC replace all arithmetic flags except CF. If the incoming record
-/// already kept CF in l_rflags, the other five values are dead. Call only
-/// after the last faulting check and immediately before replacing the flags.
-pub fn beforeIncDec(e: *Emit) void {
+/// INC/DEC keep CF and ADC/SBB read it; all replace the other arithmetic
+/// flags. If the incoming record already kept CF in l_rflags, the other five
+/// values are dead. Call only after the last faulting check and immediately
+/// before replacing the flags.
+pub fn carryOnly(e: *Emit) void {
     resolve(e, true);
 }
 
