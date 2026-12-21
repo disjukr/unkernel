@@ -191,6 +191,7 @@ if (!isMainThread) {
     { dir: "x64", guest: "x87-audit", args: [], status: 0 },
     { dir: "x64", guest: "x87-fp-audit", args: [], status: 0 },
     { dir: "x64", guest: "fpscalar", args: ["60"], status: 0 },
+    { dir: "x64", guest: "intmem", args: ["40"], status: 0 },
     { dir: "i386", guest: "hello32", args: ["a", "b c"], status: 7 },
     { dir: "i386", guest: "ia32test", args: [], status: 0 },
     { dir: "i386", guest: "isa-audit", args: [], status: 0 },
