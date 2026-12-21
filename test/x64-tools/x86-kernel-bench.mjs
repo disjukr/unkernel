@@ -8,7 +8,7 @@ import { createHash } from "node:crypto";
 import { cpus, hostname, release } from "node:os";
 import { spawnSync } from "node:child_process";
 import { Session } from "node:inspector/promises";
-import { createKernelOn } from "../../js/core/instance.ts";
+import { createKernelOn } from "../../js/core/create-kernel.ts";
 import { nodePlatform } from "../../js/node/platform.ts";
 import { nodeFs } from "../../js/node/nodefs.ts";
 
