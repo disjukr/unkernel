@@ -50,10 +50,30 @@ pub fn deferState(e: *Emit) void {
 }
 
 pub fn materialise(e: *Emit) void {
+    resolve(e, false);
+}
+
+/// INC/DEC keep CF and ADC/SBB read it; all replace the other arithmetic
+/// flags. If the incoming record already kept CF in l_rflags, the other five
+/// values are dead. Call only after the last faulting check and immediately
+/// before replacing the flags.
+pub fn carryOnly(e: *Emit) void {
+    resolve(e, true);
+}
+
+fn resolve(e: *Emit, comptime carry_only: bool) void {
     std.debug.assert(e.x.flags.enabled);
     e.get(cm.l_flag_kind);
-    e.k64(0);
-    e.op(W.i64_ne);
+    if (carry_only) {
+        // Only tags 1..keep_cf-1 need to compute carry. Tag 0 is exact.
+        e.k64(1);
+        e.op(W.i64_sub);
+        e.k64(keep_cf - 1);
+        e.op(W.i64_lt_u);
+    } else {
+        e.k64(0);
+        e.op(W.i64_ne);
+    }
     e.open(W.@"if", W.void_t);
     e.get(cm.l_rflags);
     e.get(cm.l_flag_lhs);
@@ -63,8 +83,8 @@ pub fn materialise(e: *Emit) void {
     e.op(W.call);
     e.uleb(e.x.flags.helper_index);
     e.set(cm.l_rflags);
-    clear(e);
     e.close();
+    clear(e);
 }
 
 /// Called only by f(cpu = 0), inside the host's compilation window.

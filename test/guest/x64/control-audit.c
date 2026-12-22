@@ -48,6 +48,9 @@ int main(int argc,char **argv) {
     uint32_t pid;
     __asm__ volatile("int $0x80" : "=a"(pid) : "a"(20) : "memory");
     printf("int80-from-long-mode: pid-positive=%u\n",pid>0 && pid<0x80000000u);
+    long err;
+    __asm__ volatile("int $0x80" : "=a"(err) : "a"(243), "b"(0) : "memory", "cc"); // set_thread_area(NULL)
+    printf("int80-from-long-mode: set_thread_area(NULL)=%ld\n",err);
     uint64_t flags;
     __asm__ volatile("mov %%rsp,%0; xor %%eax,%%eax; mov %%ss,%%ax; push %%rax; push %0; "
         "pushq $0x203; xor %%eax,%%eax; mov %%cs,%%ax; push %%rax; lea 3f(%%rip),%%rax; push %%rax; iretq; "

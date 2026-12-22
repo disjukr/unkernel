@@ -2736,6 +2736,34 @@ test "x64 jit: cross-page region forms in 64-bit and 32-bit modes" {
     }
 }
 
+test "x64 jit: mixed-mode region exits preserve architectural RIP" {
+    if (!jc.enabled) return error.SkipZigTest;
+    var ms: [2]Machine = .{ try Machine.init(t.allocator, true), try Machine.init(t.allocator, true) };
+    defer for (&ms) |*m| m.deinit();
+    for (&ms) |*m| {
+        m.setupStack(0x40000);
+        // A hot near jump in each mode gives the JIT a cross-page region.
+        // Far returns themselves hand back to the dispatcher to change CS.
+        m.code(0x10000, &.{ 0xe9, 0xfb, 0x0f, 0x00, 0x00 }); // jmp 0x11000
+        m.code(0x11000, &.{ 0x40, 0x6a, 0x33, 0x68, 0x00, 0x00, 0x02, 0x00, 0xcb });
+        m.code(0x20000, &.{ 0xe9, 0xfb, 0x0f, 0x00, 0x00 }); // jmp 0x21000
+        m.code(0x21000, &.{ 0x6a, 0x23, 0x68, 0x00, 0x00, 0x01, 0x00, 0x48, 0xcb });
+        m.regs.rip = 0x10000;
+        m.cpu.priv.jit.grow_threshold = 1;
+    }
+    // Nine instructions per round trip. Stop immediately before and after
+    // each far return once both near edges have warmed up.
+    for ([_]u64{ 900, 4, 1, 3, 1 }, [_]u64{ 0x10000, 0x11008, 0x20000, 0x21007, 0x10000 }, [_]u64{ 1, 1, 0, 0, 1 }) |budget, rip, compat| {
+        const compiled = ms[0].run(budget);
+        const reference = ms[1].runRef(budget);
+        try t.expectEqual(@as(u32, kw.KW_EV_BUDGET), reference);
+        try expectEqMachines(&ms[0], &ms[1], compiled, reference);
+        try t.expectEqual(rip, ms[0].regs.rip);
+        try t.expectEqual(compat, ms[0].regs.is_compat);
+    }
+    try t.expect(jitStats(&ms[0]).exit_grows > 0);
+}
+
 test "x64 jit: flush during compile looks block up again" {
     if (!jc.enabled) return error.SkipZigTest;
     var m = try Machine.init(t.allocator, false);
@@ -6751,4 +6779,67 @@ test "x64 jit: region TLB checks are made again after their register changes" {
         }
         if (jc.enabled) try t.expectEqual(@as(u64, 0), jitStats(&ms[0]).fails);
     };
+}
+
+test "x64 jit: INC and DEC keep both a newly produced carry and the one saved on a back edge" {
+    for ([_]bool{ false, true }) |compat| {
+        var ms: [2]Machine = .{ try Machine.init(t.allocator, compat), try Machine.init(t.allocator, compat) };
+        defer for (&ms) |*m| m.deinit();
+        for (&ms) |*m| m.code(0x10000, &.{
+            0x83, 0xc3, 1, // add ebx, 1
+            0xeb, 0, // jmp loop
+            0xff, 0xc2, // loop: inc edx
+            0xff, 0xc9, // dec ecx
+            0x75, 0xfa, // jnz loop
+            0xcc,
+        });
+        // First enter from ADD with the opposite of the initial CF. Then
+        // re-enter with CF already kept. Stop on either side of DEC as well.
+        for ([_]u64{ 0, 1 }) |carry| for ([_]u64{ 128, 6, 7, 8, 35, 128 }) |budget| {
+            for (&ms) |*m| {
+                m.regs.rip = 0x10000;
+                m.regs.rflags = 0x202 | (carry ^ 1);
+                m.regs.gpr[state.RBX] = if (carry != 0) 0xffff_ffff else 0;
+                m.regs.gpr[state.RCX] = 16;
+                m.regs.gpr[state.RDX] = 0x7fff_fffc;
+                m.cpu.icount = 0;
+            }
+            const actual = ms[0].run(budget);
+            try expectEqMachines(&ms[0], &ms[1], actual, ms[1].runRef(budget));
+            try t.expectEqual(carry, ms[0].regs.rflags & 1);
+        };
+        if (jc.enabled) try t.expect(ms[0].cpu.priv.jit.entries != 0);
+    }
+}
+
+test "x64 jit: ADC and SBB read both a newly produced carry and the one DEC kept on a back edge" {
+    for ([_]bool{ false, true }) |compat| {
+        var ms: [2]Machine = .{ try Machine.init(t.allocator, compat), try Machine.init(t.allocator, compat) };
+        defer for (&ms) |*m| m.deinit();
+        for (&ms) |*m| m.code(0x10000, &.{
+            0x83, 0xc3, 1, // add ebx, 1
+            0xeb, 0, // jmp loop
+            0x11, 0xf2, // loop: adc edx, esi
+            0x8d, 0x36, // lea esi, [rsi]
+            0xff, 0xc9, // dec ecx
+            0x75, 0xf8, // jnz loop
+            0x19, 0xd7, // sbb edi, edx
+            0xcc,
+        });
+        for ([_]u64{ 0, 1 }) |carry| for ([_]u64{ 0x7fff_fff0, 0xffff_fffd, 1 }) |step| for ([_]u64{ 160, 3, 4, 5, 6, 7, 8, 67, 160 }) |budget| {
+            for (&ms) |*m| {
+                m.regs.rip = 0x10000;
+                m.regs.rflags = 0x202 | (carry ^ 1);
+                m.regs.gpr[state.RBX] = if (carry != 0) 0xffff_ffff else 0;
+                m.regs.gpr[state.RCX] = 16;
+                m.regs.gpr[state.RDX] = 0x7fff_fffc;
+                m.regs.gpr[state.RSI] = step;
+                m.regs.gpr[state.RDI] = 5;
+                m.cpu.icount = 0;
+            }
+            const actual = ms[0].run(budget);
+            try expectEqMachines(&ms[0], &ms[1], actual, ms[1].runRef(budget));
+        };
+        if (jc.enabled) try t.expect(ms[0].cpu.priv.jit.entries != 0);
+    }
 }

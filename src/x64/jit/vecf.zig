@@ -321,6 +321,9 @@ fn arith(e: *Emit, o: Op, at: At, b: Src, is_vex: bool, is_256: bool) void {
         .div => 3,
     };
     const lane_exact = !(wide and basic >= 2);
+    // Keep the MXCSR test under the range result on the Wasm stack.
+    // The cached MXCSR is also needed before deciding to check precision.
+    vec.mxcsrFast(e);
     for (0..halves) |h| {
         const a_l = half(s1, h);
         const b_l = srcHalf(b, h);
@@ -389,6 +392,13 @@ fn arith(e: *Emit, o: Op, at: At, b: Src, is_vex: bool, is_256: bool) void {
         e.vop(S.v128_and);
         acc(e, w_rng, h == 0);
         if (!lane_exact) continue;
+        // PE is sticky. Once set, an inexact operation cannot change it.
+        // Retain the operand and result range checks on both paths.
+        e.get(vec.fp_mxcsr);
+        e.k32(0x20);
+        e.op(W.i32_and);
+        e.op(W.i32_eqz);
+        e.open(W.@"if", W.void_t);
         switch (basic) {
             0, 1 => {
                 // TwoSum: bb = r - a; error = (a - (r - bb)) + (b' - bb), b' = ±b
@@ -417,18 +427,13 @@ fn arith(e: *Emit, o: Op, at: At, b: Src, is_vex: bool, is_256: bool) void {
             2 => productEq32(e, q_a, q_b, r_l),
             3 => productEq32(e, r_l, q_b, q_a),
         }
-        acc(e, w_ex, h == 0);
+        acc(e, w_rng, false);
+        e.close();
     }
-    vec.mxcsrFast(e);
     e.get(w_rng);
     e.op(W.i32_and);
     guard(e, at);
-    if (lane_exact) {
-        vec.peSet(e);
-        e.get(w_ex);
-        e.op(W.i32_or);
-        guard(e, at);
-    } else {
+    if (!lane_exact) {
         // binary64 products and quotients: vec.exactScalar per lane
         e.get(vec.fp_mxcsr);
         e.k32(0x20);

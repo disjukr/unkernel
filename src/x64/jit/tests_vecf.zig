@@ -380,3 +380,38 @@ test "x64 jit vecf: packed float loops stay compiled" {
         }
     }
 }
+
+test "x64 jit vecf: changing sticky PE at a packed loop checks both halves when clear" {
+    const one: u64 = 0x3f80_0000_3f80_0000;
+    for ([_]bool{ false, true }) |compat| {
+        var ms: [2]Machine = .{ try Machine.init(t.allocator, compat), try Machine.init(t.allocator, compat) };
+        defer for (&ms) |*m| m.deinit();
+        for (&ms) |*m| m.code(0x10000, &.{
+            0xc5, 0xfc, 0x59, 0xc1, // vmulps ymm0, ymm0, ymm1
+            0xc5, 0xfc, 0x58, 0xc2, // vaddps ymm0, ymm0, ymm2
+            0xff, 0xc9, 0x75, 0xf4, // dec ecx; jnz loop
+            0xcc,
+        });
+        // Reuse the compiled code. Just one lane has an inexact operation.
+        for ([_]usize{ 0, 3 }) |word| for ([_]bool{ false, true }) |mul| for ([_]u32{ 0x1fa0, 0x1f80, 0x0f80, 0x1fa0 }) |csr| {
+            for (&ms) |*m| {
+                m.regs.rip = 0x10000;
+                m.regs.gpr[state.RCX] = 16;
+                m.regs.mxcsr = csr;
+                m.regs.ymm[0] = @splat(one);
+                m.regs.ymm[1] = @splat(one);
+                m.regs.ymm[2] = @splat(0);
+                if (mul) {
+                    m.regs.ymm[0][word] += 1;
+                    m.regs.ymm[1][word] += 1;
+                } else {
+                    m.regs.ymm[2][word] = 0x3380_0000; // 1 + 2^-24
+                }
+                m.cpu.icount = 0;
+            }
+            const actual = run(&ms[0], 128);
+            try expectSame(&ms[0], &ms[1], actual, runRef(&ms[1], 128));
+        };
+        if (jc.enabled) try t.expect(ms[0].cpu.priv.jit.entries != 0);
+    }
+}

@@ -367,10 +367,12 @@ pub fn exactNow(e: *Emit) void {
     e.x.alu.cf_kept = false;
 }
 
+/// CF as an i32, for an op that replaces the other arithmetic flags or
+/// (static kinds only) for a condition.
 fn pushCf(e: *Emit) void {
     const k = e.x.alu.kind;
     if (k == .dynamic) {
-        exactNow(e);
+        jit.flags.carryOnly(e);
         e.get(cm.l_rflags);
         e.k64(1);
         e.op(W.i64_and);
@@ -1193,6 +1195,7 @@ fn emitRotate(e: *Emit, dst: AluDest, right: bool, size: u8, immediate: ?u64) vo
 
 /// Before INC or DEC: the current CF into l_rflags, where the op keeps it.
 pub fn keepCf(e: *Emit) void {
+    if (e.x.alu.kind == .dynamic) return jit.flags.carryOnly(e);
     if (!e.x.alu.cf_kept and e.x.alu.kind != .exact) {
         pushCf(e);
         e.op(W.i64_ext_u);
